@@ -73,7 +73,7 @@ test("completion audit: one batched noul call, flags at or above minConfidence, 
 test("worker monitor: one 3-way choice call, abstains below minConfidence, exposes its turn schedule", async (t) => {
   let confidence = 0.59;
   const server = await mockHttp(t, (body) => ({ body: { model: body.model, answers: {
-    status: { type: "choice", choice: "rabbit_hole", confidence, probabilities: { routine: 0.3, rabbit_hole: confidence, breakthrough: 0.11 } },
+    status: { type: "choice", choice: "rabbit_hole", confidence, probabilities: { routine: 0.3, rabbit_hole: confidence, breakthrough: 0.7 - confidence } },
   } } }));
   const { monitor } = register({ ...server.config, ...base, workerMonitor: { minTurns: 6, everyTurns: 0 } });
   assert.ok(monitor);

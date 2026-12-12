@@ -28,7 +28,7 @@
     "start": "node dist/main.js",
     "cli": "node dist/cli.js",
     "typecheck": "tsc --project tsconfig.json && npm run typecheck --workspaces --if-present",
-    "test": "node --test tests/*.test.ts packages/ooda-decisions/tests/*.test.ts packages/ooda-loggie/tests/*.test.ts packages/ooda-macos/tests/*.test.ts packages/ooda-mcp/tests/*.test.ts",
+    "test": "node --test tests/*.test.ts packages/*/tests/*.test.ts",
     "version:set": "node scripts/version.mjs",
     "release:check": "node scripts/check-release-version.mjs"
   },

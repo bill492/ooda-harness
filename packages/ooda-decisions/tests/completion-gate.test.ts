@@ -108,7 +108,9 @@ test("completion gate bounces on gave_up_early or unverified_claim when the outc
 test("completion gate fails open to null on HTTP errors and aborts", async (t) => {
   const down = await mockHttp(t, () => ({ status: 500 }));
   assert.equal(await createTurnCompletionGate(down.config)(input, ctx()), null);
+  assert.equal(down.bodies.length, 1);
   const aborted = new AbortController();
   aborted.abort();
   assert.equal(await createTurnCompletionGate(down.config)(input, { signal: aborted.signal }), null);
+  assert.equal(down.bodies.length, 1, "an already-aborted gate sends no request");
 });

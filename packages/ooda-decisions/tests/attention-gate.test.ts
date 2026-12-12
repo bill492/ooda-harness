@@ -108,7 +108,7 @@ test("attention gate and objective judge honor the configured decision and extra
     : "outcome" in body.questions ? choice(body, "outcome", "blocked", 0.9)
     : "blockerKind" in body.questions ? choice(body, "blockerKind", "external_state", 0.9) : gateAnswers(body, "ignore", 0.9) } }));
   const capabilities = new Map<string, unknown>();
-  await plugin.register({ host: { pluginConfig: { ...server.config, model: "liquid/d1.3-ultra", extractionModel: "liquid/x1", exposeTools: false,
+  await plugin.register({ host: { pluginConfig: { ...server.config, model: "custom-decision", extractionModel: "liquid/x1", exposeTools: false,
     shield: { enabled: false }, toolWhisperer: { enabled: false } }, registerCapability: (name: string, impl: unknown) => capabilities.set(name, impl) } as unknown as OodaPluginApi["host"],
     registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {}, registerService() {} });
   const gate = capabilities.get(ATTENTION_GATE_CAPABILITY) as AttentionGateCapability;
@@ -118,5 +118,5 @@ test("attention gate and objective judge honor the configured decision and extra
     declaredOutcome: "blocked", resultText: "service offline" }, ctx());
   assert.equal(verdict?.blockerSummary, "offline");
   assert.deepEqual(server.bodies.filter(b => "fields" in b).map(b => b.model), ["liquid/x1"]);
-  assert(server.bodies.filter(b => "questions" in b).every(b => b.model === "liquid/d1.3-ultra"));
+  assert.deepEqual(new Set(server.bodies.filter(b => "questions" in b).map(b => b.model)), new Set(["custom-decision"]));
 });

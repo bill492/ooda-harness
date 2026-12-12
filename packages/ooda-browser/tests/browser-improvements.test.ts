@@ -24,35 +24,6 @@ function makeCtx(workspace: string, sessionId = "s1"): ToolCallContext {
   };
 }
 
-test("browser tool declares focus and all parameters and defaults snapshot diff to true when baseline exists", () => {
-  const calls: Array<{ selector?: string; diff: boolean }> = [];
-  const fakeManager = {
-    actionTimeoutMs: 5_000,
-    screenshotFormat: "png" as const,
-    screenshotQuality: 80,
-    async snapshot(_owner: string, _id: string | undefined, _profile: string | undefined, selector: string | undefined, diff: boolean) {
-      calls.push({ selector, diff });
-      return diff ? "(no changes)" : "full-tree";
-    },
-  };
-  const tool = createBrowserTool(fakeManager as unknown as BrowserManager);
-  const props = tool.parameters.properties as Record<string, { type?: string }>;
-  assert.equal(props.focus?.type, "string");
-  assert.equal(props.all?.type, "boolean");
-
-  return (async () => {
-    const ctx = makeCtx(os.tmpdir());
-    await tool.execute({ action: "snapshot", focus: "pricing table" }, ctx);
-    await tool.execute({ action: "snapshot", diff: false }, ctx);
-    await tool.execute({ action: "snapshot", diff: true, selector: "main" }, ctx);
-    assert.deepEqual(calls, [
-      { selector: undefined, diff: true },
-      { selector: undefined, diff: false },
-      { selector: "main", diff: true },
-    ]);
-  })();
-});
-
 test("readTabConsole returns unread entries by default, supports all:true and since overrides, and preserves separate buffers", () => {
   const tab = {
     consoleMessages: [
@@ -139,6 +110,9 @@ test("ooda-browser integration: default snapshot diff, split console/network rin
   });
 
   const ctx = makeCtx(dir, "s-v028");
+  const props = tool.parameters.properties as Record<string, { type?: string }>;
+  assert.equal(props.focus?.type, "string");
+  assert.equal(props.all?.type, "boolean");
   const exec = async (params: Record<string, unknown>) => {
     const res = await tool.execute(params, ctx);
     const text = res.content[0]?.type === "text" ? res.content[0].text : "";
@@ -153,7 +127,7 @@ test("ooda-browser integration: default snapshot diff, split console/network rin
   assert.match(snap1.text, /Initial/);
 
   // 2. Second snapshot without diff param defaults to diff=true -> "(no changes — pass diff:false for full snapshot)".
-  const snap2 = await exec({ action: "snapshot", targetId });
+  const snap2 = await exec({ action: "snapshot", targetId, focus: "pricing table" });
   assert.match(snap2.text, /^\(no changes/);
   assert.match(snap2.text, /diff:false/);
 

@@ -300,12 +300,14 @@ test("tool whisperer skips non-pi runners and respects codemode overrides, maxTo
 
   // 6. Finite timeoutMs aborts slow scorer and fails open cleanly.
   cfg.runtime.toolWhisperer.timeoutMs = 30;
+  let slowSignal: AbortSignal | undefined;
   scorerImpl = async (_input, { signal }) => {
+    slowSignal = signal;
     await new Promise((resolve) => setTimeout(resolve, 150));
-    observedAborted = signal.aborted;
     return [{ name: "alpha_tool", score: 0.9 }];
   };
   await run("s5", "times out cleanly", { codemodeOverride: { mode: "only" } });
+  assert.equal(slowSignal?.aborted, true);
   assert.equal(lastRelevantBlock(), "");
 
   // 7. Thrown scorer error fails open cleanly.
