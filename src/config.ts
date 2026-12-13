@@ -201,7 +201,7 @@ export function defaultConfig(): OodaConfig {
       webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, webFetchMaxDownloadBytes: 10_485_760,
       killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20, webSearchTimeoutSec: 15,
       readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760, inlineBase64MaxChars: defaultInlineBase64MaxChars,
-      childEnvStrip: [...defaultChildEnvStrip] },
+      childEnvStrip: [...defaultChildEnvStrip], maxExitedProcesses: 100 },
     plugins: [],
     permissions: {
       mode: "autonomous",
@@ -580,6 +580,7 @@ const reloadableSchemas = {
     killGraceMs: nonnegativeInt, webSearchTimeoutSec: Type.Optional(seconds),
     readFileMaxChars: Type.Optional(nonnegativeInt), readFileMaxBytes: Type.Optional(nonnegativeInt),
     readFileMaxImageBytes: Type.Optional(nonnegativeInt), inlineBase64MaxChars: Type.Optional(nonnegativeInt),
+    maxExitedProcesses: Type.Optional(nonnegativeInt),
     childEnvStrip: Type.Array(Type.String({ minLength: 1 })),
   }),
   plugins: Type.Array(Type.Object({

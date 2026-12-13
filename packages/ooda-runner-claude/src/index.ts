@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer, typedRunnerFailure as typedFailure } from "@unblocklabs/ooda-sdk";
+import {
+  createStreamIdleWatchdog, defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, typedRunnerFailure as typedFailure,
+} from "@unblocklabs/ooda-sdk";
 import type {
   OodaHostContext, OodaPluginManifest, OodaRunner, RunnerFailureStage, RunnerRecordedToolCall,
   RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult, TypedRunnerFailure,
@@ -158,18 +160,23 @@ class ClaudeCliRunner implements OodaRunner {
     if (signal.aborted) return result();
     const tools = wireTools(this.host.listTools(req.allowedToolNames));
     if (signal.aborted) return result();
-    let cancelIdle: (() => void) | undefined;
-    let activeMcpCalls = 0;
     const mcpCallIds = new Set<string>();
-    const activeNativeTools = new Set<string>();
+    // Native tool_use id -> its parent_tool_use_id (undefined = top level); active host (MCP) calls are `mcp:`-keyed.
+    const nativeTools = new Map<string, string | undefined>();
     let finished = false;
-    const resetIdle = () => {
-      cancelIdle?.();
-      if (!(idleTimeoutSec > 0) || activeMcpCalls || activeNativeTools.size || finished || signal.aborted) return;
-      cancelIdle = startTimer(Math.min(idleTimeoutSec * 1_000, Number.MAX_SAFE_INTEGER), () => {
-        idle.abort();
-        this.host.logger.warn("Claude CLI idle timeout", { runId: req.runId, idleTimeoutSec, idleTimedOut: true });
-      });
+    const watchdog = createStreamIdleWatchdog(idleTimeoutSec, () => {
+      idle.abort();
+      this.host.logger.warn("Claude CLI idle timeout", { runId: req.runId, idleTimeoutSec, idleTimedOut: true });
+    });
+    const nativeToolStarted = (id: string, parent: string | undefined) => {
+      nativeTools.set(id, parent);
+      watchdog.toolStarted(id);
+    };
+    const nativeToolEnded = (id: string) => {
+      nativeTools.delete(id);
+      watchdog.toolEnded(id);
+      // A finished subagent cannot leave its own (or nested) orphaned tools pausing the watchdog.
+      for (const [child, owner] of nativeTools) if (owner === id) nativeToolEnded(child);
     };
     const bridge = await startMcpBridge(tools, { runId: req.runId, signal },
       async (name, args, call) => {
@@ -182,8 +189,8 @@ class ClaudeCliRunner implements OodaRunner {
           toolCallId, toolName: name, args, toolCalls, onEvent: req.onEvent, signal: call.signal,
           execute: () => this.host.executeTool(name, args, { ...call, toolCallId }),
           onActive: (delta) => {
-            activeMcpCalls += delta;
-            resetIdle();
+            if (delta > 0) watchdog.toolStarted(`mcp:${toolCallId}`);
+            else watchdog.toolEnded(`mcp:${toolCallId}`);
           },
         });
         if (!outcome.ok) throw outcome.error;
@@ -250,6 +257,7 @@ class ClaudeCliRunner implements OodaRunner {
           const settle = (err?: Error) => {
             if (finished) return;
             finished = true;
+            watchdog.stop();
             bridge.seal();
             if (err && !signal.aborted) reject(err);
             else resolveTurn();
@@ -286,7 +294,7 @@ class ClaudeCliRunner implements OodaRunner {
             if (expectedHandleId && typeof event.session_id === "string" && event.session_id !== expectedHandleId) return;
             const resultError = event.type === "result" && (event.is_error === true || event.subtype !== "success");
             if (!sent && event.type !== "control_response" && !resultError) return;
-            resetIdle();
+            watchdog.touch();
             switch (event.type) {
               case "control_response": {
                 const response = object(event.response);
@@ -331,6 +339,12 @@ class ClaudeCliRunner implements OodaRunner {
                   streamingNativeTools.delete(parent);
                   if (stream.type === "message_start") streamedMessage = false;
                 }
+                // A new message from the same agent means its earlier tool_use blocks resolved: a tool whose
+                // tool_result never arrived must not pause the idle watchdog forever. Parent-scoped, so a
+                // subagent's message never clears the outer agent's tools (or any active host MCP call).
+                if (stream.type === "message_start") {
+                  for (const [id, owner] of nativeTools) if (owner === parent) nativeToolEnded(id);
+                }
                 if (stream.type === "content_block_start") {
                   const part = object(stream.content_block);
                   observeAssistantContent(part);
@@ -346,8 +360,7 @@ class ClaudeCliRunner implements OodaRunner {
                   if (toolCallId !== undefined) {
                     blocks?.delete(stream.index);
                     if (!blocks?.size) streamingNativeTools.delete(parent);
-                    activeNativeTools.add(toolCallId);
-                    resetIdle();
+                    nativeToolStarted(toolCallId, parent);
                   }
                 }
                 if (stream.type !== "content_block_delta") break;
@@ -375,13 +388,12 @@ class ClaudeCliRunner implements OodaRunner {
                     typeof part.name === "string" && !part.name.startsWith(mcpPrefix) && !toolStarts.has(part.id)) {
                     const args = object(part.input);
                     const name = part.name;
-                    activeNativeTools.add(part.id);
-                    resetIdle();
+                    nativeToolStarted(part.id, typeof event.parent_tool_use_id === "string" ? event.parent_tool_use_id : undefined);
                     toolStarts.set(part.id, { name, time: Date.now(), args });
                     req.onEvent?.({ type: "tool_start", toolCallId: part.id, toolName: name, args });
                   }
                   if (part.type === "tool_result" && typeof part.tool_use_id === "string") {
-                    if (activeNativeTools.delete(part.tool_use_id)) resetIdle();
+                    nativeToolEnded(part.tool_use_id);
                     const tool = toolStarts.get(part.tool_use_id);
                     if (!tool) continue;
                     toolStarts.delete(part.tool_use_id);
@@ -419,14 +431,14 @@ class ClaudeCliRunner implements OodaRunner {
           lines.on("line", (line) => { void receive(line).catch(fail); });
           if (signal.aborted) stop();
           else {
-            resetIdle();
+            watchdog.touch();
             write({ type: "control_request", request_id: initializeId, request: {
               subtype: "initialize", appendSystemPrompt: req.systemPrompt,
             } });
           }
         });
       } finally {
-        cancelIdle?.();
+        watchdog.stop();
         signal.removeEventListener("abort", stop);
         lines.close();
         child.stdin.end();

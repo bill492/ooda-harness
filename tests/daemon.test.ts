@@ -127,11 +127,14 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         host.onEphemeralSessionEnded?.((event) => state.ephemeral.push(event));
         host.registerRpc('catalog', () => host.listToolCatalog?.());
         host.registerRpc('reload-authority', () => host.requestReload?.());
+        let bootReload;
+        host.registerRpc('boot-reload', () => bootReload);
         const boot = host.pluginConfig.boot;
         if (boot) registerService({ id: 'stall-startup',
           start() {
             console.log('fixture startup entered');
             if (boot === 'probe') return Promise.resolve();
+            if (boot === 'reload') { bootReload = host.requestReload(); return Promise.resolve(); }
             if (boot === 'reject') void Promise.reject(Error('fixture unhandled'));
             if (boot === 'throw') setImmediate(() => { throw Error('fixture uncaught'); });
             return new Promise(() => setInterval(() => {}, 1000));
@@ -1209,6 +1212,45 @@ test("quiesce cannot overlap an active configuration reload", { timeout: 5_000 }
   }
   assert.equal((await unixRequest(apiSocket, "/v1/quiesce", { leaseMs: 0, leaseToken: "reload-probe" })).status, 200);
   assert.equal((await unixRequest(apiSocket, "/v1/reload", {})).status, 409);
+});
+
+test("a reload requested mid-boot (e.g. SIGHUP) waits for boot to finish", { timeout: 8_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const internals = daemon as unknown as { configurePiSpillCleanup(): Promise<void>; applyReload(): Promise<unknown> };
+  const events: string[] = [];
+  let releaseBoot!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseBoot = resolve; });
+  const configure = internals.configurePiSpillCleanup.bind(daemon);
+  internals.configurePiSpillCleanup = async () => { await gate; return configure(); };
+  const apply = internals.applyReload.bind(daemon);
+  internals.applyReload = async () => { events.push("reload"); return apply(); };
+  const starting = daemon.start().then((bound) => { events.push("booted"); return bound; });
+  const reloading = daemon.reloadConfig();
+  await delay(50);
+  assert.deepEqual(events, [], "the reload must not run while boot() is in progress");
+  releaseBoot();
+  await starting;
+  await reloading;
+  assert.deepEqual(events, ["booted", "reload"]);
+});
+
+test("a fire-and-forget requestReload() from plugin start() queues behind boot and succeeds", { timeout: 8_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.plugins[0].config = { boot: "reload" };
+  await writeFile(configPath, JSON.stringify(cfg));
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const internals = daemon as unknown as { started: boolean; applyReload(): Promise<unknown> };
+  const reloads: boolean[] = [];
+  const apply = internals.applyReload.bind(daemon);
+  internals.applyReload = async () => { reloads.push(internals.started); return apply(); };
+  const { apiSocket } = await daemon.start();
+  const { status, body } = await unixRequest(apiSocket!, `/v1/plugins/${pluginId}/rpc/boot-reload`, { params: null });
+  assert.equal(status, 200, body);
+  assert.deepEqual(JSON.parse(body).result, { ok: true });
+  assert.deepEqual(reloads, [true], "the reload runs once, after boot completed");
 });
 
 // macOS sandboxing can reject fs.watch with EMFILE. Replace only the OS notification;

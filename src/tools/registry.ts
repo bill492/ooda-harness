@@ -539,6 +539,7 @@ export class ToolRegistry {
       return ctx.isCodemodeNested || !hasOversizedInlineBase64(result.content, this.inlineBase64MaxChars) ? result
         : await this.scrubInlineBase64(result, ctx.sessionId);
     } catch (err) {
+      isError = true; // e.g. the base64 scrub threw after a successful execute
       if (checkingGuard) block = { blockSource: "guard", guardReason: "tool guard failed" };
       return failure(`Tool "${name}" failed: ${errorMessage(err)}`);
     } finally {

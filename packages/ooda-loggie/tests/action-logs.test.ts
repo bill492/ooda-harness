@@ -192,3 +192,24 @@ test("HTTP 401/403 retain audit entries, back off with one probe batch, and flus
   assert.equal(errorsLogged.filter((message) => /rejected by HTTP/.test(message)).length, 1, "logged once until a 2xx");
   assert.equal(warnings.filter((message) => message.includes("upload failed")).length, 1, "only the 503 warns");
 });
+
+test("a payload rejection after a 401 proves the credential and restores full upload concurrency", { timeout: 5_000 }, async t => {
+  let requests = 0;
+  let inFlight = 0;
+  let concurrentWithFirst = 0;
+  const { start } = await listen(t, async (req, res) => {
+    await readUpload(req);
+    const n = ++requests;
+    if (n <= 4) return void res.writeHead(n < 4 ? 401 : 400).end();
+    inFlight++;
+    await delay(100);
+    // Measured before any 2xx lands (a 2xx would clear the auth backoff on its own).
+    if (n === 5) concurrentWithFirst = inFlight;
+    inFlight--;
+    res.writeHead(204).end();
+  });
+  const logs = await start(credential, { batchSize: 1, concurrency: 3, retryMinMs: 10 });
+  for (const name of ["a", "b", "c", "d", "e", "f"]) logs.offer(blocked(name));
+  await waitUntil(() => requests >= 5 && concurrentWithFirst > 0);
+  assert.equal(concurrentWithFirst, 3, "not stuck at the single-probe concurrency until the next 2xx");
+});

@@ -172,6 +172,71 @@ test("sensor schedule: repeated probe exceptions never stretch the interval towa
   assert.equal(sensor.nextProbeAt - sensor.lastProbeAt!, 20, "the base interval, not x2 per failure");
 });
 
+test("sensor runner: DB throws in wake() or probe() log, re-arm, and never reject unhandled", async (t) => {
+  const { db } = fixture(t);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const cfg = defaultConfig();
+  cfg.sensors.defaultIntervalSec = 0.5; // retry floor is 1 s
+  const warnings: string[] = [];
+  const runner = new SensorRunner({ db, cfg, logger: { warn: (message: string) => warnings.push(message) } });
+  let probes = 0;
+  runner.register({ id: "s", key: "s", demand: "always", intervalSec: 0.02, maxBackoffSec: 0,
+    probe: async () => { probes++; return { value: probes }; } });
+  const waitFor = async (done: () => boolean, label: string) => {
+    for (const deadline = Date.now() + 5_000; !done();) {
+      assert(Date.now() < deadline, label);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  // (a) A transient throw while scheduling re-arms instead of stalling forever.
+  const listDue = db.listDueSensors.bind(db);
+  let failSchedule = true;
+  db.listDueSensors = (now) => { if (failSchedule) { failSchedule = false; throw new Error("database is locked"); } return listDue(now); };
+  runner.start();
+  t.after(() => runner.stop());
+  assert.deepEqual(warnings, ["[sensors] schedule failed"]);
+  await waitFor(() => probes >= 2, "polling resumed after a transient schedule error");
+  // (b) getWorldState throws: recorded as a probe error; recordSensorProbe throws: logged, retried on a timer.
+  const getWorldState = db.getWorldState.bind(db);
+  db.getWorldState = () => { db.getWorldState = getWorldState; throw new Error("bad row"); };
+  await waitFor(() => db.listSensors().find(({ sensorId }) => sensorId === "s")?.lastError === "bad row", "probe error recorded");
+  const record = db.recordSensorProbe.bind(db);
+  db.recordSensorProbe = () => { db.recordSensorProbe = record; throw new Error("disk I/O error"); };
+  await waitFor(() => warnings.includes("[sensors] probe failed"), "probe failure logged");
+  const before = probes;
+  await waitFor(() => probes > before + 1, "polling resumed after a failed probe write");
+  await runner.stop();
+  assert.deepEqual(unhandled, []);
+});
+
+test("sensor runner: a failing probe write does not postpone a sooner-due healthy sensor", async (t) => {
+  const { db } = fixture(t);
+  const cfg = defaultConfig();
+  cfg.sensors.defaultIntervalSec = 30; // a 30 s retry, far beyond the healthy sensor's 20 ms cadence
+  const runner = new SensorRunner({ db, cfg, logger: { warn() {} } });
+  let healthy = 0;
+  runner.register({ id: "h", key: "h", demand: "always", intervalSec: 0.02, maxBackoffSec: 0,
+    probe: async () => ({ value: ++healthy }) });
+  // The failing probe settles after the healthy one has already re-armed the timer.
+  runner.register({ id: "f", key: "f", demand: "always", intervalSec: 0.02, maxBackoffSec: 0,
+    probe: async () => { await new Promise((resolve) => setTimeout(resolve, 10)); return { value: 1 }; } });
+  const record = db.recordSensorProbe.bind(db);
+  db.recordSensorProbe = (sensorId, ...rest) => {
+    if (sensorId === "f") throw new Error("disk I/O error");
+    return record(sensorId, ...rest);
+  };
+  runner.start();
+  t.after(() => runner.stop());
+  for (const deadline = Date.now() + 2_000; healthy < 5;) {
+    assert(Date.now() < deadline, `healthy sensor stalled after ${healthy} probes`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await runner.stop();
+});
+
 // --- v0.0.20–v0.0.23 compatibility (additive v1 DDL only) ---
 
 const columnsSql = (groups: Record<string, readonly (readonly [string, string])[]>) => Object.entries(groups)

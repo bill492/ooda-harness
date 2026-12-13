@@ -1211,6 +1211,46 @@ describe("macos_exec persistent code-CUA REPL", () => {
     ]);
   });
 
+  it("macos_exec does not count an action whose driver error proves no input was dispatched", async (t) => {
+    const { driver, lease, tool } = setupExec();
+    t.after(() => lease.dispose());
+    driver.pressKeys = async () => {
+      throw new PeekabooError("Key event rejected before dispatch", { code: "INPUT_REJECTED", retrySafe: true, mutationDispatched: false });
+    };
+    const { payload } = parseToolPayload(await tool.execute({ code: `await key("Return");` }, makeCtx()));
+    assert.equal(payload.code, "INPUT_REJECTED");
+    assert.equal(payload.actions, 0);
+    assert.equal(payload.retrySafe, true);
+    assert.equal(payload.mutationDispatched, false);
+  });
+
+  it("macos_exec keeps a fileDialog counted once Cmd+Shift+G ran, even if a later step proves no dispatch", async (t) => {
+    const { driver, lease, tool } = setupExec();
+    t.after(() => lease.dispose());
+    driver.pasteText = async () => {
+      throw new PeekabooError("Paste rejected before dispatch", { code: "INPUT_REJECTED", retrySafe: true, mutationDispatched: false });
+    };
+    const { payload } = parseToolPayload(await tool.execute({ code: `await fileDialog("/tmp/x.txt");` }, makeCtx()));
+    assert.equal(payload.code, "INPUT_REJECTED");
+    assert.ok(payload.actions >= 1);
+    assert.equal(payload.retrySafe, false);
+    assert.equal(payload.mutationDispatched, true);
+  });
+
+  it("macos_exec keeps a concurrent action's count when a sibling fails before dispatch", async (t) => {
+    const { driver, lease, tool } = setupExec({ vnc: resolveVncConfig({ enabled: true }) });
+    t.after(() => lease.dispose());
+    driver.appsData = { apps: [{ name: "SecurityAgent", pid: 999, is_active: true }] };
+    const { payload } = parseToolPayload(await tool.execute({
+      code: `await Promise.all([type("blocked"), key("Return", { via: "vnc" })]);`,
+    }, makeCtx()));
+    assert.equal(payload.code, "PROTECTED_AUTH");
+    assert.equal(payload.actions, 1);
+    assert.equal(payload.retrySafe, false);
+    assert.equal(payload.mutationDispatched, true);
+    assert.ok(!driver.calls.some((c) => c.method === "typeText"));
+  });
+
   it("macos_exec is not safe to retry after Enter opens a protected prompt", async (t) => {
     const { driver, lease, tool } = setupExec({ vnc: resolveVncConfig({ enabled: true }) });
     t.after(() => lease.dispose());

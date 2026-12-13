@@ -26,6 +26,8 @@ interface ManagedProcess extends ProcessOutput {
   exitCode: number | null;
   child: ChildProcess;
   closed: Promise<void>;
+  /** `closed` resolved: exited and process-group cleanup finished. */
+  settled?: boolean;
   killGraceMs: number;
   termination?: Promise<void>;
 }
@@ -110,6 +112,13 @@ export class ProcessManager {
       await rec.closed;
     }));
     this.processes.clear();
+  }
+
+  /** Evict the oldest settled records past `tools.maxExitedProcesses` (0 = unlimited); running ones are never evicted. */
+  private evictExited(max: number): void {
+    if (!(max > 0)) return;
+    const settled = [...this.processes.values()].filter((rec) => rec.settled).sort((a, b) => a.exitedAt! - b.exitedAt!);
+    for (const rec of settled.slice(0, Math.max(0, settled.length - max))) this.processes.delete(rec.id);
   }
 
   tool(cfg: OodaConfig): HarnessTool {
@@ -214,7 +223,11 @@ export class ProcessManager {
             rec.exitCode = code ?? -1;
             closeProcessOutput(rec);
             void stopProcess(rec, rec.killGraceMs, true)
-              .catch((err: unknown) => appendOutput(`\n[process] ${String(err)}\n`)).finally(close);
+              .catch((err: unknown) => appendOutput(`\n[process] ${String(err)}\n`)).finally(() => {
+                rec.settled = true;
+                close();
+                this.evictExited(nonnegativeInteger(cfg.tools.maxExitedProcesses, 100));
+              });
           });
           processes.set(id, rec);
           const error = await spawnError;

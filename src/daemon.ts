@@ -155,6 +155,7 @@ export class OodaDaemon {
   private reloadTail: Promise<unknown> = Promise.resolve();
   private activeReloads = 0;
   private startPromise?: Promise<Bound>;
+  private booting = false;
   private stopPromise?: Promise<void>;
   private started = false;
   private admission: Admission = { kind: "open" };
@@ -885,7 +886,12 @@ export class OodaDaemon {
   reloadConfig(): Promise<ReloadResult> {
     if (this.isQuiesced()) return Promise.reject(new DaemonDrainingError());
     this.activeReloads++;
-    const reload = this.reloadTail.then(() => this.applyReload()).finally(() => { this.activeReloads--; });
+    // A reload (SIGHUP, IPC, plugin) never runs concurrently with boot(): it waits for boot to settle.
+    const booted = this.booting ? this.startPromise?.then(() => {}, () => {}) : undefined;
+    const reload = this.reloadTail.then(() => booted).then(() => {
+      if (this.isQuiesced()) throw new DaemonDrainingError();
+      return this.applyReload();
+    }).finally(() => { this.activeReloads--; });
     this.reloadTail = reload.catch(() => {});
     return reload;
   }
@@ -1042,7 +1048,10 @@ export class OodaDaemon {
 
   async start(): Promise<Bound> {
     if (this.stopPromise) throw new Error("Daemon closed");
-    this.startPromise ??= this.boot();
+    if (!this.startPromise) {
+      this.booting = true;
+      this.startPromise = this.boot().finally(() => { this.booting = false; });
+    }
     try {
       return await this.startPromise;
     } catch (err) {

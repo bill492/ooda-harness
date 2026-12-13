@@ -3,7 +3,10 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import { Check } from "typebox/value";
-import { defineOodaPlugin, isRecord, isSilentReply, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer, typedRunnerFailure as typedFailure } from "@unblocklabs/ooda-sdk";
+import {
+  createStreamIdleWatchdog, defineOodaPlugin, isRecord, isSilentReply, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer,
+  typedRunnerFailure as typedFailure,
+} from "@unblocklabs/ooda-sdk";
 import type {
   OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerFailureStage,
   RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult, TypedRunnerFailure,
@@ -358,20 +361,14 @@ class CodexCliRunner implements OodaRunner {
     const endedTools = new Set<string>();
     let turn: Turn | undefined;
     let cancelInterrupt: (() => void) | undefined;
-    let cancelIdle: (() => void) | undefined;
-    let activeHostTools = 0;
     let peerShutdown: Promise<void> | undefined;
     const stopPeer = (): Promise<void> => peerShutdown ??= peer.close();
-    const clearIdleWatchdog = () => {
-      cancelIdle?.();
-      cancelIdle = undefined;
-    };
     let settle!: (error?: Error, interrupted?: boolean) => void;
     const completion = new Promise<boolean>((resolve, reject) => {
       settle = (error, interrupted) => {
         if (turn?.phase === "terminal") return;
         turn = { phase: "terminal" };
-        clearIdleWatchdog();
+        watchdog.stop();
         stopPeer();
         toolAbort.abort();
         if (error && !signal.aborted) reject(error);
@@ -386,24 +383,24 @@ class CodexCliRunner implements OodaRunner {
       const failure = codexTurnFailure(error, stage());
       return failure ? new OodaRunnerError(failure, { message }) : new Error(message);
     };
-    const hasActiveToolWork = () => activeHostTools > 0 || nativeTools.size > 0;
+    // Active host (`host:`-keyed) and native tool calls pause the watchdog; it only runs while the turn is running.
+    const watchdog = createStreamIdleWatchdog(cfg.idleTimeoutSec, () => {
+      const current = turn;
+      if (current?.phase !== "running" || signal.aborted) return;
+      this.host.logger.warn("Codex CLI turn idle timeout", { runId: req.runId, idleTimeoutSec: cfg.idleTimeoutSec });
+      try {
+        peer.write({
+          id: peer.allocateId(),
+          method: "turn/interrupt",
+          params: { threadId: current.threadId, turnId: current.turnId },
+        });
+      } catch { /* Peer may already be closing or broken. */ }
+      settle(new OodaRunnerError(typedFailure("timeout", "runner", true, stage(), { code: "idle_timeout" }),
+        { message: `Codex turn stalled for ${cfg.idleTimeoutSec}s` }));
+    });
     const refreshIdleWatchdog = () => {
-      clearIdleWatchdog();
-      if (!(cfg.idleTimeoutSec > 0) || turn?.phase !== "running" || hasActiveToolWork() || signal.aborted) return;
-      cancelIdle = startTimer(Math.min(cfg.idleTimeoutSec * 1_000, Number.MAX_SAFE_INTEGER), () => {
-        const current = turn;
-        if (current?.phase !== "running" || hasActiveToolWork() || signal.aborted) return;
-        this.host.logger.warn("Codex CLI turn idle timeout", { runId: req.runId, idleTimeoutSec: cfg.idleTimeoutSec });
-        try {
-          peer.write({
-            id: peer.allocateId(),
-            method: "turn/interrupt",
-            params: { threadId: current.threadId, turnId: current.turnId },
-          });
-        } catch { /* Peer may already be closing or broken. */ }
-        settle(new OodaRunnerError(typedFailure("timeout", "runner", true, stage(), { code: "idle_timeout" }),
-          { message: `Codex turn stalled for ${cfg.idleTimeoutSec}s` }));
-      });
+      if (turn?.phase === "running" && !signal.aborted) watchdog.touch();
+      else watchdog.pause();
     };
 
     const toolFailure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
@@ -430,7 +427,8 @@ class CodexCliRunner implements OodaRunner {
         toolCallId: callId, toolName: name, args, toolCalls: tracker.toolCalls, onEvent: req.onEvent, signal: toolSignal,
         execute: () => this.host.executeTool(name, args, { runId: req.runId, toolCallId: callId, signal: toolSignal }),
         onActive: (delta) => {
-          activeHostTools += delta;
+          if (delta > 0) watchdog.toolStarted(`host:${callId}`);
+          else watchdog.toolEnded(`host:${callId}`);
           refreshIdleWatchdog();
         },
         deferStartUntilAccepted: invalid,
@@ -456,10 +454,12 @@ class CodexCliRunner implements OodaRunner {
       const args = item.type === "commandExecution" ? { command: item.command } : object(item.arguments);
       if (!complete && !nativeTools.has(item.id)) {
         nativeTools.set(item.id, { time: Date.now(), args });
+        watchdog.toolStarted(item.id);
         req.onEvent?.({ type: "tool_start", toolCallId: item.id, toolName: name, args });
       } else if (complete) {
         const start = nativeTools.get(item.id);
         nativeTools.delete(item.id);
+        watchdog.toolEnded(item.id);
         endedTools.add(item.id);
         const durationMs = start ? Date.now() - start.time : 0;
         const isError = ["failed", "declined", "interrupted"].includes(String(item.status)) ||
@@ -489,7 +489,7 @@ class CodexCliRunner implements OodaRunner {
       turn = current.phase === "starting"
         ? { phase: "interrupting", threadId: current.threadId, provisionalEvents: current.provisionalEvents }
         : { phase: "interrupting", threadId: current.threadId, turnId };
-      clearIdleWatchdog();
+      watchdog.stop();
       toolAbort.abort();
       cancelInterrupt = startTimer(1_500, () => settle());
       if (turnId) sendInterrupt(current.threadId, turnId);
@@ -692,7 +692,7 @@ class CodexCliRunner implements OodaRunner {
         aborted = await Promise.race([completion, ...(isTerminal() ? [] : [start()])]);
       } finally {
         turn = { phase: "terminal" };
-        clearIdleWatchdog();
+        watchdog.stop();
         toolAbort.abort();
         signal.removeEventListener("abort", interrupt);
         cancelInterrupt?.();

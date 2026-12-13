@@ -967,6 +967,18 @@ describe("Screen Sharing refresh completeness, zlib robustness & multi-monitor m
     assert.equal(server.sessions.length, 2);
   });
 
+  it("an in-flight zlib inflate rejects with the close reason when the connection closes", async (t) => {
+    const server = await startServer(t, { securityTypes: [2], expectPassword: "pw", onUpdateRequest: rawResponder(base) });
+    const client = makeClient(t, vncConfig(server.port, { password: "pw" }));
+    await client.captureScreen();
+    const conn = (client as unknown as { conn: { inflate(data: Buffer, expected: number): Promise<Buffer>; close(reason: unknown): void } }).conn;
+    const reason = new PeekabooError("Screen Sharing operation timed out", { code: "VNC_TIMEOUT" });
+    const inflating = conn.inflate(zlib.deflateSync(Buffer.alloc(48)).subarray(0, 4), 48);
+    conn.close(reason);
+    const settled = await Promise.race([inflating.then(() => "resolved", (err: unknown) => err), delay(1_000, "pending")]);
+    assert.equal(settled, reason);
+  });
+
   it("caches the display mapping only after resolveDisplay succeeds (no sticky identity fallback)", async (t) => {
     const server = await startServer(t, { securityTypes: [2], expectPassword: "pw", onUpdateRequest: rawResponder(base) });
     let calls = 0;

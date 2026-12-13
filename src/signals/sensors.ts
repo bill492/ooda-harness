@@ -93,6 +93,7 @@ export class SensorRunner {
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly abort = new AbortController();
   private cancelTimer?: () => void;
+  private nextWakeAt?: number;
   private started = false;
   /** The `sensors` config (replaced on hot reload) and plugin count the persisted definitions reflect. */
   private reconciled?: { config: OodaConfig["sensors"]; plugins: number; ids: string[] };
@@ -165,6 +166,7 @@ export class SensorRunner {
     this.started = false;
     this.abort.abort(new Error("Sensors stopped"));
     this.cancelTimer?.();
+    this.nextWakeAt = undefined;
     await Promise.allSettled(this.inflight.values());
   }
 
@@ -173,6 +175,7 @@ export class SensorRunner {
     if (!this.started) return;
     this.cancelTimer?.();
     this.cancelTimer = undefined;
+    this.nextWakeAt = undefined;
     const { db } = this.options;
     try {
       db.expireWatches(); // an expired watch no longer demands its sensor
@@ -181,25 +184,44 @@ export class SensorRunner {
       const now = Date.now();
       for (const sensor of db.listDueSensors(now)) {
         if (this.inflight.has(sensor.sensorId)) continue;
-        const task = this.probe(sensor).finally(() => { this.inflight.delete(sensor.sensorId); this.wake(); });
+        // A probe never rejects unhandled (main.ts treats that as fatal); a failed one retries on a timer, not in a hot loop.
+        const task = this.probe(sensor).then(() => true, (err) => {
+          if (!this.abort.signal.aborted) this.options.logger?.warn("[sensors] probe failed", { sensorId: sensor.sensorId, error: errorMessage(err) });
+          return false;
+        }).then((ok) => { this.inflight.delete(sensor.sensorId); if (ok) this.wake(); else this.retryLater(); });
         this.inflight.set(sensor.sensorId, task);
       }
       // An in-flight probe re-arms the timer when it settles.
       const next = Math.min(...db.listSensors({ activeOnly: true }).filter(({ sensorId }) => !this.inflight.has(sensorId))
         .map(({ nextProbeAt }) => nextProbeAt));
-      if (Number.isFinite(next)) this.cancelTimer = startTimer(Math.max(0, next - now), () => this.wake());
+      if (Number.isFinite(next)) {
+        this.nextWakeAt = Math.max(now, next);
+        this.cancelTimer = startTimer(this.nextWakeAt - now, () => this.wake());
+      }
     } catch (err) {
       if (!this.abort.signal.aborted) this.options.logger?.warn("[sensors] schedule failed", { error: errorMessage(err) });
+      this.retryLater();
     }
+  }
+
+  /** A transient DB error must not stall polling: ensure a wake within the base interval (1–60 s), keeping any earlier one. */
+  private retryLater(): void {
+    if (!this.started || this.abort.signal.aborted) return;
+    const delayMs = Math.max(1000, Math.min(this.cfg.sensors.defaultIntervalSec * 1000, 60_000));
+    const retryAt = Date.now() + delayMs;
+    if (this.nextWakeAt !== undefined && this.nextWakeAt <= retryAt) return;
+    this.cancelTimer?.();
+    this.nextWakeAt = retryAt;
+    this.cancelTimer = startTimer(delayMs, () => this.wake());
   }
 
   private async probe(sensor: SensorStateRecord): Promise<void> {
     const { db } = this.options;
     const plugin = sensor.origin === "plugin" ? this.plugins.get(sensor.sensorId) : undefined;
-    const prev = db.getWorldState(sensor.key);
     let changed: boolean | null = null;
     let error: string | null = null;
     try {
+      const prev = db.getWorldState(sensor.key);
       const result = await withTimeoutSignal(sensor.timeoutMs, this.abort.signal, () => new Error(`Sensor ${sensor.sensorId} timed out`),
         (signal) => plugin ? plugin.probe({ signal, prev })
           : probeBuiltin(sensor.spec as unknown as SensorSpec, { signal, prev, workspace: this.cfg.agent.workspace,

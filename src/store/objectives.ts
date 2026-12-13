@@ -372,6 +372,12 @@ type Patch = Partial<Record<
 
 /** Version-checked single-row update. Returns null when another writer won the race. */
 function patchObjective(db: DatabaseSync, current: ObjectiveRecord, patch: Patch, now: number): ObjectiveRecord | null {
+  // Progress during check-in grace cancels the check-in and starts a new episode (fresh `obj_checkin` op ID);
+  // otherwise `last_progress_at > final_checkin_sent_at` leaves the row neither check-in- nor park-eligible.
+  if (typeof patch.last_progress_at === "number" && current.finalCheckinSentAt !== null && typeof patch.final_checkin_sent_at !== "number") {
+    patch = { ...patch, final_checkin_sent_at: null,
+      episode: typeof patch.episode === "number" && patch.episode > current.episode ? patch.episode : current.episode + 1 };
+  }
   const entries = Object.entries(patch).filter(([, value]) => value !== undefined) as [string, SQLInputValue][];
   const sets = entries.map(([column]) => `${column} = ?`);
   const row = db.prepare(`UPDATE objectives SET ${[...sets, "version = version + 1", "updated_at = ?"].join(", ")}
@@ -680,6 +686,10 @@ const terminalNoteKinds = "('attempt_ended', 'attempt_terminal', 'judge_verdict'
 export function reconcileObjectivesOnStartup(db: DatabaseSync, now: number, initialCheckDelaySec: number): ObjectiveRecord[] {
   const noTerminalNote = `NOT EXISTS (SELECT 1 FROM objective_notes n WHERE n.objective_id = o.objective_id
     AND n.run_id = o.latest_run_id AND n.kind IN ${terminalNoteKinds})`;
+  // Self-heal rows stuck before patchObjective cancelled check-ins on progress (neither check-in- nor park-eligible).
+  db.prepare(`UPDATE objectives SET final_checkin_sent_at = NULL, episode = episode + 1, version = version + 1, updated_at = ?
+    WHERE status IN ${objectiveActiveStatusSql} AND parked_at IS NULL
+      AND final_checkin_sent_at IS NOT NULL AND last_progress_at >= final_checkin_sent_at`).run(now);
   const killed = db.prepare(`UPDATE objectives AS o SET parked_at = ?, next_check_at = NULL, version = version + 1, updated_at = ?
     WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.latest_run_id IS NOT NULL
       AND NOT ${runningChild}

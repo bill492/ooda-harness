@@ -753,6 +753,10 @@ class RfbConnection {
 
   close(reason: unknown): void {
     const err = reason instanceof Error ? reason : closedError();
+    // Destroying the inflater below would otherwise surface as a misleading "decoded 0 of N bytes" (or never settle).
+    const rejectInflate = this.inflateReject;
+    this.inflateReject = undefined;
+    rejectInflate?.(err);
     if (!this.closed) {
       this.closed = true;
       this.socket.destroy();

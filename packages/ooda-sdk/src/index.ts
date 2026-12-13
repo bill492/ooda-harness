@@ -100,6 +100,75 @@ export function startTimer(ms: number, fn: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
+export class StreamIdleError extends Error {
+  readonly code = "STREAM_IDLE_TIMEOUT";
+  readonly retryable = true;
+
+  constructor(timeoutSec: number) {
+    super(`Provider stream stalled for ${timeoutSec}s`);
+    this.name = "StreamIdleError";
+  }
+}
+
+export type StreamIdleWatchdog = ReturnType<typeof createStreamIdleWatchdog>;
+
+/**
+ * Stream idle watchdog shared by the core Pi runner and runner plugins: `touch()` re-arms on stream activity, and any
+ * active tool (`toolStarted`/`toolEnded`) pauses it. `timeoutSec <= 0` disables it; it fires `onStall` at most once.
+ */
+export function createStreamIdleWatchdog(timeoutSec: number, onStall: (err: StreamIdleError) => void) {
+  const activeTools = new Set<string>();
+  let stopped = false;
+  let cancel: (() => void) | undefined;
+
+  function arm(extraMs = 0): void {
+    pause();
+    if (stopped || activeTools.size || !(timeoutSec > 0)) return;
+    const duration = Math.min(Number.MAX_SAFE_INTEGER, timeoutSec * 1000 + Math.max(0, extraMs));
+    cancel = startTimer(duration, () => {
+      stop();
+      onStall(new StreamIdleError(timeoutSec));
+    });
+  }
+
+  function stop(): void {
+    stopped = true;
+    pause();
+  }
+
+  function pause(): void {
+    cancel?.();
+    cancel = undefined;
+  }
+
+  return {
+    touch(extraMs?: number): void {
+      arm(extraMs);
+    },
+    compaction(delayMs = 0): void {
+      // Pi consumes the summary via .result(), without normal stream events.
+      // Allow five idle windows per summary attempt, plus any announced retry
+      // delay. A stuck summary still expires; zero disables both watchdogs.
+      arm(timeoutSec * 4000 + delayMs);
+    },
+    toolStarted(id: string): void {
+      if (stopped) return;
+      if (activeTools.size === 0) pause();
+      activeTools.add(id);
+    },
+    toolEnded(id: string): void {
+      if (activeTools.delete(id) && !activeTools.size) arm();
+    },
+    resetTools(): void {
+      if (!activeTools.size) return;
+      activeTools.clear();
+      arm();
+    },
+    pause,
+    stop,
+  };
+}
+
 export async function raceAbort<T>(
   promise: Promise<T>, signal?: AbortSignal, abortError: () => Error = () => new DOMException("Aborted", "AbortError"),
 ): Promise<T> {
@@ -1523,7 +1592,7 @@ export interface OodaHostContext {
   /** Snapshot of live tool descriptors with host-assigned provenance (SDK 1.6). */
   listToolCatalog?(): Array<{ name: string; label: string; description: string; provenance: string }>;
 
-  /** Re-read and validate the daemon's configuration and authority files (SDK 1.6). */
+  /** Re-read and validate the daemon's configuration and authority files (SDK 1.6). Queues behind startup; do not await inside register() or service start(). */
   requestReload?(): Promise<{ ok: boolean; error?: string }>;
 
   /** Record or update an outbound intent/receipt in SQLite for crash reconciliation. */

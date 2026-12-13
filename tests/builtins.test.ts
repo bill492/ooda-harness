@@ -300,3 +300,43 @@ test("process run pipes input to stdin and closes cleanly when input is empty or
   assert.equal(ignored.isError, undefined);
   assert.equal(ignored.structuredContent?.exitCode, 0);
 });
+
+test("action telemetry reports isError when post-execute processing (the base64 scrub) throws", async (t) => {
+  const { cfg } = await fixture(t);
+  cfg.tools.inlineBase64MaxChars = 16;
+  const registry = new ToolRegistry(cfg);
+  registry.register({ name: "shot", label: "shot", description: "shot", parameters: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: `data:image/png;base64,${"A".repeat(64)}` }] }) });
+  registry.scrubInlineBase64 = async () => { throw new Error("disk full"); };
+  const actions: { isError: boolean }[] = [];
+  registry.observeActions((action) => actions.push(action));
+  const result = await registry.execute("shot", {}, {
+    agentId: cfg.agent.id, sessionId: "s", sessionKey: "cli:s", conversationId: "c", runId: "r", lane: "cli",
+    principal: { medium: "cli", chatType: "internal" }, workspace: cfg.agent.workspace,
+  });
+  assert.equal(result.isError, true);
+  assert.deepEqual(actions.map(({ isError }) => isError), [true]);
+});
+
+test("process keeps at most tools.maxExitedProcesses finished records (oldest first; 0 = unlimited), never running ones", async (t) => {
+  const { cfg, workspace } = await fixture(t);
+  const manager = new ProcessManager();
+  t.after(() => manager.stop());
+  const tool = manager.tool(cfg);
+  const ctx: ToolCallContext = { agentId: cfg.agent.id, sessionId: "s", sessionKey: "cli:s", conversationId: "c", runId: "r",
+    lane: "cli", principal: { medium: "cli", chatType: "internal" }, workspace };
+  const call = (params: Record<string, unknown>) => tool.execute(params, ctx);
+  const ids = async () => ((await call({ action: "list" })).structuredContent?.processes as { id: string }[]).map(({ id }) => id).sort();
+  const finish = async (id: string) => {
+    await call({ action: "start", id, command: "true" });
+    assert.equal((await call({ action: "wait", id })).structuredContent?.running, false);
+  };
+  assert.equal(cfg.tools.maxExitedProcesses, 100);
+  cfg.tools.maxExitedProcesses = 2;
+  await call({ action: "start", id: "live", command: "sleep 30" });
+  for (const id of ["a", "b", "c"]) await finish(id);
+  assert.deepEqual(await ids(), ["b", "c", "live"]);
+  cfg.tools.maxExitedProcesses = 0;
+  for (const id of ["d", "e"]) await finish(id);
+  assert.deepEqual(await ids(), ["b", "c", "d", "e", "live"]);
+});

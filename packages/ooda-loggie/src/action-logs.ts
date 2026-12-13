@@ -247,6 +247,8 @@ export class ActionLogs {
         throw error;
       }
       if (response.status < 400 || response.status >= 500 || error.retryable) throw error;
+      // Only an explicit payload rejection proves the credential was accepted (not e.g. 404/431).
+      if (response.status === 400 || response.status === 413 || response.status === 422) this.#authRejected = false;
       this.#logger.error(`Loggie discarded ${batch.length} action log entries rejected by HTTP ${response.status}`);
     }
     return batch;

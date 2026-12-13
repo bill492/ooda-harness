@@ -573,6 +573,7 @@ export interface OodaConfig {
     webSearchTimeoutSec?: number; // 0 = unlimited
     readFileMaxChars?: number; // 0 = unlimited
     readFileMaxBytes?: number; // 0 = unlimited
+    maxExitedProcesses?: number; // finished background processes kept for wait/log/list; 0 = unlimited
     readFileMaxImageBytes?: number; // 0 = unlimited
     /** Inline `data:<mime>;base64,` payloads at least this long are spilled out of tool text; 0 = unlimited. */
     inlineBase64MaxChars?: number;

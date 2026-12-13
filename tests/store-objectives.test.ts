@@ -263,6 +263,58 @@ test("stale objectives get one check-in, then park after grace; human ingress ne
   assert.equal(db.getObjective(id)?.version, parked.version);
 });
 
+test("progress during check-in grace cancels the check-in and starts a new episode", (t) => {
+  const { db, spawn, finish } = fixture(t);
+  const start = Date.now();
+  const a = spawn({}, start);
+  const id = a.objective!.objectiveId;
+  finish(a.child, "completed", { outcome: "blocked", blockerSummary: "Waiting on Bob" }, { now: start });
+  const stale = { autoParkAfterDays: 5, parkGraceHours: 24 };
+  const day6 = start + 6 * 86_400_000;
+  const [due] = db.listStaleObjectivesForCheckinOrPark({ ...stale, now: day6 }).checkin;
+  const sent = db.markFinalCheckinSentCas({ objectiveId: id, episode: due.episode, expectedLastProgressAt: due.lastProgressAt,
+    now: day6, parkGraceHours: 24 })!;
+
+  const { objective: reopened } = db.updateObjective({ objectiveId: id, status: "open", author: "U1", now: day6 + MIN });
+  assert.equal(reopened.finalCheckinSentAt, null);
+  assert.equal(reopened.episode, sent.episode + 1, "a fresh episode yields a fresh obj_checkin op ID");
+
+  // Before the fix this row was stuck forever: neither check-in- nor park-eligible.
+  const day12 = day6 + MIN + 6 * 86_400_000;
+  const [again] = db.listStaleObjectivesForCheckinOrPark({ ...stale, now: day12 }).checkin;
+  assert.equal(again?.objectiveId, id);
+  assert.ok(db.markFinalCheckinSentCas({ objectiveId: id, episode: again.episode, expectedLastProgressAt: again.lastProgressAt,
+    now: day12, parkGraceHours: 24 }));
+  const parked = db.autoParkObjectiveCas({ objectiveId: id, now: day12 + 25 * 3_600_000, parkGraceHours: 24 });
+  assert.equal(parked?.parkedAt, day12 + 25 * 3_600_000);
+});
+
+test("startup reconciliation self-heals a legacy row stuck with progress after its check-in", (t) => {
+  const { db, spawn, finish } = fixture(t);
+  const start = Date.now();
+  const a = spawn({}, start);
+  const id = a.objective!.objectiveId;
+  finish(a.child, "completed", { outcome: "blocked", blockerSummary: "Waiting on Bob" }, { now: start });
+  const stale = { autoParkAfterDays: 5, parkGraceHours: 24 };
+  const day6 = start + 6 * 86_400_000;
+  const [due] = db.listStaleObjectivesForCheckinOrPark({ ...stale, now: day6 }).checkin;
+  const sent = db.markFinalCheckinSentCas({ objectiveId: id, episode: due.episode, expectedLastProgressAt: due.lastProgressAt,
+    now: day6, parkGraceHours: 24 })!;
+  // A pre-fix progress write left final_checkin_sent_at set (simulated directly).
+  const sql = new DatabaseSync(db.dbPath);
+  sql.prepare("UPDATE objectives SET last_progress_at = ? WHERE objective_id = ?").run(day6 + MIN, id);
+  sql.close();
+
+  db.reconcileObjectivesOnStartup(day6 + 2 * MIN, 900);
+  const healed = db.getObjective(id)!;
+  assert.equal(healed.finalCheckinSentAt, null);
+  assert.equal(healed.episode, sent.episode + 1);
+  const day12 = day6 + MIN + 6 * 86_400_000;
+  assert.equal(db.listStaleObjectivesForCheckinOrPark({ ...stale, now: day12 }).checkin[0]?.objectiveId, id);
+  db.reconcileObjectivesOnStartup(day6 + 3 * MIN, 900);
+  assert.equal(db.getObjective(id)!.episode, healed.episode, "idempotent");
+});
+
 test("cron failures dedupe into one objective per job incarnation and close on recovery", (t) => {
   const { db, origin } = fixture(t);
   const now = Date.now();

@@ -168,7 +168,7 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
           const frames = deps.getFrames(ctx.sessionId);
           const logs: string[] = [];
           const displayed: Array<{ captured: CapturedScreen; protectedAuth: boolean }> = [];
-          let mutatedSinceLastDisplay = false;
+          let unobservedMutations = 0;
           let actionCount = 0;
           let lastVia: Transport | undefined;
           let desktopProtectedAuth = false;
@@ -268,13 +268,30 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               capSignal,
             );
             displayed.push({ captured, protectedAuth: protectedAuth || knownProtected });
-            mutatedSinceLastDisplay = false;
+            unobservedMutations = 0;
             return captured.frame;
           };
 
+          /** Counts one input action; the returned one-shot undo() retracts exactly this count. */
           const markMutated = () => {
-            mutatedSinceLastDisplay = true;
             actionCount += 1;
+            unobservedMutations += 1;
+            let undone = false;
+            return () => {
+              if (undone) return;
+              undone = true;
+              actionCount = Math.max(0, actionCount - 1);
+              unobservedMutations = Math.max(0, unobservedMutations - 1);
+            };
+          };
+          /** Runs ONE mutating driver call; a driver error proving nothing was sent (mutationDispatched: false) is not a mutation. */
+          const dispatchOnce = async <T>(call: () => Promise<T>): Promise<T> => {
+            const undo = markMutated();
+            try { return await call(); }
+            catch (err) {
+              if (err instanceof PeekabooError && err.mutationDispatched === false) undo();
+              throw err;
+            }
           };
 
           const guardedClick = async (x: number, y: number, ...[action, input]:
@@ -283,11 +300,10 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               : typeof input === "object" && input !== null ? input : { frameId: input };
             const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
             const via = await preparePointer(opts.via, action, frame);
-            markMutated();
             const click = action === "click"
               ? { button: input.button ?? "left", count: input.count ?? 1, modifiers: input.modifiers } as const
               : { button: action === "rightClick" ? "right" : "left", count: action === "doubleClick" ? 2 : 1 } as const;
-            await deps.driver.clickGlobal({ x: globalX, y: globalY, ...click, ...viaOpt(via) }, execSignal);
+            await dispatchOnce(() => deps.driver.clickGlobal({ x: globalX, y: globalY, ...click, ...viaOpt(via) }, execSignal));
             return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
           };
 
@@ -332,20 +348,17 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
             },
             focus: async (app: string) => {
               checkAppPolicy(deps.config, app);
-              markMutated();
-              await deps.driver.appFocus(app, execSignal);
+              await dispatchOnce(() => deps.driver.appFocus(app, execSignal));
               return frontmost(execSignal);
             },
             launch: async (app: string, opts: { openPaths?: string[]; newInstance?: boolean } = {}) => {
               checkAppPolicy(deps.config, app);
-              markMutated();
-              await deps.driver.appLaunch({ app, openPaths: opts.openPaths, newInstance: opts.newInstance }, execSignal);
+              await dispatchOnce(() => deps.driver.appLaunch({ app, openPaths: opts.openPaths, newInstance: opts.newInstance }, execSignal));
               return frontmost(execSignal);
             },
             quit: async (target: string | { app?: string; pid?: number; force?: boolean }) => {
               const opts = typeof target === "string" ? { app: target } : target;
-              markMutated();
-              return quitWithIdentity(deps.driver, deps.config, opts, execSignal);
+              return dispatchOnce(() => quitWithIdentity(deps.driver, deps.config, opts, execSignal));
             },
             click: (x: number, y: number, opts: ClickOpts = {}) => guardedClick(x, y, "click", opts),
             doubleClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "doubleClick", opts),
@@ -354,8 +367,7 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               const from = frames.resolvePoint(fromX, fromY, opts.frameId);
               const to = frames.resolvePoint(toX, toY, from.frame.frameId);
               const via = await preparePointer(opts.via, "drag", from.frame);
-              markMutated();
-              await deps.driver.dragGlobal({
+              await dispatchOnce(() => deps.driver.dragGlobal({
                 fromX: from.globalX,
                 fromY: from.globalY,
                 toX: to.globalX,
@@ -363,7 +375,7 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
                 durationMs: opts.durationMs,
                 modifiers: opts.modifiers,
                 ...viaOpt(via),
-              }, execSignal);
+              }, execSignal));
               return { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY], ...noteVia(via) };
             },
             scroll: async (direction: "up" | "down" | "left" | "right", amount?: number, opts: { x?: number; y?: number; frameId?: string } & ViaOpt = {}) => {
@@ -381,29 +393,25 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               }
               const ticks = amount ?? deps.config.defaultScrollAmount;
               const via = await preparePointer(opts.via, "scroll", frame, frame ?? frames.latest());
-              markMutated();
-              await deps.driver.scrollGlobal({ direction, amount: ticks, x: gx, y: gy, ...viaOpt(via) }, execSignal);
+              await dispatchOnce(() => deps.driver.scrollGlobal({ direction, amount: ticks, x: gx, y: gy, ...viaOpt(via) }, execSignal));
               return { direction, amount: ticks, ...noteVia(via) };
             },
             key: async (chords: string | string[], opts?: { delayMs?: number; holdMs?: number } & ViaOpt) => {
               const keys = splitKeys(chords);
               const { via } = await resolveActionVia(opts?.via, "key", frames.latest());
               const { via: _requested, ...timing } = opts ?? {};
-              markMutated();
-              await deps.driver.pressKeys(keys, keyOptsFor(via, opts === undefined ? undefined : timing), execSignal);
+              await dispatchOnce(() => deps.driver.pressKeys(keys, keyOptsFor(via, opts === undefined ? undefined : timing), execSignal));
               return { keys, ...noteVia(via) };
             },
             type: async (text: string, opts?: ViaOpt) => {
               const { via } = await resolveActionVia(opts?.via, "type", frames.latest());
-              markMutated();
-              await typeWithTransport(deps.driver, String(text), via, execSignal);
+              await dispatchOnce(() => typeWithTransport(deps.driver, String(text), via, execSignal));
               return { chars: String(text).length, ...noteVia(via) };
             },
             paste: async (text: string, opts?: ViaOpt) => {
               const { via, protectedAuth, explicit } = await resolveActionVia(opts?.via, "paste", frames.latest(), { needProtected: true });
               const typed = pasteTypesOverVnc(deps.config, via, explicit || protectedAuth);
-              markMutated();
-              await pasteWithTransport(deps.driver, String(text), via, execSignal, typed);
+              await dispatchOnce(() => pasteWithTransport(deps.driver, String(text), via, execSignal, typed));
               return { chars: String(text).length, ...noteVia(via), ...(typed ? { typed: true } : {}) };
             },
             fileDialog: async (targetPath: string, submitOrOpts: boolean | ({ submit?: boolean } & ViaOpt) = true, maybeOpts?: ViaOpt) => {
@@ -444,10 +452,10 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
           const failedAfterMutation = !ok && actionCount > 0;
 
           // Auto-capture ONE final screenshot if the script mutated after its last display(), or errored without displaying.
-          if ((mutatedSinceLastDisplay || (!ok && displayed.length === 0)) && !leaseSignal.aborted) {
+          if ((unobservedMutations > 0 || (!ok && displayed.length === 0)) && !leaseSignal.aborted) {
             try {
               // Settle only after input; a pre-input error screen has nothing to wait out.
-              if (mutatedSinceLastDisplay && deps.config.postActionSettleMs > 0) {
+              if (unobservedMutations > 0 && deps.config.postActionSettleMs > 0) {
                 await sleep(deps.config.postActionSettleMs, leaseSignal);
               }
               const route = lastVia === "vnc" ? { via: "vnc" as const, protectedAuth: false, observedFrontmost: undefined }
