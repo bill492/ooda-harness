@@ -5,7 +5,7 @@ import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, Sessio
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
+import { OodaRunnerError, startTimer, typedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
   ToolCallContext, ToolExecutionResult, TurnCompletionGate, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
@@ -238,13 +238,6 @@ export function piProviderFailure(errorMessage: string, response?: { status: num
     status, headers: response?.headers, body, ...(code && { code }), ...(errno && { cause: { code: errno } }),
   });
   return classifyRunnerFailure(evidence, { stage, runner: "pi" });
-}
-
-/** A Pi failure as an OodaRunnerError that keeps the provider's message for logs and callers. */
-function piRunnerError(failure: TypedRunnerFailure, message: string, cause?: unknown): OodaRunnerError {
-  const error = new OodaRunnerError(failure, cause === undefined ? undefined : { cause });
-  error.message = message;
-  return error;
 }
 
 /** Resolves after `ms`, or as soon as `signal` aborts. Never leaves a timer behind. */
@@ -486,8 +479,8 @@ export class PiRunner implements OodaRunner {
       const registry = new ModelRegistry(runtime);
       const model = registry.find(provider, modelId);
       if (!model) {
-        throw piRunnerError({ kind: "candidate_unavailable", stage: "preflight", scope: "model", retryable: false,
-          message: "candidate_unavailable [unknown_pi_model]", code: "unknown_pi_model" }, `Unknown Pi model: ${provider}/${modelId}`);
+        throw new OodaRunnerError(typedRunnerFailure("candidate_unavailable", "model", false, "preflight", { code: "unknown_pi_model" }),
+          { message: `Unknown Pi model: ${provider}/${modelId}` });
       }
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
@@ -1317,8 +1310,8 @@ export class PiRunner implements OodaRunner {
           persistence.state = { kind: "committed" };
         }
       }
-      const failed = stall ?? (providerError && !signal.aborted ? piRunnerError(piProviderFailure(providerError, lastResponse,
-        toolCalls.length ? "tool" : lastResponse && lastResponse.status >= 400 ? "connect" : "stream"), providerError) : undefined);
+      const failed = stall ?? (providerError && !signal.aborted ? new OodaRunnerError(piProviderFailure(providerError, lastResponse,
+        toolCalls.length ? "tool" : lastResponse && lastResponse.status >= 400 ? "connect" : "stream"), { message: providerError }) : undefined);
       if (failed) {
         if (deferredCommit) Object.defineProperty(failed, "deferredCommit", { value: deferredCommit, configurable: true });
         throw failed;

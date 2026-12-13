@@ -4,9 +4,9 @@ import { readFileSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer, typedRunnerFailure as typedFailure } from "@unblocklabs/ooda-sdk";
 import type {
-  OodaHostContext, OodaPluginManifest, OodaRunner, RunnerFailureKind, RunnerFailureScope, RunnerFailureStage, RunnerRecordedToolCall,
+  OodaHostContext, OodaPluginManifest, OodaRunner, RunnerFailureStage, RunnerRecordedToolCall,
   RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult, TypedRunnerFailure,
 } from "@unblocklabs/ooda-sdk";
 import {
@@ -24,24 +24,6 @@ function boundSummary(text: string, maxChars: number): string {
 }
 
 const mcpPrefix = `mcp__${HARNESS_MCP_NAME}__`;
-
-function typedFailure(kind: RunnerFailureKind, scope: RunnerFailureScope, retryable: boolean, stage: RunnerFailureStage,
-  extra: { httpStatus?: number; code?: string; retryAfterMs?: number } = {}): TypedRunnerFailure {
-  const code = extra.code && /^[A-Za-z0-9_.:-]{1,64}$/.test(extra.code) ? extra.code : undefined;
-  return {
-    kind, scope, retryable, stage,
-    message: `${kind}${extra.httpStatus ? ` (HTTP ${extra.httpStatus})` : ""}${code ? ` [${code}]` : ""}`,
-    ...(extra.httpStatus !== undefined && { httpStatus: extra.httpStatus }),
-    ...(code && { code }), ...(extra.retryAfterMs !== undefined && { retryAfterMs: extra.retryAfterMs }),
-  };
-}
-
-/** Wraps a failure as an OodaRunnerError that keeps the original message for logs and callers. */
-function runnerError(failure: TypedRunnerFailure, message: string, cause?: unknown): OodaRunnerError {
-  const error = new OodaRunnerError(failure, cause === undefined ? undefined : { cause });
-  error.message = message;
-  return error;
-}
 
 /**
  * Classifies a Claude CLI turn error from its API envelope (`API Error: 529 {"type":"error","error":{...}}`).
@@ -259,7 +241,7 @@ class ClaudeCliRunner implements OodaRunner {
           return Object.assign(new Error(message), { code: "MISSING_NATIVE_HANDLE" });
         }
         const failure = claudeApiFailure(details, stage());
-        return failure ? runnerError(failure, message) : new Error(message);
+        return failure ? new OodaRunnerError(failure, { message }) : new Error(message);
       };
       let stop = (): void => {};
       let unexpectedEof = false;
@@ -282,8 +264,8 @@ class ClaudeCliRunner implements OodaRunner {
             // A missing or non-executable CLI can never run this turn: skip the candidate.
             const code = object(err).code;
             if (code === "ENOENT" || code === "EACCES") {
-              settle(runnerError(typedFailure("candidate_unavailable", "runner", false, "preflight", { code: String(code) }),
-                `Claude CLI is not available: ${err.message}`, err));
+              settle(new OodaRunnerError(typedFailure("candidate_unavailable", "runner", false, "preflight", { code: String(code) }),
+                { message: `Claude CLI is not available: ${err.message}`, cause: err }));
             } else fail(err);
           });
           child.stdin.on("error", fail);

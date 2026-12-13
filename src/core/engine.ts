@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isOodaRunnerError, isRecord, OodaRunnerError } from "@unblocklabs/ooda-sdk";
+import { IngressDeniedError, isOodaRunnerError, isRecord, OodaRunnerError } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
   MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
@@ -225,7 +225,6 @@ export type ForkSurface = { tools: ForkToolSurface; provider?: string; model?: s
  * control checks compare like with like, but they are never presented or executable there.
  */
 const laneGatedTools = new Set(["objectives", "report_outcome"]);
-const turnDenied = "Turn denied by permissions.deny";
 const branchChanged = "Session branch changed before dispatch";
 function laneAllowsGatedTool(name: string, lane: TurnLane): boolean {
   return name === "objectives" ? lane !== "subagent" : lane === "subagent";
@@ -505,7 +504,7 @@ export class OodaEngine {
 
   private assertIngressAllowed(principal: Principal): void {
     if (matchesPrincipalList(this.cfg.permissions.deny, this.resolvePrincipalIdentity(principal))) {
-      throw new Error(turnDenied);
+      throw new IngressDeniedError();
     }
   }
 
@@ -622,7 +621,7 @@ export class OodaEngine {
     if (matchesPrincipalList(cfg.permissions.deny, principal) ||
       matchesPrincipalList(cfg.permissions.deny, this.resolvePrincipalIdentity(authority.principal))) {
       if (!this.db.settleDeniedIngress(ingress.eventId)) return duplicate();
-      throw new Error(turnDenied);
+      throw new IngressDeniedError();
     }
     // Ordered route candidates `[primary, ...fallbacks]`. Capability is checked here, authority after admission;
     // neither check ever widens what the turn may do.

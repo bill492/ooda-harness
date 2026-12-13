@@ -3,9 +3,9 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import { Check } from "typebox/value";
-import { defineOodaPlugin, isRecord, isSilentReply, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, isRecord, isSilentReply, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer, typedRunnerFailure as typedFailure } from "@unblocklabs/ooda-sdk";
 import type {
-  OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerFailureKind, RunnerFailureScope, RunnerFailureStage,
+  OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerFailureStage,
   RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult, TypedRunnerFailure,
 } from "@unblocklabs/ooda-sdk";
 import {
@@ -92,23 +92,6 @@ class RpcError extends Error {
   }
 }
 
-function typedFailure(kind: RunnerFailureKind, scope: RunnerFailureScope, retryable: boolean, stage: RunnerFailureStage,
-  extra: { httpStatus?: number; code?: string } = {}): TypedRunnerFailure {
-  const code = extra.code && /^[A-Za-z0-9_.:-]{1,64}$/.test(extra.code) ? extra.code : undefined;
-  return {
-    kind, scope, retryable, stage,
-    message: `${kind}${extra.httpStatus ? ` (HTTP ${extra.httpStatus})` : ""}${code ? ` [${code}]` : ""}`,
-    ...(extra.httpStatus !== undefined && { httpStatus: extra.httpStatus }), ...(code && { code }),
-  };
-}
-
-/** Wraps a failure as an OodaRunnerError that keeps the original message for logs and callers. */
-function runnerError(failure: TypedRunnerFailure, message: string, cause?: unknown): OodaRunnerError {
-  const error = new OodaRunnerError(failure, cause === undefined ? undefined : { cause });
-  error.message = message;
-  return error;
-}
-
 /**
  * Classifies a Codex turn error from its structured `codexErrorInfo` (a bare variant name, or a single-key
  * object such as `{ responseStreamDisconnected: { httpStatusCode: 502 } }`). Undefined when unstructured.
@@ -174,8 +157,8 @@ class AppServer {
     this.child.on("error", (error: Error & { code?: unknown }) => {
       // A missing or non-executable CLI can never run this turn: skip the candidate.
       if (error.code === "ENOENT" || error.code === "EACCES") {
-        fail(runnerError(typedFailure("candidate_unavailable", "runner", false, "preflight", { code: String(error.code) }),
-          `Codex CLI is not available: ${error.message}`, error));
+        fail(new OodaRunnerError(typedFailure("candidate_unavailable", "runner", false, "preflight", { code: String(error.code) }),
+          { message: `Codex CLI is not available: ${error.message}`, cause: error }));
       } else fail(error);
     });
     this.child.stdin.on("error", fail);
@@ -401,7 +384,7 @@ class CodexCliRunner implements OodaRunner {
     const stage = (): RunnerFailureStage => !submitted ? "connect" : tracker.toolCalls.length || tools.size || nativeTools.size ? "tool" : "stream";
     const turnFailure = (error: unknown, message: string): Error => {
       const failure = codexTurnFailure(error, stage());
-      return failure ? runnerError(failure, message) : new Error(message);
+      return failure ? new OodaRunnerError(failure, { message }) : new Error(message);
     };
     const hasActiveToolWork = () => activeHostTools > 0 || nativeTools.size > 0;
     const refreshIdleWatchdog = () => {
@@ -418,8 +401,8 @@ class CodexCliRunner implements OodaRunner {
             params: { threadId: current.threadId, turnId: current.turnId },
           });
         } catch { /* Peer may already be closing or broken. */ }
-        settle(runnerError(typedFailure("timeout", "runner", true, stage(), { code: "idle_timeout" }),
-          `Codex turn stalled for ${cfg.idleTimeoutSec}s`));
+        settle(new OodaRunnerError(typedFailure("timeout", "runner", true, stage(), { code: "idle_timeout" }),
+          { message: `Codex turn stalled for ${cfg.idleTimeoutSec}s` }));
       });
     };
 
@@ -728,8 +711,8 @@ class CodexCliRunner implements OodaRunner {
       // An RPC timeout (e.g. `initialize` / `thread/start` before the prompt was submitted) is a typed outage:
       // `connect` before turn/start (nothing reached the model; safe to route around), post-submit otherwise.
       if (!(err instanceof OodaRunnerError) && object(err).code === RPC_TIMEOUT) {
-        err = runnerError(typedFailure("timeout", "runner", true, stage(), { code: "rpc_timeout" }),
-          err instanceof Error ? err.message : "Codex RPC timed out", err);
+        err = new OodaRunnerError(typedFailure("timeout", "runner", true, stage(), { code: "rpc_timeout" }),
+          { message: err instanceof Error ? err.message : "Codex RPC timed out", cause: err });
       }
       if (err instanceof Error && tracker.toolCalls.length) Object.assign(err, { partialToolCalls: tracker.toolCalls });
       throw err;

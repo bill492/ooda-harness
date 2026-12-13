@@ -383,7 +383,8 @@ export function recordSensorProbe(db: DatabaseSync, sensorId: string, outcome: {
   if (!current) return null;
   const sensor = mapSensor(current);
   // A skipped tick (`changed: null`) or an error keeps the backoff step; a change resets it.
-  const ticks = outcome.changed === true ? 0 : outcome.changed === false ? sensor.unchangedTicks + 1 : sensor.unchangedTicks;
+  const ticks = outcome.changed === true ? 0
+    : outcome.changed === false && outcome.error == null ? sensor.unchangedTicks + 1 : sensor.unchangedTicks;
   const next = Math.min(now + sensorDelayMs(sensor.intervalSec, sensor.maxBackoffSec, ticks), 8_640_000_000_000_000);
   return mapSensor(db.prepare(`UPDATE sensors SET unchanged_ticks = ?, next_probe_at = ?, last_probe_at = ?, last_error = ?, updated_at = ?
     WHERE sensor_id = ? RETURNING *`).get(ticks, next, now, outcome.error ?? null, now, sensorId)!);

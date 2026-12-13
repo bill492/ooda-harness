@@ -22,6 +22,7 @@ import { HarnessEventBus } from "./core/events.ts";
 import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { validateCronPolicyReferences } from "./cron/read.ts";
+import { cronDeliveryTarget } from "./cron/schema.ts";
 import { createCronTools } from "./cron/tools.ts";
 import { rawPrincipal, type IdentitySnapshot } from "./identities.ts";
 import {
@@ -611,11 +612,9 @@ export class OodaDaemon {
   }
 
   private async deliverCron(job: CronJobRecord, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string): Promise<void> {
-    const { deliveryMedium: medium, deliveryChannel: channelId } = job;
-    if (!medium || !channelId) throw new Error("Cron announcement requires a medium and channel");
-    const creator = job.creatorPrincipal?.principal;
-    const accountId = creator?.medium === medium && creator.channelId === channelId ? creator.accountId : undefined;
-    const target: MediumDeliveryTarget = { channelId, threadId: job.deliveryThreadTs, ...(accountId && { accountId }) };
+    const medium = job.deliveryMedium;
+    const target = cronDeliveryTarget(job);
+    if (!medium || !target) throw new Error("Cron announcement requires a medium and channel");
     const source = turnRunId === undefined ? {} : { runId: turnRunId };
     const intent = {
       operationId: `cron:${run.id}`, sessionId: run.sessionId ?? this.db.ensureSession({

@@ -1,4 +1,5 @@
 import { dirname, join } from "node:path";
+import { isIngressDeniedError } from "@unblocklabs/ooda-sdk";
 import type { DispatchAcceptedTurnInput, IngestMessageInput, OodaHost, Principal, TurnLane } from "@unblocklabs/ooda-sdk";
 import { LoggieHttpError, LoggieOriginError, LoggieResponseSizeError, readResponseText, requireOk, type LoggieClient } from "./auth.ts";
 import { TURN_LANES, type LoggieConfig } from "./config.ts";
@@ -183,7 +184,7 @@ export async function ingestMeeting(
       : error instanceof LoggieOriginError ? "invalid or cross-origin detail URL"
       : error instanceof LoggieResponseSizeError ? "detail exceeds the configured size limit"
       : error instanceof LoggieHttpError && !error.retryable ? `detail request returned HTTP ${error.status}`
-      : error instanceof Error && error.message === "Turn denied by permissions.deny" ? "ingress denied by permissions.deny"
+      : isIngressDeniedError(error) ? "ingress denied by permissions.deny"
       : error instanceof Error && ["Committed session not found", "Committed ingress event not found on active branch"].includes(error.message)
         ? "committed ingress is no longer dispatchable"
       : undefined;

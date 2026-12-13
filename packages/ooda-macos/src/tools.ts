@@ -621,7 +621,10 @@ export function createMacosTools(deps: MacosToolDeps): OodaTool[] {
           }
 
           const explicitSettle = nonNegInt(params.settleMs);
-          const settleMs = explicitSettle !== undefined ? explicitSettle : deps.config.postActionSettleMs;
+          // The default settle is skipped only when no input can have landed: wait-only batches, or steps that failed
+          // with a definite `mutationDispatched: false`. Ambiguous stops (gated after focus_app, TIMEOUT) still settle.
+          const inputRan = receipts.some((r) => r.kind !== "wait" && (r.ok || r.mutationDispatched !== false));
+          const settleMs = explicitSettle ?? (inputRan ? deps.config.postActionSettleMs : 0);
           try {
             if (settleMs > 0) await sleep(settleMs, leaseSignal);
             // A prompt may have appeared during the batch: observe it over Screen Sharing.

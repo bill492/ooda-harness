@@ -197,7 +197,7 @@ export class SensorRunner {
     const { db } = this.options;
     const plugin = sensor.origin === "plugin" ? this.plugins.get(sensor.sensorId) : undefined;
     const prev = db.getWorldState(sensor.key);
-    let changed: boolean | null = false;
+    let changed: boolean | null = null;
     let error: string | null = null;
     try {
       const result = await withTimeoutSignal(sensor.timeoutMs, this.abort.signal, () => new Error(`Sensor ${sensor.sensorId} timed out`),

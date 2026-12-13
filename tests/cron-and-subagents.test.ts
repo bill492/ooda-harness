@@ -21,7 +21,7 @@ import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
-import type { ChildLifecycleEvent, ChildRunInfo, EphemeralSessionEndedEvent, OodaRunner, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+import type { ChildLifecycleEvent, ChildRunInfo, EphemeralSessionEndedEvent, OodaRunner, Principal, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 import { waitForChild } from "./helpers/subagents.ts";
 
 async function fixture(t: TestContext, deliver?: ConstructorParameters<typeof SubagentManager>[4]) {
@@ -1315,6 +1315,16 @@ test("cron test evaluates only the gate and writes only changed state on request
   await assert.rejects(access(join(f.cfg.agent.workspace, "unexpected-payload")), { code: "ENOENT" });
 });
 
+test("cron test previews the exact announcement target: the creator's accountId when present, omitted when absent", async (t) => {
+  const f = await fixture(t);
+  const creator = { ...f.ctx.principal, medium: "slack", channelId: "C1", accountId: "A" };
+  const target = async (principal: Principal) => (await f.scheduler.testJob(f.scheduler.upsertJob({ scheduleKind: "every",
+    scheduleExpr: "1h", payloadKind: "agentTurn", payloadText: "Ping", deliveryMode: "announce", deliveryMedium: "slack",
+    deliveryChannel: "C1", creatorPrincipal: { lane: "user", principal } }).id)).delivery.target;
+  assert.deepEqual(await target(creator), { channelId: "C1", threadId: null, accountId: "A" });
+  assert.deepEqual(await target({ ...creator, accountId: undefined }), { channelId: "C1", threadId: null });
+});
+
 test("trigger shell deadlines are honored and stuck scripts fail open", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   f.cfg.cron.triggerTimeoutSec = 1;
@@ -2014,19 +2024,24 @@ test("sessions_send rejects archived IDs and cannot retarget a queued prompt aft
   }
 });
 
-test("the builtin heartbeat skips its model turn while instructions, routing, and open work are unchanged", { timeout: 5000 }, async (t) => {
-  const f = await fixture(t);
-  f.cfg.cron.heartbeat.skipUnchanged = true;
-  const file = join(f.cfg.agent.workspace, "HEARTBEAT.md");
-  await writeFile(file, "Check the queue");
-  f.setResponse(async () => ({ text: "HEARTBEAT_OK" }));
+/** Fires the builtin heartbeat job directly, bypassing the schedule. */
+function heartbeatFire(f: Awaited<ReturnType<typeof fixture>>) {
   const now = Date.now();
   const job = { id: HEARTBEAT_CRON_ID, instanceId: HEARTBEAT_CRON_ID, name: "Heartbeat", enabled: true, timezone: "UTC",
     scheduleKind: "every", scheduleExpr: "3600", payloadKind: "heartbeat", payloadText: "", sessionTarget: "main",
     deliveryMode: "none", deliveryChannel: null, deliveryThreadTs: null, deliveryMedium: null, runner: null, model: null,
     thinking: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now, lastRunAt: null, nextRunAt: null,
     lastStatus: null, lastError: null };
-  const fire = () => (f.scheduler as unknown as { execute(job: unknown): Promise<{ status: string; summary: string | null }> }).execute(job);
+  return () => (f.scheduler as unknown as { execute(job: unknown): Promise<{ status: string; summary: string | null }> }).execute(job);
+}
+
+test("the builtin heartbeat skips its model turn while instructions, routing, and open work are unchanged", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.cron.heartbeat.skipUnchanged = true;
+  const file = join(f.cfg.agent.workspace, "HEARTBEAT.md");
+  await writeFile(file, "Check the queue");
+  f.setResponse(async () => ({ text: "HEARTBEAT_OK" }));
+  const fire = heartbeatFire(f);
   assert.equal((await fire()).status, "ok");
   const quiet = await fire();
   assert.equal(quiet.status, "skipped");
@@ -2047,4 +2062,19 @@ test("the builtin heartbeat skips its model turn while instructions, routing, an
   f.cfg.cron.heartbeat.skipUnchanged = false;
   assert.equal((await fire()).status, "ok");
   assert.equal(f.requests.length, 5, "skipUnchanged: false always runs");
+});
+
+test("work that lands during a heartbeat turn is not skipped on the next tick", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.cron.heartbeat.skipUnchanged = true;
+  await writeFile(join(f.cfg.agent.workspace, "HEARTBEAT.md"), "Check the inbox");
+  const inbox = (unread: number) => f.db.recordWorldState({ key: "inbox", value: { unread }, status: "ok", summary: null,
+    audience: { scope: "owner" } }, null, 0);
+  f.setResponse(async () => { inbox(1); return { text: "HEARTBEAT_OK" }; });
+  const fire = heartbeatFire(f);
+  assert.equal((await fire()).status, "ok");
+  f.setResponse(async () => ({ text: "HEARTBEAT_OK" }));
+  assert.equal((await fire()).status, "ok", "the mid-turn inbox change was never seen by a heartbeat");
+  assert.equal((await fire()).status, "skipped");
+  assert.equal(f.requests.length, 2);
 });

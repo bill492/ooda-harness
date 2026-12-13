@@ -446,7 +446,8 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
           // Auto-capture ONE final screenshot if the script mutated after its last display(), or errored without displaying.
           if ((mutatedSinceLastDisplay || (!ok && displayed.length === 0)) && !leaseSignal.aborted) {
             try {
-              if (deps.config.postActionSettleMs > 0) {
+              // Settle only after input; a pre-input error screen has nothing to wait out.
+              if (mutatedSinceLastDisplay && deps.config.postActionSettleMs > 0) {
                 await sleep(deps.config.postActionSettleMs, leaseSignal);
               }
               const route = lastVia === "vnc" ? { via: "vnc" as const, protectedAuth: false, observedFrontmost: undefined }

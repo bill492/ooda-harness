@@ -633,6 +633,8 @@ class McpManager {
   private rediscovery: RediscoveryConfig;
   private rediscoveryEpoch = new AbortController();
   private readonly degraded = new Map<string, string>();
+  /** The epoch each namespace's running rediscovery loop belongs to: at most one loop per namespace per epoch. */
+  private readonly rediscovering = new Map<string, AbortSignal>();
   private readonly registrationErrors = new Map<string, string>();
   private readonly published = new Map<string, Map<string, string>>();
   private readonly connections = new Map<string, Connection>();
@@ -739,32 +741,60 @@ class McpManager {
 
   private async rediscover(namespace: string, attempt = 1): Promise<void> {
     const { signal } = this.rediscoveryEpoch;
-    for (; !signal.aborted; attempt++) {
-      try {
-        const wait = attempt === 0 ? 0 : rediscoveryDelayMs(this.rediscovery, attempt);
-        if (wait === null) return;
-        for (let remaining = wait; remaining > 0; remaining -= MAX_TIMER_MS) {
-          await timers.setTimeout(Math.min(remaining, MAX_TIMER_MS), undefined, { signal, ref: false });
+    if (this.rediscovering.get(namespace) === signal) return;
+    this.rediscovering.set(namespace, signal);
+    try {
+      for (; !signal.aborted; attempt++) {
+        try {
+          const wait = attempt === 0 ? 0 : rediscoveryDelayMs(this.rediscovery, attempt);
+          if (wait === null) return;
+          for (let remaining = wait; remaining > 0; remaining -= MAX_TIMER_MS) {
+            await timers.setTimeout(Math.min(remaining, MAX_TIMER_MS), undefined, { signal, ref: false });
+          }
+          const ready = await this.connect(namespace, signal);
+          if (signal.aborted) return;
+          if (this.published.has(namespace)) {
+            if (this.degraded.has(namespace)) this.heal(namespace, ready.catalog);
+            return;
+          }
+          try { this.publish(new Map([[namespace, ready]]), { afterBoot: true }); }
+          catch (error) {
+            this.degraded.delete(namespace);
+            this.registrationErrors.set(namespace, errorMessage(error));
+            this.warn(namespace, error);
+          }
+          return;
+        } catch (error) {
+          if (signal.aborted) return;
+          this.markDegraded(namespace, error);
         }
-        const catalog = await this.connect(namespace, signal);
-        if (signal.aborted) return;
-        try { this.publish(new Map([[namespace, catalog]]), { afterBoot: true }); }
-        catch (error) {
-          this.degraded.delete(namespace);
-          this.registrationErrors.set(namespace, errorMessage(error));
-          this.warn(namespace, error);
-        }
-        return;
-      } catch (error) {
-        if (signal.aborted) return;
-        this.markDegraded(namespace, error);
       }
+    } finally {
+      if (this.rediscovering.get(namespace) === signal) this.rediscovering.delete(namespace);
     }
   }
 
   /**
-   * Register a discovered catalog. `afterBoot`: the namespace missed the host's boot-time policy validation (it was
-   * degraded, or added by reload), so its exact deny selectors are revalidated against this catalog *before* any of
+   * A published namespace is reachable again. Its exact deny selectors are revalidated against the *fresh* catalog only
+   * (a stale name of a renamed tool must not satisfy them); a mismatch fails it closed. Tools the server added during
+   * the outage are not exposed mid-run.
+   */
+  private heal(namespace: string, catalog: ReadonlyMap<string, RemoteTool>): void {
+    const published = this.published.get(namespace)!;
+    this.degraded.delete(namespace);
+    try {
+      const toolNames = [...catalog.keys()].flatMap(remote => published.get(remote) ?? []);
+      this.api.host.validateToolNamespace?.({ namespace, toolPrefix: toolPrefix(namespace), toolNames });
+      this.registrationErrors.delete(namespace);
+    } catch (error) {
+      this.registrationErrors.set(namespace, errorMessage(error));
+      this.warn(namespace, error);
+    }
+  }
+
+  /**
+   * Register a discovered catalog. `afterBoot`: the unpublished namespace missed the host's boot-time policy validation
+   * (it was degraded, or added by reload), so its exact deny selectors are revalidated against this catalog *before* any of
    * its tools is exposed; a mismatch (e.g. an upgrade renamed a denied tool) fails the namespace closed.
    */
   private publish(discovered: ReadonlyMap<string, Catalog>, { afterBoot = false }: { afterBoot?: boolean } = {}): void {
@@ -786,9 +816,11 @@ class McpManager {
         }
         for (const { name } of entries) occupied.add(name);
         for (const { name, remote } of entries) {
-          this.api.registerTool(wrapTool(() => {
+          this.api.registerTool(wrapTool(async () => {
             if (this.registrationErrors.has(namespace)) throw new Error(`MCP namespace ${namespace} failed registration`);
-            return this.connect(namespace);
+            const ready = await this.connect(namespace);
+            if (this.registrationErrors.has(namespace)) throw new Error(`MCP namespace ${namespace} failed registration`);
+            return ready;
           }, generation, name, remote), { mcpServer: namespace });
           published.set(remote.name, name);
           this.published.set(namespace, published);
@@ -950,7 +982,7 @@ class McpManager {
   private async open(namespace: string, connection: Connection, parentSignal: AbortSignal): Promise<ReadyConnection> {
     const { client, transport, filter, startupTimeoutMs: timeout } = connection;
     try {
-      return await withTimeoutSignal(timeout, parentSignal, () => new Error(`MCP startup timed out after ${timeout} ms`), async (signal) => {
+      const ready = await withTimeoutSignal(timeout, parentSignal, () => new Error(`MCP startup timed out after ${timeout} ms`), async (signal) => {
         signal.throwIfAborted();
         // The transport startup and initialized notification are not covered by MCP request timeouts.
         return await raceAbort((async () => {
@@ -973,8 +1005,17 @@ class McpManager {
           }
         })(), signal, () => signal.reason);
       });
+      if (this.degraded.has(namespace) && this.published.has(namespace)) this.heal(namespace, ready.catalog);
+      return ready;
     } catch (error) {
       this.close(namespace, connection);
+      // An on-demand reconnect of a published namespace failed: report it unreachable and heal in the background (the
+      // failed call is never replayed). Boot discovery is not yet published; rediscovery reports its own attempts.
+      if (this.published.has(namespace) && parentSignal === this.shutdown.signal && !parentSignal.aborted &&
+          !this.degraded.has(namespace)) {
+        this.markDegraded(namespace, error);
+        void this.rediscover(namespace);
+      }
       throw error;
     }
   }

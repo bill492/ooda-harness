@@ -383,7 +383,13 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
   });
   chrome.on("dialog", () => {});
 
+  let busyStarted = () => {};
   const server = createServer((req, res) => {
+    if (req.url === "/busy-start") {
+      res.writeHead(204).end();
+      busyStarted();
+      return;
+    }
     if (req.url === "/next") {
       res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><body>
         <h1>Page Two</h1>
@@ -771,40 +777,42 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
 
   // P1 regression (Fable): busy renderer sync loop MUST honor both timeoutMs and caller abort
   // during pinned batch evaluate (docHandle acquisition + evaluation)!
+  // The loop runs outside the tool's tab lane and signals its start with a synchronous XHR (an async request could queue
+  // behind the loop under --single-process); the returned promise settles when the loop exits.
+  const startBusyLoop = async () => {
+    let failed = (_error: unknown) => {};
+    const started = new Promise<void>((resolve, reject) => { busyStarted = resolve; failed = reject; });
+    const page = await manager.withTab("browser-session", undefined, targetId, undefined, async (tab) => tab.page);
+    const finished = page.evaluate((url) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", url, false);
+      xhr.send();
+      const end = Date.now() + 1500;
+      while (Date.now() < end) { /* spin */ }
+    }, `${baseUrl}/busy-start`).catch((error: unknown) => { failed(error); });
+    await started;
+    return { finished };
+  };
+  const busyTimeoutLoop = await startBusyLoop();
   const busyTimeoutStart = Date.now();
-  const busyTimeoutRes = await exec({
-    action: "act",
-    targetId,
-    requests: [
-      { kind: "evaluate", fn: "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 10); return 'busy'; }" },
-      { kind: "wait", timeoutMs: 30 },
-      { kind: "evaluate", fn: "() => 1", timeoutMs: 150 },
-    ],
-  });
+  const busyTimeoutRes = await exec({ action: "act", targetId, requests: [{ kind: "evaluate", fn: "() => 1", timeoutMs: 150 }] });
   const busyTimeoutElapsed = Date.now() - busyTimeoutStart;
   assert.equal(busyTimeoutRes.isError, true);
   assert.ok(busyTimeoutElapsed < 1000, `busy-renderer batch evaluate must honor timeoutMs (took ${busyTimeoutElapsed}ms)`);
-  // Let the 1500ms sync loop finish before arming the caller-abort probe
-  await delay(1550);
+  await busyTimeoutLoop.finished;
 
+  const busyAbortLoop = await startBusyLoop();
   const busyAbortController = new AbortController();
   const busyAbortStart = Date.now();
-  const busyAbortPromise = exec({
-    action: "act",
-    targetId,
-    requests: [
-      { kind: "evaluate", fn: "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 10); return 'busy'; }" },
-      { kind: "wait", timeoutMs: 30 },
-      { kind: "evaluate", fn: "() => 1", timeoutMs: 3000 },
-    ],
-  }, busyAbortController.signal);
+  const busyAbortPromise = exec({ action: "act", targetId, requests: [{ kind: "evaluate", fn: "() => 1", timeoutMs: 3000 }] },
+    busyAbortController.signal);
   await delay(150);
   busyAbortController.abort(new Error("abort busy evaluate"));
   const busyAbortRes = await busyAbortPromise;
   const busyAbortElapsed = Date.now() - busyAbortStart;
   assert.equal(busyAbortRes.isError, true);
   assert.ok(busyAbortElapsed < 1000, `busy-renderer batch evaluate must honor caller abort (took ${busyAbortElapsed}ms)`);
-  await delay(1550);
+  await busyAbortLoop.finished;
   const afterBusyShot = await exec({ action: "screenshot", targetId });
   assert.notEqual(afterBusyShot.isError, true, "tab must recover cleanly once renderer busy loop exits");
 

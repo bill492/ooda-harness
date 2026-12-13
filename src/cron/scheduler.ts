@@ -22,7 +22,7 @@ import { deadline, runShell } from "../tools/shell.ts";
 import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, heartbeatInstructions, type CronJobInstance, type CronRunScope } from "./read.ts";
-import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronDelivery, cronSessionKey, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
+import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronDelivery, cronDeliveryTarget, cronSessionKey, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string) => Promise<void>;
@@ -490,13 +490,15 @@ export class CronScheduler {
     const preview: DeliveryPreview = { mode, medium, target: channelId ? { channelId, threadId } : null,
       resolved: false, error: null, suppressesNoReply: true, wouldDeliverSample: false };
     if (mode !== "announce") return preview;
-    if (!medium || !preview.target) {
+    const target = cronDeliveryTarget(job);
+    if (!medium || !target) {
       preview.error = "Cron announcement requires a medium and channel";
       return preview;
     }
+    preview.target = target;
     try {
       this.shutdown.signal.throwIfAborted();
-      const resolved = await this.previewDestination?.(medium, preview.target, this.shutdown.signal);
+      const resolved = await this.previewDestination?.(medium, target, this.shutdown.signal);
       if (resolved) {
         preview.target = resolved;
         preview.resolved = true;
@@ -672,7 +674,7 @@ export class CronScheduler {
         let turnRunId: string | undefined;
         let commandError: string | undefined;
         let noReply = false;
-        let heartbeatPayload: string | undefined;
+        let heartbeatSnapshot: string | undefined;
         const lane = job.payloadKind === "heartbeat" ? "heartbeat" : "cron";
         const policy = this.liveJobPolicy(job, caller);
         objectivePolicy = policy;
@@ -712,12 +714,15 @@ export class CronScheduler {
         } else {
           const payload = job.payloadKind === "heartbeat"
             ? job.payloadText || await this.readHeartbeat() : job.payloadText;
-          // Zero-model skip: same instructions and same open work as the last successful builtin heartbeat.
-          if (job.id === HEARTBEAT_CRON_ID && !caller && this.cfg.cron.heartbeat.skipUnchanged !== false) heartbeatPayload = payload;
+          // Zero-model skip: same instructions and same open work as the last successful builtin heartbeat. The snapshot is
+          // taken before dispatch so work that lands mid-turn still differs on the next tick.
+          if (job.id === HEARTBEAT_CRON_ID && !caller && this.cfg.cron.heartbeat.skipUnchanged !== false && payload) {
+            heartbeatSnapshot = this.heartbeatFingerprint(payload);
+          }
           if (!payload && !gate.hasTrigger) {
             run.status = "skipped";
             run.summary = "No heartbeat instructions";
-          } else if (heartbeatPayload && this.heartbeatUnchanged(heartbeatPayload)) {
+          } else if (heartbeatSnapshot && this.heartbeatUnchanged(heartbeatSnapshot)) {
             run.status = "skipped";
             run.summary = "Heartbeat instructions and open work unchanged since the last successful heartbeat";
           } else {
@@ -773,9 +778,7 @@ export class CronScheduler {
             await this.deliverToChannel?.(job, run, output, this.shutdown.signal, turnRunId);
           }
           run.status = commandError ? "error" : "ok";
-          if (heartbeatPayload && run.status === "ok") {
-            this.lastHeartbeat = { fingerprint: this.heartbeatFingerprint(heartbeatPayload), at: Date.now() };
-          }
+          if (heartbeatSnapshot && run.status === "ok") this.lastHeartbeat = { fingerprint: heartbeatSnapshot, at: Date.now() };
         }
       } catch (err) {
         run.status = "error";
@@ -845,10 +848,10 @@ export class CronScheduler {
   }
 
   /** Unchanged since the last successful heartbeat, and that run is younger than `skipUnchangedMaxSec` (0 = no max). */
-  private heartbeatUnchanged(payload: string): boolean {
+  private heartbeatUnchanged(fingerprint: string): boolean {
     const last = this.lastHeartbeat;
     const maxSec = this.cfg.cron.heartbeat.skipUnchangedMaxSec ?? 0;
-    return last !== undefined && last.fingerprint === this.heartbeatFingerprint(payload)
+    return last !== undefined && last.fingerprint === fingerprint
       && !(maxSec > 0 && Date.now() - last.at >= maxSec * 1000);
   }
 

@@ -1,3 +1,4 @@
+import type { MediumDeliveryTarget } from "@unblocklabs/ooda-sdk";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { fallbackTargetsSchema, literals, thinkingLevelSchema } from "../config.ts";
@@ -93,6 +94,12 @@ export function cronDelivery(job: CronJob) {
   const creator = job.creatorPrincipal?.principal;
   return { medium: job.deliveryMedium ?? "", channelId: job.deliveryChannel, threadId: job.deliveryThreadTs,
     accountId: creator && creator.medium === job.deliveryMedium && creator.channelId === job.deliveryChannel ? creator.accountId ?? null : null };
+}
+
+/** The medium target an announcement posts to; `accountId` is omitted unless the creator's own account owns the channel. */
+export function cronDeliveryTarget(job: CronJob): MediumDeliveryTarget | null {
+  const delivery = cronDelivery(job);
+  return delivery && { channelId: delivery.channelId, threadId: delivery.threadId, ...(delivery.accountId && { accountId: delivery.accountId }) };
 }
 
 export function cronSessionKey({ id, instanceId, sessionTarget }: Pick<CronJobInstance, "id" | "instanceId" | "sessionTarget">): string {

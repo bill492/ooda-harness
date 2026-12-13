@@ -6,7 +6,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { matchSignal, OODA_PLUGIN_API_MINOR, type SignalRecord } from "@unblocklabs/ooda-sdk";
+import { defaultConfig } from "../src/config.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
+import { SensorRunner } from "../src/signals/sensors.ts";
 import { CURRENT_SCHEMA_VERSION, SignalInputError, StateDb } from "../src/store/db.ts";
 import {
   objectiveAdditiveColumns, objectiveDependentIndexes, objectivesAdditiveSchema, resilienceAdditiveColumns, resilienceAdditiveSchema, schema,
@@ -146,8 +148,28 @@ test("sensor schedule: x2 backoff while unchanged, cap (0 = uncapped), snap back
   assert.equal(db.recordSensorProbe("always", { changed: false }, 0)?.nextProbeAt, 20_000);
   assert.equal(db.recordSensorProbe("always", { changed: false }, 20_000)?.nextProbeAt, 60_000);
   assert.equal(db.recordSensorProbe("always", { changed: true }, 60_000)?.nextProbeAt, 70_000, "snaps back on change");
+  assert.equal(db.recordSensorProbe("always", { changed: false, error: "boom" }, 70_000)?.nextProbeAt, 80_000, "errors keep the step");
   db.cancelWatches(watch.objectiveId);
   assert.deepEqual(db.listSensors({ activeOnly: true }).map(({ sensorId }) => sensorId), ["always"]);
+});
+
+test("sensor schedule: repeated probe exceptions never stretch the interval toward max backoff", async (t) => {
+  const { db } = fixture(t);
+  let probes = 0;
+  const runner = new SensorRunner({ db, cfg: defaultConfig() });
+  runner.register({ id: "flaky", key: "flaky", demand: "always", intervalSec: 0.02, maxBackoffSec: 0,
+    probe: async () => { probes++; throw new Error("boom"); } });
+  runner.start();
+  t.after(() => runner.stop());
+  const row = () => db.listSensors().find(({ sensorId }) => sensorId === "flaky");
+  for (const deadline = Date.now() + 5_000; probes < 4 || row()?.lastError !== "boom";) {
+    assert(Date.now() < deadline, `sensor never reached 4 failed probes: probes=${probes} row=${JSON.stringify(row())}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await runner.stop();
+  const sensor = row()!;
+  assert.equal(sensor.unchangedTicks, 0);
+  assert.equal(sensor.nextProbeAt - sensor.lastProbeAt!, 20, "the base interval, not x2 per failure");
 });
 
 // --- v0.0.20–v0.0.23 compatibility (additive v1 DDL only) ---

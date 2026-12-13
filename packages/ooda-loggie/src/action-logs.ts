@@ -86,6 +86,8 @@ export class ActionLogs {
   #retryMs = 0;
   #limitReported = false;
   #damaged = false;
+  /** Set by HTTP 401/403, cleared by the next 2xx: while set, retries probe with one batch and the rejection is logged once. */
+  #authRejected = false;
   readonly #mine = ({ identity }: QueueEntry) => identity === this.#identity;
 
   constructor(client: LoggieClient, config: ActionLogsConfig, logger: OodaLogger, signal: AbortSignal) {
@@ -190,7 +192,6 @@ export class ActionLogs {
         this.#network = undefined;
         this.#retryMs = delivered ? 0 : this.#retryMs === 0 ? this.#config.retryMinMs
           : Math.min(this.#retryMs * 2, this.#config.retryMaxMs);
-        if (!delivered && !this.#signal.aborted) this.#logger.warn("Loggie action upload failed; retaining queued entries");
         this.#schedule(delivered ? 0 : this.#retryMs);
       });
     }, ms);
@@ -202,11 +203,17 @@ export class ActionLogs {
     if (this.#signal.aborted) return false;
     const entries = this.#entries.filter(this.#mine);
     const batches: Promise<AuditEntry[] | undefined>[] = [];
-    for (let i = 0; i < entries.length && batches.length < this.#config.concurrency; i += this.#config.batchSize) {
+    let failed = false; // Any failure other than a 401/403, which `#post` reports once until a 2xx.
+    const concurrency = this.#authRejected ? 1 : this.#config.concurrency;
+    for (let i = 0; i < entries.length && batches.length < concurrency; i += this.#config.batchSize) {
       const batch = entries.slice(i, i + this.#config.batchSize).map(({ entry }) => entry);
-      batches.push(this.#post(batch).catch(() => undefined));
+      batches.push(this.#post(batch).catch((error: unknown) => {
+        if (!(error instanceof LoggieHttpError && (error.status === 401 || error.status === 403))) failed = true;
+        return undefined;
+      }));
     }
     const results = await Promise.all(batches);
+    if (failed && !this.#signal.aborted) this.#logger.warn("Loggie action upload failed; retaining queued entries");
     const sent = new Set(results.flatMap((batch) => batch?.map((entry) => entry.idempotencyKey) ?? []));
     if (sent.size === 0) return batches.length === 0;
     const saved = await this.#mutate(async () => {
@@ -228,8 +235,17 @@ export class ActionLogs {
       body: JSON.stringify(batch),
     }, this.#config.timeoutMs);
     await cancelBody(response);
-    if (!response.ok) {
+    if (response.ok) this.#authRejected = false;
+    else {
       const error = new LoggieHttpError(response.status);
+      // Auth rejections are about the credential, not the payload: retain the entries until it is accepted again.
+      if (response.status === 401 || response.status === 403) {
+        if (!this.#authRejected) {
+          this.#logger.error(`Loggie action log upload rejected by HTTP ${response.status}; retaining queued entries and retrying with backoff`);
+        }
+        this.#authRejected = true;
+        throw error;
+      }
       if (response.status < 400 || response.status >= 500 || error.retryable) throw error;
       this.#logger.error(`Loggie discarded ${batch.length} action log entries rejected by HTTP ${response.status}`);
     }

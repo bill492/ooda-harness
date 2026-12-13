@@ -46,11 +46,26 @@ export interface TypedRunnerFailure {
 export class OodaRunnerError extends Error {
   readonly failure: TypedRunnerFailure;
 
-  constructor(failure: TypedRunnerFailure, options?: { cause?: unknown }) {
-    super(failure.message, options);
+  /** `options.message` overrides the safe failure message (e.g. to keep a provider's original error text for logs). */
+  constructor(failure: TypedRunnerFailure, options?: { cause?: unknown; message?: string }) {
+    super(options?.message ?? failure.message, options);
     this.name = "OodaRunnerError";
     this.failure = failure;
   }
+}
+
+/** Builds a failure whose message is safe by construction: a fixed kind plus numeric status and an allow-listed code. */
+export function typedRunnerFailure(kind: RunnerFailureKind, scope: RunnerFailureScope, retryable: boolean, stage: RunnerFailureStage,
+  extra: Pick<TypedRunnerFailure, "httpStatus" | "code" | "retryAfterMs"> = {}): TypedRunnerFailure {
+  const { httpStatus, retryAfterMs } = extra;
+  const code = extra.code && /^[A-Za-z0-9_.:-]{1,64}$/.test(extra.code) ? extra.code : undefined;
+  return {
+    kind, stage, scope, retryable,
+    message: `${kind}${httpStatus ? ` (HTTP ${httpStatus})` : ""}${code ? ` [${code}]` : ""}`,
+    ...(httpStatus !== undefined && { httpStatus }),
+    ...(code && { code }),
+    ...(retryAfterMs !== undefined && { retryAfterMs }),
+  };
 }
 
 export function isOodaRunnerError(error: unknown): error is OodaRunnerError {
@@ -122,6 +137,37 @@ export function abortReason(signal: AbortSignal): Error {
   return signal.reason instanceof Error
     ? signal.reason
     : new DOMException(signal.reason ? String(signal.reason) : "Aborted", "AbortError");
+}
+
+/**
+ * Per-key serial async queue. Tasks sharing a key execute strictly in FIFO order;
+ * distinct keys run concurrently. A task rejection never poisons subsequent queued work.
+ */
+export class KeyedQueue {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  enqueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    this.tails.set(key, tail);
+
+    return prev
+      .then(() => fn())
+      .finally(() => {
+        release();
+        if (this.tails.get(key) === tail) {
+          this.tails.delete(key);
+        }
+      });
+  }
+
+  activeKeys(): string[] {
+    return Array.from(this.tails.keys());
+  }
 }
 
 /**
@@ -918,6 +964,22 @@ export interface EphemeralSessionEndedEvent {
   sessionId: string;
   sessionKey: string;
   lane: TurnLane;
+}
+
+/** Thrown by ingress/dispatch when `permissions.deny` blocks the turn's principal. */
+export class IngressDeniedError extends Error {
+  readonly code = "INGRESS_DENIED";
+
+  constructor(message = "Turn denied by permissions.deny") {
+    super(message);
+    this.name = "IngressDeniedError";
+  }
+}
+
+/** Recognizes ingress denial across SDK copies (by code) and from hosts that predate the typed error (by message). */
+export function isIngressDeniedError(err: unknown): boolean {
+  return (isRecord(err) && err.code === "INGRESS_DENIED") ||
+    (err instanceof Error && err.message === "Turn denied by permissions.deny");
 }
 
 export interface IngestCommitReceipt {

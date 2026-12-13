@@ -170,3 +170,25 @@ test("permanent HTTP rejections are retired without starving newer audit events"
   assert.deepEqual(uploads, ["bad", "oversized", "invalid", "newer", "newer", "newer"]);
   for (const status of statuses.slice(0, 3)) assert(errorsLogged.some(message => message.includes(String(status))));
 });
+
+test("HTTP 401/403 retain audit entries, back off with one probe batch, and flush once credentials are accepted", { timeout: 5_000 }, async t => {
+  const uploads: Array<{ at: number; name: string }> = [];
+  let retained: Array<{ identity: string; entry: { toolName: string } }> = [];
+  const { queueFile, warnings, errorsLogged, start } = await listen(t, async (req, res) => {
+    const { entries } = await readUpload(req);
+    uploads.push({ at: Date.now(), name: entries[0]!.toolName });
+    if (uploads.length === 5) retained = (await readFile(queueFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    res.writeHead(uploads.length <= 3 ? 401 : uploads.length === 4 ? 503 : uploads.length === 5 ? 403 : 204).end();
+  });
+  const logs = await start(credential, { batchSize: 1, concurrency: 3, retryMinMs: 30 });
+  for (const name of ["a", "b", "c"]) logs.offer(blocked(name));
+  await waitUntil(async () => uploads.length >= 8 && await readFile(queueFile, "utf8") === "");
+  assert.equal(uploads.length, 8);
+  assert.deepEqual(retained.map(({ entry }) => entry.toolName), ["a", "b", "c"], "rejected entries stay queued");
+  assert.equal(new Set(retained.map(({ identity }) => identity)).size, 1, "under the identity that queued them");
+  const gaps = [3, 4, 5].map((i) => uploads[i]!.at - uploads[i - 1]!.at);
+  assert(gaps.every((gap) => gap >= 25) && gaps[2]! > gaps[0]!, `one probe per backoff step (gaps ${gaps})`);
+  assert.deepEqual(uploads.slice(5).map(({ name }) => name).sort(), ["a", "b", "c"], "a 2xx flushes the backlog");
+  assert.equal(errorsLogged.filter((message) => /rejected by HTTP/.test(message)).length, 1, "logged once until a 2xx");
+  assert.equal(warnings.filter((message) => message.includes("upload failed")).length, 1, "only the 503 warns");
+});

@@ -1,5 +1,5 @@
-import { isOodaRunnerError, isRecord } from "@unblocklabs/ooda-sdk";
-import type { FallbackTarget, RunnerFailureKind, RunnerFailureScope, RunnerFailureStage, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
+import { isOodaRunnerError, isRecord, typedRunnerFailure as failure } from "@unblocklabs/ooda-sdk";
+import type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig } from "../types.ts";
 
 /**
@@ -178,19 +178,6 @@ function collect(err: unknown): Evidence {
   };
   visit(err, 0);
   return evidence;
-}
-
-function failure(kind: RunnerFailureKind, scope: RunnerFailureScope, retryable: boolean, stage: RunnerFailureStage,
-  extra: Pick<TypedRunnerFailure, "httpStatus" | "code" | "retryAfterMs"> = {}): TypedRunnerFailure {
-  const { httpStatus: status, code, retryAfterMs } = extra;
-  // The message is safe by construction: a fixed kind plus numeric status and an allow-listed code.
-  const message = `${kind}${status ? ` (HTTP ${status})` : ""}${code ? ` [${code}]` : ""}`;
-  return {
-    kind, stage, scope, retryable, message,
-    ...(status !== undefined && { httpStatus: status }),
-    ...(code !== undefined && { code }),
-    ...(retryAfterMs !== undefined && { retryAfterMs }),
-  };
 }
 
 const POOL_UNAVAILABLE = "preferred_account_unavailable";

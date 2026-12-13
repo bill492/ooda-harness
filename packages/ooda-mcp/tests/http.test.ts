@@ -278,6 +278,135 @@ test("expired HTTP sessions reconnect on the next call and drain bounds a stalle
   await deleteClosed.promise;
 });
 
+test("a failed on-demand reconnect marks a published namespace unreachable until rediscovery heals it", { timeout: 5_000 }, async t => {
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  let down = false;
+  let calls = 0;
+  const endpoint = await listen(t, async (req, res) => {
+    const sessionId = req.headers["mcp-session-id"];
+    const session = typeof sessionId === "string" && !down ? sessions.get(sessionId) : undefined;
+    if (session) return void await session.handleRequest(req, res);
+    if (sessionId !== undefined) return void res.writeHead(404).end("Session not found");
+    if (down) return void res.writeHead(503).end("Not ready");
+    const mcp = new Server({ name: "flaky", version: "1" }, { capabilities: { tools: {} } });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true,
+      onsessioninitialized: id => { sessions.set(id, transport); } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: "lookup", inputSchema: { type: "object" } }] }));
+    mcp.setRequestHandler(CallToolRequestSchema, async () => {
+      calls++;
+      return { content: [{ type: "text", text: "ok" }] };
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const { tools, service } = await setupMcp({ flaky: { url: endpoint } }, undefined, { rediscoveryBaseSec: 0.05 });
+  t.after(() => service.stop());
+  await service.start();
+  const tool = tools.get("flaky__lookup")!;
+  const status = () => service.namespaceStatuses?.().map(({ status }) => status);
+  await tool.execute({}, ctx);
+  down = true;
+  await assert.rejects(tool.execute({}, ctx), /Session not found/);
+  assert.deepEqual(status(), ["healthy"], "an expired session alone is not an outage");
+  await assert.rejects(tool.execute({}, ctx));
+  assert.deepEqual(status(), ["unreachable"]);
+  down = false;
+  while (status()?.[0] !== "healthy") await delay(10, undefined, { signal: t.signal });
+  assert.deepEqual(service.degradedNamespaces?.(), []);
+  assert.equal(calls, 1, "failed calls are never replayed");
+  assert.deepEqual(await tool.execute({}, ctx), { content: [{ type: "text", text: "ok" }], isError: false });
+});
+
+test("a published namespace whose exact-denied tool is renamed during an outage stays failed closed", { timeout: 5_000 }, async t => {
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  let down = false;
+  let renamed = false;
+  const endpoint = await listen(t, async (req, res) => {
+    const sessionId = req.headers["mcp-session-id"];
+    const session = typeof sessionId === "string" && !down ? sessions.get(sessionId) : undefined;
+    if (session) return void await session.handleRequest(req, res);
+    if (sessionId !== undefined) return void res.writeHead(404).end("Session not found");
+    if (down) return void res.writeHead(503).end("Not ready");
+    const mcp = new Server({ name: "gh", version: renamed ? "2" : "1" }, { capabilities: { tools: {} } });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true,
+      onsessioninitialized: id => { sessions.set(id, transport); } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+      { name: "lookup", inputSchema: { type: "object" } }, { name: renamed ? "remove_repo" : "delete_repo", inputSchema: { type: "object" } },
+    ] }));
+    mcp.setRequestHandler(CallToolRequestSchema, async () => ({ content: [{ type: "text", text: "ok" }] }));
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const checked: string[][] = [];
+  const { tools, service } = await setupMcp({ gh: { url: endpoint } }, undefined, { rediscoveryBaseSec: 0.02 }, undefined, {
+    validateToolNamespace: ({ toolPrefix, toolNames }) => {
+      checked.push([...toolNames]);
+      if (!toolNames.includes(`${toolPrefix}delete_repo`)) throw new Error(`unknown tool in deny: ${toolPrefix}delete_repo`);
+    },
+  });
+  t.after(() => service.stop());
+  await service.start();
+  const status = () => service.namespaceStatuses?.()[0]?.status;
+  const tool = tools.get("gh__lookup")!;
+  await tool.execute({}, ctx);
+  down = true;
+  await assert.rejects(tool.execute({}, ctx), /Session not found/);
+  await assert.rejects(tool.execute({}, ctx));
+  assert.equal(status(), "unreachable");
+  renamed = true;
+  down = false;
+  while (status() === "unreachable") await delay(10, undefined, { signal: t.signal });
+  assert.equal(status(), "registration_error", "the stale published name must not satisfy the deny");
+  assert.deepEqual(checked, [["gh__lookup"]], "validated against the fresh catalog only");
+  assert.deepEqual([...tools.keys()].sort(), ["gh__delete_repo", "gh__lookup"], "the renamed tool is not exposed");
+  await assert.rejects(tool.execute({}, ctx), /failed registration/);
+});
+
+test("an on-demand reconnect that fails heal validation rejects the triggering call too", { timeout: 5_000 }, async t => {
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  let down = false;
+  let renamed = false;
+  let toolCalls = 0;
+  const endpoint = await listen(t, async (req, res) => {
+    const sessionId = req.headers["mcp-session-id"];
+    const session = typeof sessionId === "string" && !down ? sessions.get(sessionId) : undefined;
+    if (session) return void await session.handleRequest(req, res);
+    if (sessionId !== undefined) return void res.writeHead(404).end("Session not found");
+    if (down) return void res.writeHead(503).end("Not ready");
+    const mcp = new Server({ name: "gh", version: renamed ? "2" : "1" }, { capabilities: { tools: {} } });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true,
+      onsessioninitialized: id => { sessions.set(id, transport); } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+      { name: "lookup", inputSchema: { type: "object" } }, { name: renamed ? "remove_repo" : "delete_repo", inputSchema: { type: "object" } },
+    ] }));
+    mcp.setRequestHandler(CallToolRequestSchema, async () => {
+      toolCalls++;
+      return { content: [{ type: "text", text: "ok" }] };
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const { tools, service } = await setupMcp({ gh: { url: endpoint } }, undefined, { rediscoveryBaseSec: 0 }, undefined, {
+    validateToolNamespace: ({ toolPrefix, toolNames }) => {
+      if (!toolNames.includes(`${toolPrefix}delete_repo`)) throw new Error(`unknown tool in deny: ${toolPrefix}delete_repo`);
+    },
+  });
+  t.after(() => service.stop());
+  await service.start();
+  const tool = tools.get("gh__lookup")!;
+  await tool.execute({}, ctx);
+  assert.equal(toolCalls, 1);
+  down = true;
+  await assert.rejects(tool.execute({}, ctx), /Session not found/);
+  await assert.rejects(tool.execute({}, ctx));
+  assert.equal(service.namespaceStatuses?.()[0]?.status, "unreachable");
+  renamed = true;
+  down = false;
+  await assert.rejects(tool.execute({}, ctx), /failed registration/, "triggering call itself must fail closed");
+  assert.equal(toolCalls, 1, "remote tool must not be invoked after failed heal validation");
+  assert.equal(service.namespaceStatuses?.()[0]?.status, "registration_error");
+});
+
 test("MCP list-changed refreshes the current catalog before dispatching a published tool", { timeout: 5_000 }, async t => {
   const source = `
     import { Server } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"))};
