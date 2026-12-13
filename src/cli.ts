@@ -13,6 +13,7 @@ const chat = lazy(() => import("./cli/commands/chat.ts"), "chat");
 const data = () => import("./cli/commands/data.ts");
 const lifecycle = () => import("./cli/commands/lifecycle.ts");
 const authority = () => import("./cli/commands/authority.ts");
+const health = () => import("./cli/commands/health.ts");
 const commands = new Map<string, Command>(Object.entries({
   doctor, status, version, init, "init-config": init, chat, ask: chat, agent: chat,
   backup: lazy(data, "backup"), restore: lazy(data, "restore"),
@@ -23,6 +24,9 @@ const commands = new Map<string, Command>(Object.entries({
   tools: lazy(authority, "tools"),
   cron: lazy(() => import("./cli/commands/cron.ts"), "cron"),
   ledger: lazy(() => import("./cli/commands/ledger.ts"), "ledger"),
+  message: lazy(() => import("./cli/commands/message.ts"), "message"),
+  health: lazy(health, "health"),
+  deliveries: lazy(health, "deliveries"),
   objectives: lazy(() => import("./cli/commands/objectives.ts"), "objectives"),
   plugin: lazy(() => import("./cli/commands/plugin.ts"), "plugin"),
   sessions: lazy(() => import("./cli/commands/sessions.ts"), "sessions"),
@@ -35,6 +39,7 @@ function help(json: boolean): void {
 
   status [--offline]                 Show supervisor and daemon state
   doctor [--preflight|--permissions] Check the installation
+    --auth-timeout <sec>             Runner login probe timeout (default 5; 0 = skip the probes)
   version, --version, -v             Print the CLI version
   init [path] [--preset <name>]       Write a starter config (alias: init-config)
     Presets: ${configPresets.join(", ")}
@@ -58,7 +63,12 @@ function help(json: boolean): void {
   ledger list [--unresolved] [--unlinked] | clear <runId> [--resolution <name>] [--note <text>] | sweep
   ledger adopt <runId> [--title <text>] [--objective <text>]
   objectives list [--all] [--limit <N>] | show <id> | sweep
-  objectives close <id> [--status achieved|cancelled|parked] [--note <text>]`;
+  objectives close <id> [--status achieved|cancelled|parked] [--note <text>]
+  message send --medium <id> --target <channelId> [--thread <id>] [--account <id>] [--operation-id <id>]
+    [--message <text> | <text>]       Post once through a registered medium (a reused operation ID is never resent)
+  health incidents [--open] | close <scopeKey> [--reason <text>]
+  deliveries list [--state <state>]... [--limit <N>] (0 = unlimited, the default)
+  deliveries resolve <operationId> --resolution delivered|cancelled [--note <text>]`;
   if (json) console.log(JSON.stringify({ usage, commands: [...commands.keys()], help: help.trim() }));
   else console.log(`Usage: ${usage}\n${help}`);
 }

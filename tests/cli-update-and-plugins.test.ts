@@ -1850,6 +1850,18 @@ test("CLI version aliases and JSON errors use standardized exit codes", async (t
   await assert.rejects(run("--json", "status"), envelope(EXIT.UNREACHABLE, "DAEMON_UNREACHABLE"));
   assert.equal(JSON.parse((await run("doctor", "--json")).stdout).checks
     .find((check: { id: string }) => check.id === "version-sync").status, "warn");
+  // Operator commands need the daemon: no offline fallback, no silent success.
+  for (const args of [["message", "send", "--medium", "slack", "--target", "C1", "hi"], ["health", "incidents"], ["deliveries", "list"],
+    ["health", "close", "endpoint:lb:443"], ["deliveries", "resolve", "op-1", "--resolution", "cancelled"]]) {
+    await assert.rejects(run("--json", ...args), envelope(EXIT.UNREACHABLE, "DAEMON_UNREACHABLE"));
+  }
+  for (const args of [["message", "send", "--medium", "slack", "hi"], ["message", "send", "--medium", "slack", "--target", "C1"],
+    ["message", "send", "--medium", "slack", "--target", "C1", "--message", "a", "b"], ["message", "post"],
+    ["deliveries", "resolve", "op-1", "--resolution", "retry"], ["deliveries", "resolve", "op-1"], ["health", "close"],
+    ["deliveries", "list", "--limit", "-1"], ["doctor", "--auth-timeout", "soon"],
+    ...["--thread", "--account", "--operation-id"].map((flag) => ["message", "send", "--medium", "slack", "--target", "C1", flag, " ", "hi"])]) {
+    await assert.rejects(run("--json", ...args), envelope(EXIT.USAGE, "USAGE"));
+  }
   write(configPath, { ...authored, api: { ...authored.api, enabled: false } });
   await assert.rejects(run("--json", "status"), envelope(EXIT.UNREACHABLE, "DAEMON_UNREACHABLE"));
   await assert.rejects(run("status"), { code: EXIT.UNREACHABLE, stderr: /Daemon API is disabled/ });

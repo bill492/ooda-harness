@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { daemonHealthCheck, doctorReport } from "../src/cli/checks.ts";
+
+const runnerPlugins = (claude: string, codex: string, enabled = true) => [
+  { id: "ooda-runner-claude", package: "@unblocklabs/ooda-runner-claude", enabled, config: { command: claude } },
+  { id: "ooda-runner-codex", package: "@unblocklabs/ooda-runner-codex", enabled, config: { command: codex } },
+];
+
+async function home(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-doctor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const key of ["CODEX_API_KEY", "OPENAI_API_KEY"] as const) {
+    const saved = process.env[key];
+    delete process.env[key];
+    t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+  }
+  /** A fake runner CLI: a Node script that prints `stdout` and exits `code` (or never exits). */
+  const bin = async (name: string, stdout: string, code = 0, hang = false) => {
+    const file = join(dir, name);
+    await writeFile(file, `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(stdout)});\n`
+      + (hang ? "setTimeout(() => {}, 60_000);\n" : `process.exitCode = ${code};\n`));
+    await chmod(file, 0o755);
+    return file;
+  };
+  const doctor = async (runtime: Record<string, unknown>, plugins: unknown[], authTimeoutMs?: number) => {
+    const configPath = join(dir, "ooda.json");
+    await writeFile(configPath, JSON.stringify({ agent: { workspace: dir, stateDir: dir }, api: { socketPath: join(dir, "ooda.sock") },
+      runtime, plugins }));
+    const { checks } = await doctorReport(configPath, false, authTimeoutMs === undefined ? {} : { authTimeoutMs });
+    return (id: string) => checks.find((check) => check.id === id);
+  };
+  /** A fake runner CLI with an arbitrary Node body. */
+  const script = async (name: string, body: string) => {
+    const file = join(dir, name);
+    await writeFile(file, `#!${process.execPath}\n${body}\n`);
+    await chmod(file, 0o755);
+    return file;
+  };
+  return { bin, doctor, script, dir };
+}
+
+test("doctor probes the login of CLI runners the config routes to, never echoing their output", { timeout: 60_000 }, async (t) => {
+  const { bin, doctor } = await home(t);
+  const loggedOut = await bin("claude-out", JSON.stringify({ loggedIn: false, email: "owner@example.com" }), 1);
+  const loggedIn = await bin("claude-in", JSON.stringify({ loggedIn: true, email: "owner@example.com" }));
+  const codexOut = await bin("codex-out", "Not logged in", 1);
+
+  let check = await doctor({ backend: "claude-cli" }, runnerPlugins(loggedOut, codexOut));
+  assert.deepEqual({ ...check("claude-cli-auth") }, { id: "claude-cli-auth", status: "fail",
+    detail: "claude-cli is not logged in (`auth status` exited 1)", fix: 'Run "claude auth login"' });
+  assert.equal(check("codex-cli-auth"), undefined, "an unreferenced runner never alarms");
+  check = await doctor({ fallbacks: [{ runner: "claude-cli" }, { runner: "codex-cli" }] }, runnerPlugins(loggedOut, codexOut));
+  assert.deepEqual([check("claude-cli-auth")?.status, check("codex-cli-auth")?.status], ["warn", "warn"], "a fallback only warns");
+  assert.ok(!JSON.stringify([check("claude-cli-auth"), check("codex-cli-auth")]).includes("example.com"));
+  check = await doctor({ backend: "claude-cli" }, runnerPlugins(loggedOut, codexOut, false));
+  assert.equal(check("claude-cli-auth"), undefined, "a disabled runner plugin is not probed");
+
+  check = await doctor({ backend: "claude-cli" }, runnerPlugins(loggedIn, codexOut));
+  assert.deepEqual([check("claude-cli-auth")?.status, check("claude-cli-auth")?.detail], ["pass", "claude-cli is logged in"]);
+  check = await doctor({ backend: "claude-cli" }, runnerPlugins(await bin("claude-odd", "Logged in as someone"), codexOut));
+  assert.match(check("claude-cli-auth")?.detail ?? "", /^Could not determine/);
+  assert.equal(check("claude-cli-auth")?.status, "warn");
+
+  check = await doctor({ backend: "codex-cli" }, runnerPlugins(loggedIn, codexOut));
+  assert.deepEqual([check("codex-cli-auth")?.status, check("codex-cli-auth")?.fix], ["fail", 'Run "codex login"']);
+  check = await doctor({ backend: "codex-cli" }, runnerPlugins(loggedIn, await bin("codex-in", "Logged in using ChatGPT")));
+  assert.equal(check("codex-cli-auth")?.status, "pass");
+  // Env keys must not bypass `codex login status`: codex app-server auth is validated by the CLI itself.
+  process.env.OPENAI_API_KEY = "sk-test";
+  check = await doctor({ backend: "codex-cli" }, runnerPlugins(loggedIn, codexOut));
+  assert.equal(check("codex-cli-auth")?.status, "fail");
+});
+
+test("a hung login probe warns after the configured timeout, and a 0 timeout skips the probes", { timeout: 60_000 }, async (t) => {
+  const { bin, doctor } = await home(t);
+  const hung = await bin("claude-hung", "", 0, true);
+  const started = Date.now();
+  let check = await doctor({ backend: "claude-cli" }, runnerPlugins(hung, hung), 300);
+  assert.ok(Date.now() - started < 30_000);
+  assert.deepEqual([check("claude-cli-auth")?.status, check("claude-cli-auth")?.detail],
+    ["warn", "Could not check the claude-cli login: `auth status` timed out after 300 ms"]);
+  check = await doctor({ backend: "claude-cli" }, runnerPlugins(hung, hung), 0);
+  assert.equal(check("claude-cli-auth"), undefined);
+});
+
+test("daemon-health names every failed plugin, open incident, degraded component and unknown delivery", () => {
+  assert.equal(daemonHealthCheck({ failedPlugins: [], healthIncidents: [], degradedComponents: [], unknownDeliveries: 0 }).status, "pass");
+  assert.equal(daemonHealthCheck({}).status, "pass", "an older daemon without these fields");
+  const check = daemonHealthCheck({ failedPlugins: ["ooda-slack"], healthIncidents: [{ scopeKey: "mcp:github", component: "mcp:github" }],
+    degradedComponents: [{ component: "endpoint:lb:443" }], unknownDeliveries: 2 });
+  assert.equal(check.status, "warn");
+  assert.equal(check.detail, "failed plugins: ooda-slack; open incidents: mcp:github; degraded: endpoint:lb:443; "
+    + "2 unknown deliveries (never retried; reconcile by hand)");
+  assert.match(check.fix ?? "", /ooda health incidents --open \| ooda deliveries list --state unknown/);
+});
+
+test("login probes read the login store the runner uses, and a crashed probe only warns", { timeout: 60_000 }, async (t) => {
+  const { bin, doctor, script, dir } = await home(t);
+  const pluginHome = join(dir, "claude-home");
+  const codexHome = join(dir, "codex-home");
+  const claude = await script("claude-env", "process.stdout.write(JSON.stringify({ loggedIn: process.env.CLAUDE_CONFIG_DIR === "
+    + `${JSON.stringify(pluginHome)} }));`);
+  const codex = await script("codex-env", `process.exitCode = process.env.CODEX_HOME === ${JSON.stringify(codexHome)} ? 0 : 1;`);
+  const plugins = runnerPlugins(claude, codex);
+  plugins[0].config = { ...plugins[0].config, configDir: pluginHome } as typeof plugins[0]["config"];
+  // The plugin's configDir wins over the legacy runtime.claudeCli one; the legacy codexHome applies when the plugin sets none.
+  const check = await doctor({ backend: "claude-cli", fallbacks: [{ runner: "codex-cli" }],
+    claudeCli: { configDir: join(dir, "legacy-claude") }, codexCli: { codexHome } }, plugins);
+  assert.deepEqual([check("claude-cli-auth")?.status, check("codex-cli-auth")?.status], ["pass", "pass"]);
+
+  const unset = await doctor({ backend: "codex-cli" }, runnerPlugins(claude, codex));
+  assert.equal(unset("codex-cli-auth")?.status, "fail", "without codexHome the probe sees the default store");
+
+  // Neither a signal nor a non-JSON crash is a verdict on the login, even for the primary runner.
+  const killed = await doctor({ backend: "claude-cli" }, runnerPlugins(await script("claude-killed", 'process.kill(process.pid, "SIGKILL");'), codex));
+  assert.deepEqual([killed("claude-cli-auth")?.status, killed("claude-cli-auth")?.detail],
+    ["warn", "Could not check the claude-cli login: `auth status` was killed by SIGKILL"]);
+  const crashed = await doctor({ backend: "claude-cli" }, runnerPlugins(await bin("claude-crash", "TypeError: boom", 2), codex));
+  assert.deepEqual([crashed("claude-cli-auth")?.status, crashed("claude-cli-auth")?.detail],
+    ["warn", "Could not determine the claude-cli login: `auth status` exited 2 without a loggedIn field"]);
+  const codexKilled = await doctor({ backend: "codex-cli" }, runnerPlugins(claude, await script("codex-killed", 'process.kill(process.pid, "SIGKILL");')));
+  assert.equal(codexKilled("codex-cli-auth")?.status, "warn");
+});

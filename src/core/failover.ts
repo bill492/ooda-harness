@@ -81,6 +81,12 @@ export function routeScopeKey(cfg: Pick<OodaConfig, "runtime">, target: Fallback
   return endpoint ? `endpoint:${endpoint}` : `provider:${provider}`;
 }
 
+/** Every `endpoint:*` health scope the config can route to (fallbacks name providers, so their baseUrls cover it). */
+export function configuredEndpointScopes(cfg: Pick<OodaConfig, "runtime">): Set<string> {
+  const keys = Object.values(cfg.runtime.providers ?? {}).map((provider) => provider?.baseUrl && endpointKey(provider.baseUrl));
+  return new Set(keys.filter((key): key is string => Boolean(key)).map((key) => `endpoint:${key}`));
+}
+
 /** Human-readable component for health incidents and owner alerts. */
 export function routeComponent(target: FallbackTarget): string {
   return target.runner === "pi" ? `pi:${target.provider}` : target.runner;

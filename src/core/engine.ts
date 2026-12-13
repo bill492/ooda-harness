@@ -22,7 +22,7 @@ import type { CodemodeConfig, ForkToolSurface, ObjectiveRecord, OodaConfig, Prof
 import { bootstrapForLane, mainDelegation, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import {
-  canFailoverToNextCandidate, classifyRunnerFailure, countsAgainstRouteHealth, independentRouteFailureKinds,
+  canFailoverToNextCandidate, classifyRunnerFailure, configuredEndpointScopes, countsAgainstRouteHealth, independentRouteFailureKinds,
   isModelUnavailable, isRetryableTurnFailure, resolveFallbackChain, routeComponent, routeScopeKey, transientFailureKinds,
 } from "./failover.ts";
 import { clampRetryAfterMs } from "../store/resilience.ts";
@@ -1193,7 +1193,16 @@ export class OodaEngine {
     try { this.onRouteHealthEvent?.(event); } catch (err) { console.warn("[route health callback]", err); }
   }
 
+  /**
+   * An attempt that started before a reload removed its endpoint finishes against a scope nothing routes to any more:
+   * its outcome must not recreate the retired endpoint's route health or incident.
+   */
+  private isRetiredEndpoint(scopeKey: string): boolean {
+    return scopeKey.startsWith("endpoint:") && !configuredEndpointScopes(this.cfg).has(scopeKey);
+  }
+
   private recordRouteSuccess(scopeKey: string, target: FallbackTarget): void {
+    if (this.isRetiredEndpoint(scopeKey)) return;
     let recovered = false;
     try {
       if (this.db.getRouteHealth(scopeKey)?.failureCount) {
@@ -1212,6 +1221,7 @@ export class OodaEngine {
   }
 
   private recordRouteFailure(scopeKey: string, target: FallbackTarget, failure: TypedRunnerFailure): void {
+    if (this.isRetiredEndpoint(scopeKey)) return;
     const counts = countsAgainstRouteHealth(failure);
     try {
       if (counts) {

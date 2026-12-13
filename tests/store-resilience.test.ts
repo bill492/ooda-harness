@@ -360,6 +360,50 @@ test("health incidents open at the threshold, coalesce, and close only on recove
   assert.equal(db.listHealthIncidents({ scopeKey: "pi:codex-lb" }).length, 2);
 });
 
+test("an operator close ends the active episode, forgets the scope's route health, and the next failure starts a new one", (t) => {
+  const { db } = fixture(t);
+  const fail = (scopeKey: string, now: number, failureThreshold = 1) =>
+    db.recordHealthObservation({ scopeKey, component: "pi:lb", ok: false, reason: "overload", failureThreshold, now });
+  const scope = "endpoint:lb.internal:443";
+  fail(scope, 1);
+  db.recordRouteFailure({ scopeKey: scope, reason: "overload", now: 1, baseSec: 60, maxSec: 0 });
+  db.recordRouteFailure({ scopeKey: "provider:openai", reason: "overload", now: 1, baseSec: 60, maxSec: 0 });
+  const closed = db.closeHealthIncident(scope, { now: 2, reason: "operator" });
+  assert.deepEqual([closed?.state, closed?.episode, closed?.closedAt, closed?.reason], ["closed", 1, 2, "operator"]);
+  assert.equal(db.getRouteHealth(scope), null, "closing forgets the cooldown");
+  db.recordRouteFailure({ scopeKey: scope, reason: "overload", now: 3, baseSec: 60, maxSec: 0 });
+  assert.equal(db.closeHealthIncident(scope, { now: 3 }), null, "nothing active is left to close");
+  assert.equal(db.getRouteHealth(scope)?.failureCount, 1, "a close that finds nothing active has no side effect");
+  assert.equal(fail(scope, 4).opened?.episode, 2);
+  // An observing (sub-threshold) episode closes too, on any scope; without a reason the recorded one is kept.
+  fail("provider:openai", 5, 3);
+  const observing = db.closeHealthIncident("provider:openai", { now: 6 });
+  assert.deepEqual([observing?.state, observing?.reason], ["closed", "overload"]);
+  assert.equal(db.getRouteHealth("provider:openai"), null);
+});
+
+test("operator resolution settles unknown, failed and pending deliveries only, and never revives or steals a row", (t) => {
+  const { db, sessionId } = fixture(t);
+  const enqueue = (operationId: string) => db.enqueuePendingDelivery({
+    operationId, sessionId, medium: "slack", target: { channelId: "D1" }, payload: { text: "hi" }, now: 1 }).delivery;
+  for (const id of ["unknown", "failed", "pending", "delivering", "delivered"]) enqueue(id);
+  db.claimDuePendingDeliveries(2);
+  db.settlePendingDelivery("unknown", "unknown", null, { error: "socket hang up", now: 3 });
+  db.settlePendingDelivery("failed", "failed", null, { now: 3 });
+  db.settlePendingDelivery("pending", "pending", 1_000, { now: 3 });
+  db.settlePendingDelivery("delivered", "delivered", null, { now: 3 });
+  const delivered = db.resolvePendingDelivery("unknown", "delivered", { note: "seen in Slack", now: 4 });
+  assert.deepEqual([delivered?.state, delivered?.nextAt, delivered?.lastError, delivered?.updatedAt],
+    ["delivered", null, "socket hang up | operator:delivered: seen in Slack", 4], "the transport error stays on record");
+  assert.equal(db.resolvePendingDelivery("failed", "cancelled", { now: 4 })?.lastError, "operator:cancelled");
+  assert.equal(db.resolvePendingDelivery("pending", "cancelled", { now: 4 })?.state, "cancelled");
+  assert.deepEqual(db.claimDuePendingDeliveries(10_000), [], "a cancelled retry is never claimed");
+  for (const id of ["unknown", "delivering", "delivered", "missing"]) {
+    assert.equal(db.resolvePendingDelivery(id, "cancelled", { now: 5 }), null, id);
+  }
+  assert.equal(db.getPendingDelivery("delivering")?.state, "delivering", "the worker's in-flight row is left alone");
+});
+
 // --- Outbound reservation ---
 
 // --- Builtin schedules ---

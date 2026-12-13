@@ -1549,6 +1549,10 @@ export class StateDb {
 
   recordHealthObservation(input: resilience.HealthObservationInput) { return this.write(() => resilience.recordHealthObservation(this.db, input)); }
   listHealthIncidents(opts?: Parameters<typeof resilience.listHealthIncidents>[1]) { return resilience.listHealthIncidents(this.db, opts); }
+  closeHealthIncident(scopeKey: string, opts: Parameters<typeof resilience.closeHealthIncident>[2]) {
+    return this.write(() => resilience.closeHealthIncident(this.db, scopeKey, opts));
+  }
+  clearRouteHealth(scopeKey: string) { return this.write(() => resilience.clearRouteHealth(this.db, scopeKey)); }
 
   enqueuePendingDelivery(input: resilience.EnqueuePendingDeliveryInput) { return this.write(() => resilience.enqueuePendingDelivery(this.db, input)); }
   getPendingDelivery(operationId: string) { return resilience.getPendingDelivery(this.db, operationId); }
@@ -1558,6 +1562,10 @@ export class StateDb {
     return this.write(() => resilience.settlePendingDelivery(this.db, operationId, status, nextAt, opts));
   }
   listPendingDeliveries(opts?: Parameters<typeof resilience.listPendingDeliveries>[1]) { return resilience.listPendingDeliveries(this.db, opts); }
+  resolvePendingDelivery(operationId: string, resolution: Parameters<typeof resilience.resolvePendingDelivery>[2],
+    opts: Parameters<typeof resilience.resolvePendingDelivery>[3]) {
+    return this.write(() => resilience.resolvePendingDelivery(this.db, operationId, resolution, opts));
+  }
   recoverPendingDeliveriesOnBoot(now = Date.now()) { return this.write(() => resilience.recoverPendingDeliveriesOnBoot(this.db, now)); }
 
   getBuiltinSchedule(id: string) { return resilience.getBuiltinSchedule(this.db, id); }

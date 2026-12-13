@@ -55,6 +55,13 @@ export async function ipcRequest(
   });
 }
 
+/** A daemon error body's machine-readable `code` / `priorStatus`, kept so commands can branch on them. */
+function machineFields(data: unknown): { code?: string; priorStatus?: string } {
+  if (!data || typeof data !== "object") return {};
+  const { code, priorStatus } = data as Record<string, unknown>;
+  return { ...(typeof code === "string" && { code }), ...(typeof priorStatus === "string" && { priorStatus }) };
+}
+
 export async function ipcJson<T>(
   socketPath: string | null, method: string, urlPath: string, body?: unknown, opts?: IpcOptions,
 ): Promise<T> {
@@ -65,7 +72,7 @@ export async function ipcJson<T>(
   const error = data && typeof data === "object" && "error" in data ? data.error : data;
   const message = error && typeof error === "object" && "message" in error ? error.message : error;
   throw new CliError(`HTTP_${response.status}`, typeof message === "string" && message.trim()
-    ? message.trim() : `OODA daemon returned HTTP ${response.status}`, EXIT.ERROR, { status: response.status });
+    ? message.trim() : `OODA daemon returned HTTP ${response.status}`, EXIT.ERROR, { status: response.status, ...machineFields(data) });
 }
 
 export async function isDaemonReachable(socketPath: string | null): Promise<boolean> {

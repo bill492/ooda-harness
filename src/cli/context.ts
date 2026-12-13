@@ -89,3 +89,10 @@ export async function unixRequest<T>(socket: string | null, endpoint: string, bo
     throw err;
   }
 }
+
+/** A daemon-only operator command: `DAEMON_UNREACHABLE` (never an offline fallback) when the socket cannot be reached. */
+export async function requireDaemon<T>(socket: string | null, endpoint: string, body: object | undefined, action: string): Promise<T> {
+  const remote = await unixRequest<T>(socket, endpoint, body);
+  if (remote === undefined) throw new CliError("DAEMON_UNREACHABLE", `${action} requires a running daemon with a Unix socket`, EXIT.UNREACHABLE);
+  return remote;
+}

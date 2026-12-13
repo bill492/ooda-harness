@@ -12,12 +12,13 @@ import type {
   AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
   ToolRelevanceScorer,
 } from "@unblocklabs/ooda-sdk";
-import { LocalApiServer } from "./api/server.ts";
+import { HttpError, LocalApiServer, type DeliverMessageInput } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
 import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, isAdminPrincipal, loadConfig, matchesPrincipalList, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, turnRetryDelayMs, type RouteHealthEvent } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
+import { configuredEndpointScopes } from "./core/failover.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
@@ -403,6 +404,8 @@ export class OodaDaemon {
         uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000) }),
       toolCatalog: () => this.tools.catalog(),
       invokePluginRpc: (pluginId, method, params, requestSignal) => this.invokePluginRpc(pluginId, method, params, requestSignal),
+      deliverMessage: (input) => this.deliverMessage(input),
+      onHealthIncidentClosed: (closed) => this.observe.emitHealthIncident(closed, "recovered"),
     });
     this.wireChildObservations();
   }
@@ -637,6 +640,46 @@ export class OodaDaemon {
     }
     this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: receipt });
     return receipt;
+  }
+
+  /**
+   * Operator send (`ooda message send`): one post through a registered medium under an outbound intent. A reused
+   * operation ID (an outbound intent or an outbox row) is rejected, never re-posted, except an `unknown` send on a
+   * medium that dedupes by operation ID. Tracked as an active RPC, so quiesce waits and shutdown aborts it.
+   */
+  async deliverMessage(input: DeliverMessageInput) {
+    this.assertAdmission();
+    const { medium, channelId, text } = input;
+    if (!medium?.trim() || !channelId?.trim() || !text?.trim()) throw new HttpError(400, "medium, channelId and text are required");
+    const adapter = this.mediums.get(medium);
+    if (!adapter) throw new HttpError(404, `No medium registered: ${medium}`);
+    // Aborted before dispatch: nothing was sent, so record no intent (an in_flight row would read as unknown forever).
+    if (input.signal?.aborted) throw new HttpError(499, "client_disconnected");
+    const operationId = input.operationId?.trim() || `cli:deliver:${randomUUID()}`;
+    const target: MediumDeliveryTarget = {
+      channelId, ...(input.threadId && { threadId: input.threadId }), ...(input.accountId && { accountId: input.accountId }),
+    };
+    const intent = this.db.getOutboundIntent(operationId);
+    const queued = this.db.getPendingDelivery(operationId);
+    // Only a medium that dedupes by operation ID may retry an ambiguous send, and only to the same destination.
+    const retryable = intent?.status === "unknown" && adapter.supportsIdempotentDelivery === true
+      && intent.medium === medium && isDeepStrictEqual(intent.target, target);
+    if ((intent && !retryable) || queued) {
+      const priorStatus = intent?.status ?? queued!.state;
+      throw new HttpError(409, `Operation ${operationId} is already ${priorStatus}; not resent`,
+        { code: "DUPLICATE_OPERATION_ID", priorStatus });
+    }
+    const { sessionId } = this.db.ensureSession({
+      // An internal principal: never the interactive CLI user's direct conversation.
+      sessionKey: `cli:deliver:${medium}:${channelId}`, lane: "cli", principal: { medium: "cli", userId: "cli:deliver", chatType: "internal" },
+    });
+    const controller = new AbortController();
+    const signal = input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal;
+    const sending = this.deliverWithIntent({ operationId, sessionId, medium, target },
+      () => adapter.deliver(target, text, { signal, operationId }));
+    this.activeRpcs.set(controller, sending);
+    try { return { operationId, medium, target, receipt: await sending }; }
+    finally { this.activeRpcs.delete(controller); }
   }
 
   private objectivesOperatorApi() {
@@ -965,6 +1008,7 @@ export class OodaDaemon {
     const stewardChanged = cfg.objectives.enabled !== applied.objectives.enabled
       || !isDeepStrictEqual(cfg.objectives.steward, applied.objectives.steward);
     Object.assign(cfg, applied);
+    this.retireUnconfiguredEndpoints();
     // An intentional reload is the one point where live sessions pick up bootstrap and fleet prompt edits.
     this.engine.clearPromptSnapshots();
     this.identities = identities;
@@ -1167,6 +1211,28 @@ export class OodaDaemon {
     for (const record of interrupted) {
       if (parseTurnRecoveryAdmission(record.admission)?.eligible) this.enqueueTurnFailureNotice(record);
     }
+    this.retireUnconfiguredEndpoints(now);
+  }
+
+  /**
+   * An `endpoint:*` scope no configured provider routes to any more can never recover: close its incident quietly
+   * (no owner alert) and forget its route health. Other scopes (mcp:*, runner:*, provider:*) are never touched here.
+   */
+  private retireUnconfiguredEndpoints(now = Date.now()): void {
+    // Best effort: a transient DB error must never abort boot or a reload halfway.
+    try {
+      const configured = configuredEndpointScopes(this.cfg);
+      const scopes = new Set([
+        ...this.db.listHealthIncidents().filter(({ state }) => state !== "closed").map(({ scopeKey }) => scopeKey),
+        ...this.db.listRouteHealth().map(({ scopeKey }) => scopeKey),
+      ].filter((scopeKey) => scopeKey.startsWith("endpoint:") && !configured.has(scopeKey)));
+      for (const scopeKey of scopes) {
+        const closed = this.db.closeHealthIncident(scopeKey, { now, reason: "endpoint_unconfigured" });
+        if (closed) this.observe.emitHealthIncident(closed, "recovered");
+        this.db.clearRouteHealth(scopeKey); // A cooldown-only scope never opened an incident.
+      }
+      if (scopes.size) console.warn("[health] retired unconfigured endpoints", [...scopes]);
+    } catch (err) { console.warn("[health] could not retire unconfigured endpoints", errorMessage(err)); }
   }
 
   private startResilienceWorkers(): void {

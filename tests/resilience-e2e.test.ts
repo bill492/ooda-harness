@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -10,6 +12,7 @@ import {
   OodaRunnerError,
   type OodaPluginApi, type OodaRunner, type Principal, type RunnerTurnRequest, type RunnerTurnResult,
 } from "@unblocklabs/ooda-sdk";
+import { daemonHealthCheck } from "../src/cli/checks.ts";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon, TURN_RETRY_FAILED_NOTICE, TURN_RETRY_NOTICE } from "../src/daemon.ts";
 import { StateDb } from "../src/store/db.ts";
@@ -336,6 +339,25 @@ function unixGet(socketPath: string, path: string): Promise<Record<string, unkno
     });
     req.on("error", reject);
     req.end();
+  });
+}
+
+/** A JSON request over the Unix socket (or TCP with `port`); POST bodies are sent as application/json. */
+function call(to: { socketPath: string } | { port: number; token?: string }, method: string, path: string, body?: unknown):
+  Promise<{ status: number; body: Record<string, unknown> }> {
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const headers = { ...(payload !== undefined && { "content-type": "application/json" }),
+    ...("token" in to && to.token && { authorization: `Bearer ${to.token}` }) };
+  const target = "socketPath" in to ? { socketPath: to.socketPath } : { host: "127.0.0.1", port: to.port };
+  return new Promise((resolve, reject) => {
+    const req = request({ ...target, path, method, headers }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) as Record<string, unknown> }));
+    });
+    req.on("error", reject);
+    req.end(payload);
   });
 }
 
@@ -1281,4 +1303,199 @@ test("a cron job's session key is identical before and after an MCP namespace de
   await f.daemon.cron.runNow(job.id);
   assert.equal(lastCron().sessionKey, key, "nor does its recovery with new tools");
   assert.ok(lastCron().recentTexts.filter((text) => text.startsWith("CRON")).length >= 2, "the job's history survives the flap");
+});
+
+// ---------------------------------------------------------------------------
+// Phase 0a operator surface: message send, incident close, delivery reconciliation, endpoint retirement
+// ---------------------------------------------------------------------------
+
+test("POST /v1/deliver posts once through a registered medium under an outbound intent and never re-posts an operation", async (t) => {
+  const f = await fixture(t);
+  const { harness } = f;
+  const sock = { socketPath: f.cfg.api.socketPath! };
+  const deliver = (body: Record<string, unknown>) => call(sock, "POST", "/v1/deliver", body);
+  const sent = await deliver({ medium: MEDIUM, channelId: "C-ops", threadId: "T1", text: "Deploy done", operationId: "op:deploy" });
+  assert.deepEqual(sent, { status: 200, body: { ok: true, operationId: "op:deploy", medium: MEDIUM,
+    target: { channelId: "C-ops", threadId: "T1" }, receipt: { messageId: "msg-1" } } });
+  assert.deepEqual(harness.deliveries, [{ target: { channelId: "C-ops", threadId: "T1" }, text: "Deploy done", operationId: "op:deploy" }]);
+  assert.equal(f.daemon.db.getOutboundIntent("op:deploy")?.status, "committed");
+  const session = f.daemon.db.getSessionByKey(`cli:deliver:${MEDIUM}:C-ops`)!;
+  assert.equal(f.daemon.db.getConversation(session.conversationId)?.chatType, "internal",
+    "an internal operator session, never the interactive CLI user's direct conversation");
+
+  const reused = await deliver({ medium: MEDIUM, channelId: "C-ops", text: "Deploy done again", operationId: "op:deploy" });
+  assert.deepEqual([reused.status, reused.body.code, reused.body.priorStatus], [409, "DUPLICATE_OPERATION_ID", "committed"]);
+  assert.match(String(reused.body.error), /already committed; not resent/);
+  // An outbox row owns its operation ID too, even before any send was attempted.
+  f.daemon.db.enqueuePendingDelivery({ operationId: "op:queued", sessionId: session.sessionId, medium: MEDIUM,
+    target: { channelId: "C-ops" }, payload: { text: "queued" }, now: Date.now(), nextAt: Date.now() + HOUR });
+  const collided = await deliver({ medium: MEDIUM, channelId: "C-ops", text: "operator", operationId: "op:queued" });
+  assert.deepEqual([collided.status, collided.body.code, collided.body.priorStatus], [409, "DUPLICATE_OPERATION_ID", "pending"]);
+  // Aborted before dispatch: no intent is recorded, so the operation ID stays usable.
+  await assert.rejects(f.daemon.deliverMessage({ medium: MEDIUM, channelId: "C-ops", text: "x", operationId: "op:aborted",
+    signal: AbortSignal.abort() }), { status: 499 });
+  assert.equal(f.daemon.db.getOutboundIntent("op:aborted"), null);
+  const generated = await deliver({ medium: MEDIUM, channelId: "C-ops", text: "Second" });
+  assert.match(String(generated.body.operationId), /^cli:deliver:[0-9a-f-]{36}$/);
+
+  // An ambiguous send leaves the intent unknown, so retrying that operation is refused rather than risking a double post.
+  harness.ambiguousDeliver = (text) => text === "maybe";
+  assert.equal((await deliver({ medium: MEDIUM, channelId: "C-ops", text: "maybe", operationId: "op:maybe" })).status, 500);
+  assert.equal(f.daemon.db.getOutboundIntent("op:maybe")?.status, "unknown");
+  assert.match(String((await deliver({ medium: MEDIUM, channelId: "C-ops", text: "maybe", operationId: "op:maybe" })).body.error), /already unknown/);
+  // A medium that dedupes by operation ID may retry the ambiguous send, but only to the same destination.
+  harness.ambiguousDeliver = undefined;
+  harness.idempotentDelivery = true;
+  assert.equal((await deliver({ medium: MEDIUM, channelId: "C-elsewhere", text: "maybe", operationId: "op:maybe" })).body.code,
+    "DUPLICATE_OPERATION_ID");
+  assert.equal((await deliver({ medium: MEDIUM, channelId: "C-ops", text: "maybe", operationId: "op:maybe" })).status, 200);
+  assert.equal(f.daemon.db.getOutboundIntent("op:maybe")?.status, "committed");
+  harness.idempotentDelivery = false;
+
+  assert.equal((await deliver({ medium: "nope", channelId: "C-ops", text: "x" })).status, 404);
+  for (const bad of [{ medium: MEDIUM, channelId: "C-ops", text: "  " }, { medium: MEDIUM, channelId: "", text: "x" },
+    { medium: MEDIUM, channelId: "C-ops", text: "x", extra: true }]) {
+    assert.equal((await deliver(bad)).status, 400, JSON.stringify(bad));
+  }
+  const tcp = await call({ port: f.bound.apiPort!, token: f.cfg.api.token! }, "POST", "/v1/deliver", { medium: MEDIUM, channelId: "C", text: "x" });
+  assert.equal(tcp.status, 404, "operator send is Unix-socket only");
+  assert.equal(f.daemon.quiesce({ leaseMs: 0, leaseToken: "maintenance" }).ok, true);
+  const draining = await deliver({ medium: MEDIUM, channelId: "C-ops", text: "during maintenance" });
+  assert.deepEqual([draining.status, draining.body.code], [409, "DAEMON_DRAINING"]);
+  f.daemon.unquiesce({ leaseToken: "maintenance" });
+  assert.deepEqual(harness.deliveries.map(({ text }) => text), ["Deploy done", "Second", "maybe", "maybe"],
+    "deploy, second, the ambiguous attempt and its idempotent retry");
+});
+
+test("operators close incidents and reconcile unknown deliveries over the socket; doctor sees both clear", async (t) => {
+  const f = await fixture(t);
+  const { harness } = f;
+  const db = f.daemon.db;
+  const sock = { socketPath: f.cfg.api.socketPath! };
+  const scopeKey = "endpoint:lb.internal:443";
+  const now = Date.now();
+  db.recordHealthObservation({ scopeKey, component: "pi:lb", ok: false, reason: "overload", failureThreshold: 1, now });
+  db.recordRouteFailure({ scopeKey, reason: "overload", now, baseSec: 60, maxSec: 0 });
+  await f.userTurn(owner, "Hi");
+  const { sessionId } = db.getSessionByKey(sessionKeyOf(owner))!;
+  harness.ambiguousDeliver = (text) => text === "ambiguous";
+  db.enqueuePendingDelivery({ operationId: "op:ambiguous", sessionId, medium: MEDIUM, target: { channelId: "D-owner" },
+    payload: { kind: "turn_final", text: "ambiguous" }, now });
+  await f.daemon.processDueDeliveries();
+  const before = daemonHealthCheck(f.daemon.status());
+  assert.equal(before.status, "warn");
+  assert.match(before.detail, /open incidents: endpoint:lb\.internal:443 \(pi:lb\); degraded: endpoint:lb\.internal:443; 1 unknown deliveries/);
+
+  const closed = await call(sock, "POST", "/v1/health/incidents/close", { scopeKey, reason: "provider replaced" });
+  assert.equal(closed.status, 200);
+  assert.deepEqual([(closed.body.closed as { state: string }).state, (closed.body.closed as { reason: string }).reason], ["closed", "provider replaced"]);
+  assert.deepEqual([f.daemon.status().healthIncidents, f.daemon.status().degradedComponents], [[], []], "the endpoint's cooldown went with it");
+  assert.equal((await call(sock, "POST", "/v1/health/incidents/close", { scopeKey })).status, 404);
+  assert.equal((await call(sock, "POST", "/v1/health/incidents/close", { scopeKey: " " })).status, 400);
+
+  const unknown = await call(sock, "GET", "/v1/deliveries?state=unknown");
+  assert.deepEqual((unknown.body.deliveries as Array<{ operationId: string }>).map(({ operationId }) => operationId), ["op:ambiguous"]);
+  assert.equal((await call(sock, "GET", "/v1/deliveries?state=lost")).status, 400);
+  assert.equal((await call(sock, "GET", "/v1/deliveries?limit=-1")).status, 400);
+  assert.equal((await call(sock, "POST", "/v1/deliveries/resolve", { operationId: "op:ambiguous", resolution: "retry" })).status, 400);
+  const resolved = await call(sock, "POST", "/v1/deliveries/resolve", { operationId: "op:ambiguous", resolution: "delivered", note: "seen in thread" });
+  assert.deepEqual([resolved.status, resolved.body.resolved, (resolved.body.delivery as { state: string }).state], [200, true, "delivered"]);
+  assert.equal((await call(sock, "POST", "/v1/deliveries/resolve", { operationId: "op:ambiguous", resolution: "cancelled" })).status, 404);
+  assert.equal(daemonHealthCheck(f.daemon.status()).status, "pass");
+  await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
+  assert.equal(harness.deliveries.filter(({ text }) => text === "ambiguous").length, 1, "a resolved delivery is never resent");
+});
+
+test("endpoint incidents no configured provider routes to are retired quietly on boot and reload; other scopes stay", async (t) => {
+  const f = await fixture(t, { configure: (cfg) => {
+    cfg.runtime.providers.lb = { baseUrl: "https://LB.internal/v1", api: "openai-responses", models: [{ id: "m" }] };
+  } });
+  const seed = (scopeKey: string) => {
+    const now = Date.now();
+    f.daemon.db.recordHealthObservation({ scopeKey, component: scopeKey, ok: false, reason: "overload", failureThreshold: 1, now });
+    f.daemon.db.recordRouteFailure({ scopeKey, reason: "overload", now, baseSec: 60, maxSec: 0 });
+  };
+  for (const scopeKey of ["endpoint:gone.internal:443", "endpoint:lb.internal:443", "runner:claude-cli"]) seed(scopeKey);
+  f.daemon.db.recordRouteFailure({ scopeKey: "endpoint:cooldown-only:443", reason: "overload", now: Date.now(), baseSec: 60, maxSec: 0 });
+  const open = () => f.daemon.db.listHealthIncidents({ openOnly: true }).map(({ scopeKey }) => scopeKey).sort();
+  const failing = () => f.daemon.db.listRouteHealth({ unhealthyOnly: true }).map(({ scopeKey }) => scopeKey).sort();
+
+  await f.restart();
+  assert.deepEqual(open(), ["endpoint:lb.internal:443", "runner:claude-cli"]);
+  assert.deepEqual(failing(), ["endpoint:lb.internal:443", "runner:claude-cli"]);
+  assert.equal(f.daemon.db.listHealthIncidents({ scopeKey: "endpoint:gone.internal:443" })[0]?.reason, "endpoint_unconfigured");
+  assert.equal(f.daemon.db.listPendingDeliveries().length, 0, "retirement sends no owner alert");
+
+  const configPath = join(f.root, "ooda.json");
+  const authored = JSON.parse(await readFile(configPath, "utf8")) as OodaConfig;
+  delete authored.runtime.providers.lb;
+  await writeFile(configPath, JSON.stringify(authored));
+  await f.daemon.reloadConfig();
+  assert.deepEqual(open(), ["runner:claude-cli"]);
+  assert.deepEqual(failing(), ["runner:claude-cli"]);
+});
+
+test("an attempt in flight when a reload retires its endpoint cannot recreate that endpoint's health state", async (t) => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const lb = await responsesServer(t, async () => { await held; return poolDown; });
+  const f = await fixture(t, { pi: true, configure: (cfg) => {
+    Object.assign(cfg.runtime, { backend: "pi", provider: "codex-lb", model: "gpt-5.5", thinkingLevel: "off" });
+    cfg.runtime.providers["codex-lb"] = { baseUrl: lb.baseUrl, api: "openai-responses", models: [{ id: "gpt-5.5" }] };
+    cfg.runtime.fallbacks = [{ runner: "claude-cli" }];
+    cfg.runtime.failover = { cooldownBaseSec: 60, cooldownMaxSec: 600 };
+    cfg.runtime.healthAlerts = { enabled: true, failureThreshold: 1, notifyRecovery: true };
+  } });
+  const oldScope = `endpoint:${new URL(lb.baseUrl).host}`;
+  const turn = f.userTurn(owner, "Question during a reload");
+  await until(() => lb.requests.length === 1, 5_000, "the Pi request to reach the endpoint");
+  // The provider moves to another origin while the attempt is in flight: its old scope is retired.
+  const configPath = join(f.root, "ooda.json");
+  const authored = JSON.parse(await readFile(configPath, "utf8")) as OodaConfig;
+  authored.runtime.providers["codex-lb"].baseUrl = lb.baseUrl.replace("127.0.0.1", "localhost");
+  await writeFile(configPath, JSON.stringify(authored));
+  await f.daemon.reloadConfig();
+  release();
+  const answered = await turn;
+  assert.equal(answered.runner, "claude-cli", "the turn still fails over");
+  assert.equal(f.daemon.db.getRouteHealth(oldScope), null, "the late failure records no cooldown on the retired scope");
+  assert.deepEqual(f.daemon.db.listHealthIncidents({ scopeKey: oldScope }), []);
+  assert.deepEqual(f.daemon.status().degradedComponents, []);
+});
+
+test("the operator CLI sends, closes incidents and resolves deliveries against a live daemon", async (t) => {
+  const f = await fixture(t);
+  const cliPath = join(import.meta.dirname, "..", "src", "cli.ts");
+  const cli = (...args: string[]) => promisify(execFile)(process.execPath, [cliPath, "--config", join(f.root, "ooda.json"), ...args],
+    { env: { ...process.env, HOME: f.root }, timeout: 20_000 });
+  const sent = JSON.parse((await cli("--json", "message", "send", "--medium", MEDIUM, "--target", "C-ops", "--operation-id", "op:cli",
+    "hello", "world")).stdout);
+  assert.deepEqual([sent.ok, sent.operationId, f.harness.deliveries.at(-1)?.text], [true, "op:cli", "hello world"]);
+  assert.match((await cli("message", "send", "--medium", MEDIUM, "--target", "C-ops", "--thread", "T9", "--message", "second")).stdout,
+    /^Delivered cli:deliver:\S+ via fx to C-ops\/T9 \(message msg-2\)\n$/);
+  await assert.rejects(cli("--json", "message", "send", "--medium", MEDIUM, "--target", "C-ops", "--operation-id", "op:cli", "again"),
+    (err: { stderr: string }) => {
+      const { error } = JSON.parse(err.stderr);
+      assert.deepEqual([error.code, error.details], ["DUPLICATE_OPERATION_ID", { status: 409, code: "DUPLICATE_OPERATION_ID", priorStatus: "committed" }]);
+      return true;
+    });
+  assert.equal(f.harness.deliveries.length, 2);
+
+  const scopeKey = "endpoint:lb.internal:443";
+  f.daemon.db.recordHealthObservation({ scopeKey, component: "pi:lb", ok: false, reason: "overload", failureThreshold: 1, now: Date.now() });
+  assert.match((await cli("health", "incidents", "--open")).stdout, /^endpoint:lb\.internal:443  #1  open\s+pi:lb  failures 1/);
+  assert.equal(JSON.parse((await cli("--json", "health", "close", scopeKey, "--reason", "replaced")).stdout).closed.state, "closed");
+  assert.equal((await cli("health", "incidents", "--open")).stdout, "No health incidents.\n");
+
+  const db = f.daemon.db;
+  const { sessionId } = db.getSessionByKey(`cli:deliver:${MEDIUM}:C-ops`)!;
+  db.enqueuePendingDelivery({ operationId: "op:lost", sessionId, medium: MEDIUM, target: { channelId: "C-ops" }, payload: { text: "x" },
+    now: Date.now(), nextAt: Date.now() + HOUR });
+  db.claimDuePendingDeliveries(Date.now() + HOUR);
+  db.settlePendingDelivery("op:lost", "unknown", null, { error: "socket hang up" });
+  const listed = JSON.parse((await cli("--json", "deliveries", "list", "--state", "unknown", "--limit", "0")).stdout);
+  assert.deepEqual(listed.deliveries.map(({ operationId }: { operationId: string }) => operationId), ["op:lost"]);
+  assert.equal((await cli("deliveries", "resolve", "op:lost", "--resolution", "cancelled", "--note", "duplicate")).stdout,
+    "Resolved op:lost as cancelled\n");
+  assert.equal(db.getPendingDelivery("op:lost")?.lastError, "socket hang up | operator:cancelled: duplicate");
 });

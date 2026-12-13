@@ -17,6 +17,7 @@ import type { SignalBus } from "../signals/bus.ts";
 import { watchView } from "../signals/watches.ts";
 import type { StateDb } from "../store/db.ts";
 import { isLedgerOrchestrator } from "../store/ledger.ts";
+import { pendingDeliveryStates } from "../store/schema.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import { rawAuthority, readAuthoritySnapshot } from "../subagents/tool-authority.ts";
@@ -46,7 +47,23 @@ export interface ApiStatusProvider {
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
   /** `subagents.cliOrchestration`: wait for a CLI session's children, then return their buffered wake replies. */
   settleCliSession?(sessionId: string): Promise<unknown[]>;
+  /** Operator send through a registered medium (`ooda message send`). */
+  deliverMessage?(input: DeliverMessageInput): Promise<{ operationId: string; medium: string; target: unknown; receipt: unknown }>;
+  onHealthIncidentClosed?(closed: ReturnType<StateDb["listHealthIncidents"]>[number]): void;
 }
+
+/** A non-blank string. */
+const nonBlank = Type.String({ minLength: 1, pattern: "\\S" });
+const deliverInput = Type.Object({
+  medium: nonBlank, channelId: nonBlank, text: nonBlank,
+  threadId: Type.Optional(Type.Union([nonBlank, Type.Null()])), accountId: Type.Optional(Type.Union([nonBlank, Type.Null()])),
+  operationId: Type.Optional(nonBlank),
+}, { additionalProperties: false });
+export type DeliverMessageInput = Static<typeof deliverInput> & { signal?: AbortSignal };
+const incidentCloseInput = Type.Object({ scopeKey: nonBlank, reason: Type.Optional(nonBlank) }, { additionalProperties: false });
+const deliveryResolveInput = Type.Object({
+  operationId: nonBlank, resolution: Type.Union([Type.Literal("delivered"), Type.Literal("cancelled")]), note: Type.Optional(Type.String()),
+}, { additionalProperties: false });
 
 const ledgerResolutionInput = Type.Object({
   runId: Type.String({ minLength: 1 }), resolution: orchestratorResolutionSchema,
@@ -72,12 +89,15 @@ const objectiveCloseInput = Type.Object({
   status: Type.Optional(Type.Union(objectiveCloseStatuses.map((status) => Type.Literal(status)))),
   note: Type.Optional(Type.String({ minLength: 1 })),
 }, { additionalProperties: false });
-class HttpError extends Error {
+export class HttpError extends Error {
   readonly status: number;
+  /** Extra JSON fields for the error body (e.g. a machine-readable `code`). */
+  readonly body?: Record<string, unknown>;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -283,6 +303,38 @@ export class LocalApiServer {
     "GET /v1/health/incidents": { handle: ({ url }) => {
       const options = { openOnly: url.searchParams.get("openOnly") === "1" };
       return { incidents: this.db.listHealthIncidents(options) };
+    } },
+    "POST /v1/health/incidents/close": { access: "unix", handle: async ({ req }) => {
+      const { scopeKey, reason } = validate(incidentCloseInput, await this.readJsonBody(req), "Invalid incident close options");
+      const closed = this.db.closeHealthIncident(scopeKey, { now: Date.now(), reason });
+      if (!closed) throw new HttpError(404, `No active incident for ${scopeKey}`);
+      this.statusProvider.onHealthIncidentClosed?.(closed);
+      return { ok: true, closed };
+    } },
+    "GET /v1/deliveries": { access: "unix", handle: ({ url }) => {
+      const states = url.searchParams.getAll("state");
+      const invalid = states.filter((state) => !(pendingDeliveryStates as readonly string[]).includes(state));
+      if (invalid.length) throw new HttpError(400, `invalid state: ${invalid.join(", ")} (expected ${pendingDeliveryStates.join(", ")})`);
+      return { deliveries: this.db.listPendingDeliveries({
+        ...(states.length && { states: states as typeof pendingDeliveryStates[number][] }),
+        limit: url.searchParams.has("limit") ? queryLimit(url) : 0,
+      }) };
+    } },
+    "POST /v1/deliveries/resolve": { access: "unix", handle: async ({ req }) => {
+      const { operationId, resolution, note } = validate(deliveryResolveInput, await this.readJsonBody(req), "Invalid delivery resolution");
+      const delivery = this.db.resolvePendingDelivery(operationId, resolution, { note, now: Date.now() });
+      if (!delivery) throw new HttpError(404, `No unresolved delivery ${operationId}`);
+      return { ok: true, resolved: true, delivery };
+    } },
+    "POST /v1/deliver": { access: "unix", handle: async ({ req, res }) => {
+      const deliver = this.statusProvider.deliverMessage;
+      if (!deliver) throw new HttpError(503, "deliver_unavailable");
+      const input = validate(deliverInput, await this.readJsonBody(req), "Invalid delivery: medium, channelId and text are required");
+      const abort = new AbortController();
+      const onClose = () => { if (!res.writableEnded) abort.abort(new Error("HTTP client disconnected")); };
+      res.once("close", onClose);
+      try { return { ok: true, ...await deliver({ ...input, signal: abort.signal }) }; }
+      finally { res.off("close", onClose); }
     } },
     "POST /v1/signals": { handle: async ({ req }) => {
       const bus = this.statusProvider.signals;
@@ -620,7 +672,7 @@ export class LocalApiServer {
       if (err instanceof DaemonDrainingError) {
         this.sendJson(res, 409, { error: err.message, code: err.code, busy: true, retryable: err.retryable });
       } else {
-        this.sendJson(res, err instanceof HttpError ? err.status : 500, { error: errorMessage(err) });
+        this.sendJson(res, err instanceof HttpError ? err.status : 500, { error: errorMessage(err), ...(err instanceof HttpError && err.body) });
       }
     }
   }

@@ -311,6 +311,23 @@ export function listHealthIncidents(db: DatabaseSync, opts: { openOnly?: boolean
     ORDER BY updated_at DESC, scope_key, episode DESC LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapIncident);
 }
 
+/**
+ * Operator close: end the active (observing/open) episode for `scopeKey`, or null when none is active. Closing one
+ * also forgets the scope's route health, so it stops reading as degraded; with nothing active, nothing changes.
+ */
+export function closeHealthIncident(db: DatabaseSync, scopeKey: string, opts: { now: number; reason?: string | null }): HealthIncidentRecord | null {
+  const row = db.prepare(`UPDATE health_incidents SET state = 'closed', closed_at = ?, updated_at = ?, reason = COALESCE(?, reason)
+    WHERE scope_key = ? AND state IN ('observing', 'open') RETURNING *`).get(opts.now, opts.now, opts.reason ?? null, scopeKey);
+  if (!row) return null;
+  clearRouteHealth(db, scopeKey);
+  return mapIncident(row);
+}
+
+/** Forget a scope's route health (failures and cooldown). */
+export function clearRouteHealth(db: DatabaseSync, scopeKey: string): boolean {
+  return db.prepare("DELETE FROM route_health WHERE scope_key = ?").run(scopeKey).changes > 0;
+}
+
 // ---------------------------------------------------------------------------
 // Pending deliveries: one logical reply, retried as delivery only (never inference).
 // ---------------------------------------------------------------------------
@@ -398,6 +415,20 @@ export function listPendingDeliveries(db: DatabaseSync, opts: { states?: readonl
   const { where, args } = stateSessionFilter(opts);
   return db.prepare(`SELECT * FROM pending_deliveries ${where}
     ORDER BY created_at, operation_id LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapPendingDelivery);
+}
+
+/**
+ * Operator reconciliation of a delivery the worker will not finish on its own (`unknown` is never retried or
+ * expired automatically). A `delivering` row belongs to the worker and is left alone.
+ */
+export function resolvePendingDelivery(db: DatabaseSync, operationId: string, resolution: "delivered" | "cancelled",
+  opts: { note?: string | null; now: number }): PendingDeliveryRecord | null {
+  // The operator tag is appended: the transport error that made the row ambiguous stays on record.
+  const row = db.prepare(`UPDATE pending_deliveries SET state = ?1, next_at = NULL,
+      last_error = CASE WHEN last_error IS NULL OR last_error = '' THEN ?2 ELSE last_error || ' | ' || ?2 END, updated_at = ?3
+    WHERE operation_id = ?4 AND state IN ('unknown', 'failed', 'pending') RETURNING *`)
+    .get(resolution, `operator:${resolution}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}`, opts.now, operationId);
+  return row ? mapPendingDelivery(row) : null;
 }
 
 /** A delivery claimed by a dead daemon returns to the queue; outbound_intents dedupe guards a post that did land. */

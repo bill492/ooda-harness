@@ -3,7 +3,7 @@ import { getPackageVersion } from "../../config.ts";
 import { loadAuthoritySnapshot } from "../../control-bundle.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "../authored.ts";
 import { errorMessage } from "../../core/errors.ts";
-import { parseArgs, printJson, usage, type CommandContext } from "../context.ts";
+import { parseArgs, printJson, seconds, usage, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
 import { daemonStatus, installedVersion, serviceFor, type DaemonStatus } from "../host.ts";
 
@@ -52,7 +52,10 @@ export async function status(args: string[], { configPath }: CommandContext): Pr
 }
 
 export async function doctor(args: string[], { configPath }: CommandContext): Promise<number> {
-  const { values } = parseArgs({ args, options: { preflight: { type: "boolean" }, permissions: { type: "boolean" } } });
+  const { values } = parseArgs({ args, options: {
+    preflight: { type: "boolean" }, permissions: { type: "boolean" }, "auth-timeout": { type: "string" },
+  } });
+  const authTimeoutSec = seconds(values["auth-timeout"], "--auth-timeout must be a non-negative number of seconds (0 = skip runner auth probes)");
   if (values.permissions && values.preflight) throw usage("Use either --preflight or --permissions");
   if (values.permissions) {
     const { config } = loadConfig(configPath);
@@ -61,7 +64,8 @@ export async function doctor(args: string[], { configPath }: CommandContext): Pr
   }
   authoredObject(configPath, readAuthored(configPath));
   const { doctorReport } = await import("../checks.ts");
-  const report = await doctorReport(configPath, Boolean(values.preflight));
+  const report = await doctorReport(configPath, Boolean(values.preflight),
+    authTimeoutSec === undefined ? {} : { authTimeoutMs: Math.round(authTimeoutSec * 1000) });
   printJson(report);
   return report.ok ? EXIT.OK : EXIT.ATTENTION;
 }

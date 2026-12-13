@@ -30,6 +30,9 @@ export interface DaemonStatus extends Record<string, unknown> {
   controlBundleFingerprint?: string | null;
   restartRequired?: string[];
   plugins?: Array<{ id: string; package?: string; enabled?: boolean; loaded?: boolean; version?: string | null }>;
+  healthIncidents?: Array<{ scopeKey: string; component?: string }>;
+  degradedComponents?: Array<{ component: string }>;
+  unknownDeliveries?: number;
 }
 
 export function socketPath(config: OodaConfig): string | null {

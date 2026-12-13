@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { findUnknownConfigKeys, getPackageVersion, stateDbPath } from "../config.ts";
@@ -7,9 +8,9 @@ import { errorMessage } from "../core/errors.ts";
 import { heartbeatInstructions, readCronJobs, validateCronPolicyReferences } from "../cron/read.ts";
 import { inspectPlugin } from "../plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
-import type { OodaConfig } from "../types.ts";
+import type { OodaConfig, PluginConfig } from "../types.ts";
 import { ToolPolicyResolver } from "../tool-policy.ts";
-import { checkBin, daemonStatus, serviceFor } from "./host.ts";
+import { checkBin, daemonStatus, serviceFor, type DaemonStatus } from "./host.ts";
 import { nodeVersionOk, unitNodePath } from "./service.ts";
 import { inspectToolCatalog } from "./tool-catalog.ts";
 
@@ -40,7 +41,68 @@ function checkService(config: OodaConfig, configPath: string): Check {
   }
 }
 
-export async function doctorReport(configPath: string, preflight: boolean) {
+/** Live degradation a reachable daemon reports: failed plugins, open incidents, degraded components, unknown deliveries. */
+export function daemonHealthCheck(live: DaemonStatus): Check {
+  const incidents = live.healthIncidents ?? [];
+  const issues = [
+    live.failedPlugins?.length ? `failed plugins: ${live.failedPlugins.join(", ")}` : "",
+    incidents.length ? `open incidents: ${incidents.map(({ scopeKey, component }) =>
+      component && component !== scopeKey ? `${scopeKey} (${component})` : scopeKey).join(", ")}` : "",
+    live.degradedComponents?.length ? `degraded: ${live.degradedComponents.map(({ component }) => component).join(", ")}` : "",
+    live.unknownDeliveries ? `${live.unknownDeliveries} unknown deliveries (never retried; reconcile by hand)` : "",
+  ].filter(Boolean);
+  return issues.length
+    ? { id: "daemon-health", status: "warn", detail: issues.join("; "),
+      fix: "ooda health incidents --open | ooda deliveries list --state unknown (then ooda health close / ooda deliveries resolve)" }
+    : { id: "daemon-health", status: "pass", detail: "No failed plugins, open incidents, degraded components or unknown deliveries" };
+}
+
+const runners = {
+  "claude-cli": { plugin: "ooda-runner-claude", args: ["auth", "status"], login: 'Run "claude auth login"', legacy: "claudeCli",
+    // The same login store the runner plugin uses (packages/ooda-runner-claude, packages/ooda-runner-codex).
+    env: (config: Record<string, unknown>) => typeof config.configDir === "string" ? { CLAUDE_CONFIG_DIR: config.configDir } : {} },
+  "codex-cli": { plugin: "ooda-runner-codex", args: ["login", "status"], login: 'Run "codex login"', legacy: "codexCli",
+    env: (config: Record<string, unknown>) => typeof config.codexHome === "string" && config.codexHome ? { CODEX_HOME: config.codexHome } : {} },
+} as const;
+
+/**
+ * Is a CLI runner the config actually routes to logged in? Only for an enabled runner plugin named by
+ * runtime.backend or runtime.fallbacks (an unused runner never alarms). Probe output is parsed, never echoed.
+ */
+function runnerAuthCheck(config: OodaConfig, plugins: PluginConfig[], runner: keyof typeof runners, bin: string | null,
+  timeoutMs: number): Check | undefined {
+  const { plugin, args, login, legacy, env } = runners[runner];
+  const primary = config.runtime.backend === runner;
+  const enabled = plugins.find(({ id }) => id === plugin);
+  if (!bin || timeoutMs <= 0 || !enabled
+    || (!primary && !config.runtime.fallbacks?.some((target) => target.runner === runner))) return undefined;
+  const id = `${runner}-auth`;
+  const unauthed = (detail: string): Check => ({ id, status: primary ? "fail" : "warn", detail, fix: login });
+  // The plugin's own config wins over the legacy runtime.*Cli block, as the daemon merges them.
+  const merged: Record<string, unknown> = { ...config.runtime[legacy], ...enabled.config };
+  const result = spawnSync(bin, args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"],
+    env: { ...process.env, ...env(merged) } });
+  const probe = `\`${args.join(" ")}\``;
+  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code) {
+    return { id, status: "warn", detail: `Could not check the ${runner} login: ${code === "ETIMEDOUT"
+      ? `${probe} timed out after ${timeoutMs} ms` : code}`, fix: "Raise or disable it with ooda doctor --auth-timeout <sec> (0 = skip)" };
+  }
+  // A crash (killed by a signal) says nothing about the login: warn, even for the primary runner.
+  if (result.status === null) return { id, status: "warn", detail: `Could not check the ${runner} login: ${probe} was killed by ${result.signal}` };
+  if (runner === "codex-cli") {
+    return result.status === 0 ? { id, status: "pass", detail: "codex-cli is logged in" }
+      : unauthed(`codex-cli is not logged in (${probe} exited ${result.status})`);
+  }
+  let loggedIn: unknown;
+  try { loggedIn = (JSON.parse(result.stdout) as { loggedIn?: unknown })?.loggedIn; } catch { /* reported below */ }
+  if (loggedIn === true && result.status === 0) return { id, status: "pass", detail: "claude-cli is logged in" };
+  // Only a clean `loggedIn: false` is a definite logout; a non-zero exit without it is a crash, not a verdict.
+  if (loggedIn === false) return unauthed(`claude-cli is not logged in (${probe} exited ${result.status})`);
+  return { id, status: "warn", detail: `Could not determine the claude-cli login: ${probe} exited ${result.status} without a loggedIn field` };
+}
+
+export async function doctorReport(configPath: string, preflight: boolean, { authTimeoutMs = 5_000 }: { authTimeoutMs?: number } = {}) {
   const [major, minor] = process.versions.node.split(".").map(Number);
   const nodeOk = nodeVersionOk(major, minor);
   const configExists = fs.existsSync(configPath);
@@ -132,9 +194,12 @@ export async function doctorReport(configPath: string, preflight: boolean) {
           const installed = getPackageVersion();
           status = live.version === installed ? "pass" : "warn";
           detail = `Daemon ${live.version ?? "(unknown)"}; CLI ${installed}`;
+          checks.push(daemonHealthCheck(live));
         }
       } catch (err) { status = "warn"; detail = errorMessage(err); }
       checks.push({ id: "version-sync", status, detail });
+      for (const check of [runnerAuthCheck(config, plugins, "claude-cli", binaries.claude, authTimeoutMs),
+        runnerAuthCheck(config, plugins, "codex-cli", binaries.codex, authTimeoutMs)]) if (check) checks.push(check);
     }
   }
   if (!preflight) {
