@@ -532,7 +532,7 @@ test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run cont
 
 const claudeScript = String.raw`
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const args = process.argv.slice(2);
 const arg = (flag) => args[args.indexOf(flag) + 1];
@@ -550,9 +550,13 @@ const stream = (delta) => send({ type: 'stream_event', event: { type: 'content_b
 const assistant = (content) => send({ type: 'assistant', message: { content } });
 // Record the first signal. A CLI descheduled past the runner's SIGTERM escalation still has the earlier SIGINT
 // pending; without a SIGTERM handler the default action would kill it before the SIGINT handler could run.
+// Publish by rename so a reader (or a kill mid-write) never sees a created-but-empty marker.
 let signaled = false;
 const interrupted = (signal) => {
-  if (!signaled) writeFileSync('claude-interrupted', signal);
+  if (!signaled) {
+    writeFileSync('claude-interrupted.tmp', signal);
+    renameSync('claude-interrupted.tmp', 'claude-interrupted');
+  }
   signaled = true;
   process.exit(0);
 };
@@ -611,6 +615,8 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   const { cfg, db, engine, calls, start, command, dir } = await fixture(t, "claude-cli");
   cfg.runtime.claudeCli.command = await command(claudeScript);
   cfg.runtime.claudeCli.model = "fixture-claude";
+  // A loaded CI host can deschedule the child past the default 1.25 s SIGKILL escalation before its SIGINT handler runs.
+  cfg.plugins[0].config = { ...cfg.plugins[0].config, killGraceMs: 10_000 };
   cfg.agent.systemPrompt = "test instructions";
   await writeFile(join(dir, "SOUL.md"), "Original persona");
   engine.registerWakeContributor({ id: "test:recall", async contribute() { return { contextBlocks: ["recalled memory"] }; } });
@@ -648,14 +654,10 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.equal(aborted.aborted, true);
   assert.equal(aborted.text, "waiting");
   let interrupted = "";
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    try {
-      interrupted = await readFile(join(dir, "claude-interrupted"), "utf8");
-      if (interrupted) break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 20));
-    }
+  const deadline = Date.now() + 10_000;
+  while (!interrupted && Date.now() < deadline) {
+    interrupted = await readFile(join(dir, "claude-interrupted"), "utf8").catch(() => "");
+    if (!interrupted) await new Promise((r) => setTimeout(r, 20));
   }
   assert.equal(interrupted, "SIGINT");
 });

@@ -249,6 +249,25 @@ or `cron update` overrides the runtime reasoning level for that job; `null` inhe
 An `announce` summary is skipped when the job's own turn already committed a post to the same medium, channel, thread and account (after alias resolution); posts elsewhere still get the summary.
 Use `--policy <name>` to assign a named tool policy as the local operator. Explicitly assign a policy to legacy jobs you intend to adopt; metadata-only edits do not adopt authority.
 
+### Migrating from OpenClaw
+
+`ooda migrate openclaw [--from <dir>]` is a read-only preflight. `--from` defaults to `~/.openclaw`, and that directory is never modified, even with `--apply`. The command prints a JSON report (`ok`, `checks`, `cronAudit`, `envAudit`) and exits 4 when any check fails. It reports:
+
+- **Legacy calls.** Cron jobs, and scripts they reference, that still call the `openclaw` CLI, read `OPENCLAW_*` or point into `~/.openclaw`.
+- **Incompatible triggers.** Trigger scripts written in OpenClaw's dialect (`tools.*`, `json(...)`, no `return { fire }`). These block that job's import.
+- **Environment variables.** Authored `${VAR}`s that are unset, noting which ones exist in the OpenClaw `.env`. Only names are printed, never values. It also flags dead `runtime.fallbacks` routes.
+- **Owner and creators.** Whether `ownerDelivery` is set and a verified owner principal exists, and any cron job without a verified `creatorPrincipal`.
+
+`--apply` first refuses (exit 5) while a daemon holds the lock. It then does three things:
+
+- With `--owner-medium` and `--owner-channel`, it writes `ownerDelivery` into `ooda.json` and keeps a backup. Every `${VAR}` expression is kept as written.
+- It imports `cron/jobs.json`, stamping the verified owner as each job's creator. Job IDs that already exist are skipped unless you pass `--update-existing`.
+- With `--update-existing`, it also backfills a creator on existing OODA jobs that have none.
+
+`--owner-user` (and the `--owner-*` flags generally) only chooses among owners already configured in `identities.owner`, the `_owner` person or `permissions.admin`. If no owner verifies, `--apply` stops with `OWNER_UNVERIFIED` and changes nothing.
+
+Delivery targets such as `channel:C…` and `slack:…` are reduced to bare IDs. A `last` channel uses `--owner-medium`, or Slack for Slack-style IDs when a Slack plugin is enabled.
+
 ## Plugins
 
 Add entries to `plugins` in `ooda.json`:

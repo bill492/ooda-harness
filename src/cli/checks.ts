@@ -16,7 +16,7 @@ import { checkBin, daemonStatus, serviceFor, type DaemonStatus } from "./host.ts
 import { nodeVersionOk, unitNodePath } from "./service.ts";
 import { inspectToolCatalog } from "./tool-catalog.ts";
 
-type Check = { id: string; status: "pass" | "warn" | "fail"; detail: string; fix?: string };
+export type Check = { id: string; status: "pass" | "warn" | "fail"; detail: string; fix?: string };
 
 export function checkUnknownKeys(raw: unknown): Check {
   const keys = findUnknownConfigKeys(raw);
@@ -159,6 +159,18 @@ export async function fallbackRoutesCheck(config: OodaConfig, plugins: PluginCon
     : { id: "runtime-fallbacks", status: "pass", detail: `${fallbacks.length} fallback route(s) resolvable` };
 }
 
+/** The runner CLIs the daemon would launch: a runner plugin's own `config.command` wins over the legacy runtime.*Cli setting. */
+export function runnerBinaries(config: OodaConfig | undefined, plugins: PluginConfig[]) {
+  const pluginCommand = (id: string) => {
+    const command = plugins.find((plugin) => plugin.id === id)?.config?.command;
+    return typeof command === "string" && command.trim() ? command : undefined;
+  };
+  return {
+    claude: checkBin(pluginCommand("ooda-runner-claude") ?? config?.runtime.claudeCli.command ?? "claude"),
+    codex: checkBin(pluginCommand("ooda-runner-codex") ?? config?.runtime.codexCli.command ?? "codex"),
+  };
+}
+
 export async function doctorReport(configPath: string, preflight: boolean, { authTimeoutMs = 5_000 }: { authTimeoutMs?: number } = {}) {
   const [major, minor] = process.versions.node.split(".").map(Number);
   const nodeOk = nodeVersionOk(major, minor);
@@ -175,14 +187,8 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
   catch { /* The config-valid check reports parse and read failures. */ }
 
   const plugins = config?.plugins.filter((plugin) => plugin.enabled !== false) ?? [];
-  // The runner plugin's own `config.command` wins over the legacy runtime.*Cli setting (as the daemon resolves it).
-  const pluginCommand = (id: string) => {
-    const command = plugins.find((plugin) => plugin.id === id)?.config?.command;
-    return typeof command === "string" && command.trim() ? command : undefined;
-  };
   const binaries = {
-    claude: preflight ? null : checkBin(pluginCommand("ooda-runner-claude") ?? config?.runtime.claudeCli.command ?? "claude"),
-    codex: preflight ? null : checkBin(pluginCommand("ooda-runner-codex") ?? config?.runtime.codexCli.command ?? "codex"),
+    ...preflight ? { claude: null, codex: null } : runnerBinaries(config, plugins),
     chrome: preflight ? null : checkBin("google-chrome-stable") ?? checkBin("google-chrome") ?? checkBin("chromium")
       ?? checkBin("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
   };

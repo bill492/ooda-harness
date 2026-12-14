@@ -100,10 +100,12 @@ test("loggie_discover lists connections, operations and endpoint schemas, and re
 
 test("loggie_call proxies requests, waits for Agent Pass approval and enforces response limits", async t => {
   const approvalRequestId = randomUUID();
+  let deniedApprovalRequestId = randomUUID();
+  while (deniedApprovalRequestId === approvalRequestId) deniedApprovalRequestId = randomUUID();
   let polls = 0;
   const fixture = await server(t, req => {
     if (req.url === "/api/proxy/mail/send") return { status: 202, body: { status: "pending_approval", approvalRequestId } };
-    if (req.url === "/api/proxy/denied/send") return { status: 202, body: { status: "pending_approval", approvalRequestId: approvalRequestId.replace(/^./, "0") } };
+    if (req.url === "/api/proxy/denied/send") return { status: 202, body: { status: "pending_approval", approvalRequestId: deniedApprovalRequestId } };
     if (req.url?.startsWith("/api/agent-pass/approval-requests/")) {
       const id = req.url.split("/").pop();
       if (id !== approvalRequestId) return { body: { id, approvalStatus: "rejected", decision: "DENIED", statusCode: null, responseBody: null } };

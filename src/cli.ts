@@ -25,6 +25,7 @@ const commands = new Map<string, Command>(Object.entries({
   cron: lazy(() => import("./cli/commands/cron.ts"), "cron"),
   ledger: lazy(() => import("./cli/commands/ledger.ts"), "ledger"),
   message: lazy(() => import("./cli/commands/message.ts"), "message"),
+  migrate: lazy(() => import("./cli/commands/migrate.ts"), "migrate"),
   health: lazy(health, "health"),
   deliveries: lazy(health, "deliveries"),
   objectives: lazy(() => import("./cli/commands/objectives.ts"), "objectives"),
@@ -54,6 +55,9 @@ function help(json: boolean): void {
   tools [--handle <handle> | --person <id> | --cron <id> | --profile <name>]
   sessions list|show|tail|abort
   backup [dest] | restore <file>
+  migrate openclaw [--from <dir>] [--apply] [--update-existing]
+    [--owner-medium <m> --owner-channel <id>] [--owner-user <id>] [--owner-account <id>]
+                                     Audit an OpenClaw install (default ~/.openclaw, never modified); --apply imports its cron jobs
   chat|ask|agent [options] <prompt>
     --message <prompt> (alias --prompt), --thinking <level>, --user <id>
     --session <key> or --new, --runner <id>, --model <id>, --timeout <sec> (0 = unlimited)
