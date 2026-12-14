@@ -417,6 +417,13 @@ export class StateDb {
     this.db.exec(resilienceAdditiveSchema);
     for (const [table, columns] of Object.entries(resilienceAdditiveColumns)) this.addMissingColumns(table, columns);
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_deliveries_session ON pending_deliveries(session_id);");
+    // Storage retention (v0.0.49+): must run on existing v1 databases too, not only fresh installs.
+    this.addMissingColumns("ingress_dedupe", [["session_id", "TEXT"]]);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_ingress_dedupe_event_id ON ingress_dedupe(event_id) WHERE event_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_ingress_dispatches_session ON ingress_dispatches(session_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_active_leaf ON sessions(active_leaf_event_id) WHERE active_leaf_event_id IS NOT NULL;
+    `);
     // Observe (v0.0.24): signals, cursors, watches, world state, sensors, and their objective triggers.
     this.db.exec(observeAdditiveSchema);
     this.db.exec(notebookSchema);
@@ -436,12 +443,6 @@ export class StateDb {
     this.addMissingColumns("cron_jobs", [
       ["trigger_script", "TEXT"], ["trigger_on_error", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"],
     ]);
-    this.addMissingColumns("ingress_dedupe", [["session_id", "TEXT"]]);
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_ingress_dedupe_event_id ON ingress_dedupe(event_id) WHERE event_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_ingress_dispatches_session ON ingress_dispatches(session_id);
-      CREATE INDEX IF NOT EXISTS idx_sessions_active_leaf ON sessions(active_leaf_event_id) WHERE active_leaf_event_id IS NOT NULL;
-    `);
     const childColumns = this.addMissingColumns("child_runs", Object.entries({ telemetry_json: "TEXT", ...childLedgerColumns }));
     const unresolvedScope = `resolution IS NULL AND ${ledger.LEDGER_SCOPE_SQL}`;
     const oldIndex = this.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_child_runs_unresolved'").get();
@@ -689,7 +690,7 @@ export class StateDb {
       if (typeof principal.isGuest !== "boolean") principal.isGuest = undefined;
       if (typeof principal.senderVerified !== "boolean") principal.senderVerified = undefined;
       principal.trustTier = cfg && isAdminPrincipal(cfg, principal) ? "trusted_operator"
-        : internalLanes.has(lane) ? "internal" : "external_untrusted";
+        : (internalLanes.has(lane) && principal.medium !== "loggie") ? "internal" : "external_untrusted";
 
       const display = input.displayText ?? input.prompt;
       const event = this.insertEvent(session.sessionId, {
@@ -1638,8 +1639,8 @@ export class StateDb {
         const sql = `
           SELECT s.session_id FROM sessions s
           WHERE (
-            (? >= 0 AND s.lane IN ('subagent', 'cron', 'heartbeat') AND s.updated_at < ?)
-            OR (? >= 0 AND s.lane IN ('user', 'cli', 'api') AND s.updated_at < ?)
+            (? >= 0 AND s.lane IN ('subagent', 'cron', 'heartbeat') AND s.session_key NOT LIKE '%:main' AND s.updated_at < ?)
+            OR (? >= 0 AND (s.lane IN ('user', 'cli', 'api') OR (s.lane = 'cron' AND s.session_key LIKE '%:main')) AND s.updated_at < ?)
           )
           AND (
             EXISTS (SELECT 1 FROM pi_entries pe WHERE pe.session_id = s.session_id)
@@ -1653,6 +1654,7 @@ export class StateDb {
               AND cr.status = 'running'
             ) OR (
               cr.parent_session_id = s.session_id AND cr.status = 'completed' AND cr.resolution IS NULL
+              AND ${ledger.LEDGER_SCOPE_SQL}
             )
           )
           AND NOT EXISTS (

@@ -863,6 +863,8 @@ export class OodaDaemon {
         this.observe.emitMessageReceived(receipt, input.principal, input.displayText ?? input.prompt);
         return receipt;
       },
+      isAcceptingIngress: () => !this.isQuiesced(),
+      settleDeniedIngress: (eventId) => this.db.settleDeniedIngress(eventId),
       listPendingIngress: (mediumId, opts) => this.db.listPendingIngress(mediumId, opts),
       onEphemeralSessionEnded: (listener) => this.bus.on("session.ephemeralEnded", (event) => listener({ ...event })),
       dispatchTurn: (input) => this.dispatchAcceptedTurn(input),
@@ -1263,20 +1265,54 @@ export class OodaDaemon {
     this.scheduleDeliveries();
   }
 
+  private pruningStorage = false;
+
   private pruneStorage(now: number): void {
     const intervalSec = this.cfg.storage.pruneIntervalSec;
-    if (intervalSec <= 0) return;
+    if (intervalSec <= 0 || this.pruningStorage || this.isQuiesced()) return;
     if (this.lastStoragePrunedAt > 0 && now - this.lastStoragePrunedAt < intervalSec * 1000) return;
     this.lastStoragePrunedAt = now;
-    try {
-      const activeSessionIds = new Set(this.engine.listActiveTurns().map((turn) => turn.sessionId));
-      const result = this.db.pruneStorage(this.cfg.storage, { now, activeSessionIds });
-      if (result.prunedSessions > 0 || result.deletedCronRuns > 0) {
-        console.info("[storage] retention sweep completed:", result);
+    this.pruningStorage = true;
+    const maxTotal = this.cfg.storage.maxSessionsPerSweep;
+    const CHUNK_SIZE = 25;
+    void this.trackWorker((async () => {
+      let totalPruned = 0;
+      let totalPiEntries = 0;
+      let totalEvents = 0;
+      let totalCronRuns = 0;
+      let firstChunk = true;
+      try {
+        while (this.workersRunning && !this.isQuiesced()) {
+          const remaining = maxTotal > 0 ? maxTotal - totalPruned : CHUNK_SIZE;
+          if (maxTotal > 0 && remaining <= 0) break;
+          const batchLimit = Math.min(CHUNK_SIZE, remaining);
+          const activeSessionIds = new Set(this.engine.listActiveTurns().map((turn) => turn.sessionId));
+          const chunkCfg = {
+            ...this.cfg.storage,
+            maxSessionsPerSweep: batchLimit,
+            cronRunsRetentionDays: firstChunk ? this.cfg.storage.cronRunsRetentionDays : 0,
+          };
+          firstChunk = false;
+          const result = this.db.pruneStorage(chunkCfg, { now, activeSessionIds });
+          totalPruned += result.prunedSessions;
+          totalPiEntries += result.deletedPiEntries;
+          totalEvents += result.deletedEvents;
+          totalCronRuns += result.deletedCronRuns;
+          if (result.prunedSessions < batchLimit) break;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        if (totalPruned > 0 || totalCronRuns > 0) {
+          console.info("[storage] retention sweep completed:", {
+            prunedSessions: totalPruned, deletedPiEntries: totalPiEntries,
+            deletedEvents: totalEvents, deletedCronRuns: totalCronRuns,
+          });
+        }
+      } catch (err) {
+        console.warn("[storage] retention sweep failed:", errorMessage(err));
+      } finally {
+        this.pruningStorage = false;
       }
-    } catch (err) {
-      console.warn("[storage] retention sweep failed:", errorMessage(err));
-    }
+    })());
   }
 
   private trackWorker<T>(task: Promise<T>): Promise<T> {

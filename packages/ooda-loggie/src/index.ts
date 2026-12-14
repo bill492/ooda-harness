@@ -124,6 +124,7 @@ class LoggieRuntime {
       const { client, config } = this;
       this.#linear = createLinearRunner({
         client: createLinearClient(client, config.linear), config: config.linear, profileId: client.profileId, logger: this.#host.logger,
+        canAccept: () => this.#host.isAcceptingIngress?.() ?? true,
         dispatch: createLinearDispatcher({ client, config: config.linear, host: this.#host, runs: this.linearRuns }),
       });
     }

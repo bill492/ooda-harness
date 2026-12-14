@@ -329,3 +329,59 @@ test("mid-session revocation degrades the namespace; status is read-only; a dupl
   assert.deepEqual(health(), [{ namespace: "docs", status: "healthy" }]);
   assert.equal(await text(tools.get("docs__whoami")), `Bearer ${fx.state.access}`);
 });
+
+test("OpenClaw import disambiguates multi-account same-URL stores by namespace and rejects ambiguous matches", t => {
+  const dir = tempDir(t);
+  const sqlite = join(dir, "openclaw-multi.sqlite");
+  const db = new DatabaseSync(sqlite);
+  db.exec("CREATE TABLE mcp_oauth_stores (store_key TEXT NOT NULL PRIMARY KEY, format_version INTEGER NOT NULL, store_json TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+  const row = (access: string, resource: string) => JSON.stringify({
+    tokens: { access_token: access, token_type: "Bearer" },
+    discoveryState: { authorizationServerUrl: "http://as.invalid", resourceMetadata: { resource } },
+  });
+  const insert = db.prepare("INSERT INTO mcp_oauth_stores VALUES (?, 1, ?, ?)");
+  insert.run("acct_a-0123456789abcdef", row("token-a", "https://saas.invalid/mcp"), 1);
+  insert.run("acct_b-fedcba9876543210", row("token-b", "https://saas.invalid/mcp"), 2);
+  db.close();
+  const make = (ns: string, warn: (m: string) => void = () => {}) =>
+    new FileOAuthProvider(ns, "https://saas.invalid/mcp", { tokenFile: join(dir, `${ns}.json`), importOpenClawSqlite: sqlite, clientName: "x" }, warn);
+  assert.equal(make("acct_a").tokens()?.access_token, "token-a", "acct_a gets its own older token, not acct_b's newer token");
+  assert.equal(make("acct_b").tokens()?.access_token, "token-b");
+  const warnings: string[] = [];
+  assert.equal(make("other", m => warnings.push(m)).tokens(), undefined, "unrelated namespace refuses ambiguous multi-account URL");
+  assert.match(warnings.join("\n"), /multiple stores match resource/);
+
+  // Mixed legacy (acct_c without resource) + explicit URL store (acct_a with resource): must not give acct_c acct_a's token!
+  const mixedSqlite = join(dir, "openclaw-mixed.sqlite");
+  const db2 = new DatabaseSync(mixedSqlite);
+  db2.exec("CREATE TABLE mcp_oauth_stores (store_key TEXT NOT NULL PRIMARY KEY, format_version INTEGER NOT NULL, store_json TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+  db2.prepare("INSERT INTO mcp_oauth_stores VALUES (?, 1, ?, ?)").run("acct_a-0123456789abcdef", row("token-a", "https://saas.invalid/mcp"), 2);
+  db2.prepare("INSERT INTO mcp_oauth_stores VALUES (?, 1, ?, ?)").run("acct_c-1111111111111111", JSON.stringify({ tokens: { access_token: "token-c-legacy", token_type: "Bearer" } }), 1);
+  db2.close();
+  const mixedWarnings: string[] = [];
+  const mixedProvider = new FileOAuthProvider("acct_c", "https://saas.invalid/mcp",
+    { tokenFile: join(dir, "acct_c.json"), importOpenClawSqlite: mixedSqlite, clientName: "x" }, m => mixedWarnings.push(m));
+  assert.equal(mixedProvider.tokens(), undefined, "mixed legacy + another account's URL store refuses ambiguous import");
+  assert.match(mixedWarnings.join("\n"), /legacy store alongside another account/);
+});
+
+test("transient OAuth refresh HTTP 503 preserves tokens and does not latch pendingAuthorizationUrl across concurrent callers", async t => {
+  const dir = tempDir(t);
+  const tokenFile = join(dir, "transient.json");
+  writeFileSync(tokenFile, tokenStore("http://as.invalid", "old-access", "keep-me-refresh"));
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response("Service Unavailable", { status: 503 })) as typeof fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+  const provider = new FileOAuthProvider("svc", "https://mcp.invalid/mcp", { tokenFile, clientName: "x" }, () => {});
+  const [r1, r2] = await Promise.all([
+    provider.fetch("https://as.invalid/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "keep-me-refresh" }) }),
+    provider.fetch("https://as.invalid/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "keep-me-refresh" }) }),
+  ]);
+  assert.deepEqual([r1.status, r2.status], [503, 503]);
+  provider.invalidateCredentials("tokens");
+  assert.equal(readJson(tokenFile).tokens.refresh_token, "keep-me-refresh", "503 must not delete valid tokens");
+  // Both concurrent callers hitting redirectToAuthorization must throw transient error without latching pendingAuthorizationUrl.
+  assert.throws(() => provider.redirectToAuthorization(new URL("https://as.invalid/authorize?state=1")), /temporarily unavailable/);
+  assert.throws(() => provider.redirectToAuthorization(new URL("https://as.invalid/authorize?state=2")), /temporarily unavailable/);
+  assert.equal(provider.pendingAuthorizationUrl, undefined, "concurrent 503 must not latch pendingAuthorizationUrl");
+});

@@ -39,6 +39,7 @@ export type LinearRunner = ReturnType<typeof createLinearRunner>;
 
 export function createLinearRunner(options: {
   client: LinearClient; dispatch: LinearDispatch; config: LinearConfig; profileId?: string; logger: OodaLogger;
+  canAccept?: () => boolean;
 }) {
   const { client, config } = options;
   const warn = (message: string) => options.logger.warn(message);
@@ -176,6 +177,11 @@ export function createLinearRunner(options: {
   };
   const drain = async (): Promise<void> => {
     if (polling || stopped || full()) return;
+    if (options.canAccept && !options.canAccept()) {
+      retryAt = Date.now() + config.discoveryRetryMs;
+      schedulePoll(retryAt);
+      return;
+    }
     if (Date.now() < retryAt) { schedulePoll(retryAt); return; }
     polling = true;
     clearTimeout(retryTimer);
@@ -192,6 +198,11 @@ export function createLinearRunner(options: {
           cursor = pending.nextCursor;
         }
         while (pendingDeliveries.length && !full() && !stopped) {
+          if (options.canAccept && !options.canAccept()) {
+            retryAt = Date.now() + config.discoveryRetryMs;
+            schedulePoll(retryAt);
+            return;
+          }
           const delivery = pendingDeliveries[0];
           if (!["PENDING", "CLAIMED"].includes(delivery.status) || running.has(delivery.id) ||
               [...running.values()].some(run => run.sessionId === delivery.sessionId)) {

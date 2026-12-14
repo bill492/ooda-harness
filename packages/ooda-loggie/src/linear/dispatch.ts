@@ -16,6 +16,7 @@ export type LinearHost = Pick<OodaHostContext, "commitIngress" | "dispatchTurn">
   workspace?: string;
   abortSession?: OodaHostContext["abortSession"];
   dispatchAcceptedTurn?: OodaHostContext["dispatchTurn"];
+  settleDeniedIngress?: OodaHostContext["settleDeniedIngress"];
 };
 
 export function createLinearDispatcher(params: {
@@ -52,27 +53,35 @@ export function createLinearDispatcher(params: {
       prompt, displayText: "Linear agent task", title: "Linear agent task", principal,
     });
     if (!receipt.accepted) throw new LinearRunnerError("Linear delivery was already ingested");
-    return runs.with(sessionKey, { deliveryId: context.deliveryId, claimToken, connectionSlug: context.connectionSlug, signal }, async () => {
-      signal.throwIfAborted();
-      // The host drops a still-queued turn whose signal has aborted, before it executes.
-      const input: DispatchAcceptedTurnInput & { signal: AbortSignal } = {
-        sessionId: receipt.sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, cleanUserText: "Linear agent task",
-        principal, lane: config.lane, contextStrategy: config.contextStrategy, signal,
-      };
-      const abort = () => { void host.abortSession?.(receipt.sessionId).catch(() => false); };
-      signal.addEventListener("abort", abort, { once: true });
-      try {
-        const result = await raceAbort(host.dispatchAcceptedTurn?.(input) ?? host.dispatchTurn(input), signal,
-          () => new LinearRunnerError("Linear run aborted", { cause: signal.reason }));
-        // A durable-retry placeholder is not an answer; never post it to Linear as one.
-        if (result?.aborted || (result as { retryScheduled?: boolean } | undefined)?.retryScheduled === true) {
-          throw new LinearRunnerError("OODA turn did not complete");
+    try {
+      return await runs.with(sessionKey, { deliveryId: context.deliveryId, claimToken, connectionSlug: context.connectionSlug, signal }, async () => {
+        signal.throwIfAborted();
+        // The host drops a still-queued turn whose signal has aborted, before it executes.
+        const input: DispatchAcceptedTurnInput & { signal: AbortSignal } = {
+          sessionId: receipt.sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, cleanUserText: "Linear agent task",
+          principal, lane: config.lane, contextStrategy: config.contextStrategy, signal,
+        };
+        const abort = () => { void host.abortSession?.(receipt.sessionId).catch(() => false); };
+        signal.addEventListener("abort", abort, { once: true });
+        try {
+          const result = await raceAbort(host.dispatchAcceptedTurn?.(input) ?? host.dispatchTurn(input), signal,
+            () => new LinearRunnerError("Linear run aborted", { cause: signal.reason }));
+          // A durable-retry placeholder is not an answer; never post it to Linear as one.
+          if (result?.aborted || (result as { retryScheduled?: boolean } | undefined)?.retryScheduled === true) {
+            throw new LinearRunnerError("OODA turn did not complete");
+          }
+          // A deliberate no-reply carries sentinel text (e.g. NO_REPLY), never an answer.
+          return result?.noReply ? "" : result?.text ?? "";
+        } finally {
+          signal.removeEventListener("abort", abort);
         }
-        // A deliberate no-reply carries sentinel text (e.g. NO_REPLY), never an answer.
-        return result?.noReply ? "" : result?.text ?? "";
-      } finally {
-        signal.removeEventListener("abort", abort);
+      });
+    } catch (error) {
+      // settleDeniedIngress only updates rows still in 'queued', so it safely clears pre-claim failures/aborts.
+      if (receipt.eventId) {
+        try { host.settleDeniedIngress?.(receipt.eventId); } catch { /* best effort */ }
       }
-    });
+      throw error;
+    }
   };
 }

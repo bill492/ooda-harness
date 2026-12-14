@@ -104,8 +104,9 @@ function writeStore(file: string, state: StoredOAuthState): void {
 }
 
 /**
- * Read-only lookup in OpenClaw's `mcp_oauth_stores`: explicit store key, else resource URL, else the newest `<namespace>-*`
- * key that records no other resource. An unreadable database is a warning, never a connect failure.
+ * Read-only lookup in OpenClaw's `mcp_oauth_stores`: explicit store key, else namespace-keyed stores
+ * (`<namespace>-<16hex>` preferring matching resource URL, else unambiguous legacy row), else a unique
+ * matching resource URL when no namespace-keyed store exists. An unreadable database is a warning, never a connect failure.
  */
 function importOpenClaw(path: string, namespace: string, serverUrl: string, storeKey: string | undefined,
   warn: (message: string) => void): StoredOAuthState | undefined {
@@ -129,10 +130,33 @@ function importOpenClaw(path: string, namespace: string, serverUrl: string, stor
     };
     const escaped = namespace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const namespaceKeyRe = new RegExp(`^${escaped}-[0-9a-f]{16}$`, "i");
-    const match = storeKey !== undefined
-      ? stores.find(({ key }) => key === storeKey)
-      : stores.find(entry => resource(entry) === normalizeUrl(serverUrl))
-        ?? stores.find(entry => namespaceKeyRe.test(entry.key) && [undefined, normalizeUrl(serverUrl)].includes(resource(entry)));
+    const targetResource = normalizeUrl(serverUrl);
+    let match: (typeof stores)[number] | undefined;
+    if (storeKey !== undefined) {
+      match = stores.find(({ key }) => key === storeKey);
+    } else {
+      const nsStores = stores.filter(entry => namespaceKeyRe.test(entry.key));
+      const nsAndUrl = nsStores.filter(entry => resource(entry) === targetResource);
+      const nsLegacy = nsStores.filter(entry => resource(entry) === undefined);
+      const urlMatches = stores.filter(entry => resource(entry) === targetResource);
+      if (nsAndUrl.length === 1) {
+        match = nsAndUrl[0];
+      } else if (nsAndUrl.length > 1) {
+        warn(`OpenClaw OAuth import skipped: multiple stores match namespace "${namespace}" and resource ${targetResource}; set explicit oauth.storeKey`);
+      } else if (nsLegacy.length === 1 && urlMatches.length === 0) {
+        match = nsLegacy[0];
+      } else if (nsLegacy.length > 0 && urlMatches.length > 0) {
+        warn(`OpenClaw OAuth import skipped: namespace "${namespace}" has a legacy store alongside another account's store for ${targetResource}; set explicit oauth.storeKey`);
+      } else if (nsLegacy.length > 1) {
+        warn(`OpenClaw OAuth import skipped: multiple legacy stores match namespace "${namespace}"; set explicit oauth.storeKey`);
+      } else if (nsStores.length === 0 && urlMatches.length === 1) {
+        match = urlMatches[0];
+      } else if (nsStores.length > 0 && urlMatches.length === 1) {
+        warn(`OpenClaw OAuth import skipped: namespace "${namespace}" has stores for other URLs while another key matches ${targetResource}; set explicit oauth.storeKey`);
+      } else if (urlMatches.length > 1) {
+        warn(`OpenClaw OAuth import skipped: multiple stores match resource ${targetResource}; set explicit oauth.storeKey`);
+      }
+    }
     if (!match) {
       if (storeKey !== undefined) warn(`OpenClaw OAuth import skipped: storeKey "${storeKey}" was not found in ${path}`);
       return undefined;
@@ -182,6 +206,8 @@ export class FileOAuthProvider implements OAuthClientProvider {
   private stamp?: string;
   /** The refresh token of the last refresh grant the authorization server rejected. */
   private rejectedRefreshToken?: string;
+  /** Refresh token whose most recent refresh attempt failed transiently (5xx, 429, or network). */
+  private transientRefreshToken?: string;
   private readonly refreshes = new Map<string, Promise<Response>>();
 
   constructor(namespace: string, serverUrl: string, config: McpOAuthConfig, warn: (message: string) => void) {
@@ -209,9 +235,20 @@ export class FileOAuthProvider implements OAuthClientProvider {
     const key = `${String(url)}\0${refreshToken}`;
     let flight = this.refreshes.get(key);
     if (!flight) {
+      this.transientRefreshToken = undefined;
       flight = fetch(url, init).then(response => {
-        if (!response.ok) this.rejectedRefreshToken = refreshToken;
+        if (response.ok) {
+          this.transientRefreshToken = undefined;
+        } else if (response.status >= 500 || response.status === 429) {
+          this.transientRefreshToken = refreshToken;
+        } else {
+          this.transientRefreshToken = undefined;
+          this.rejectedRefreshToken = refreshToken;
+        }
         return response;
+      }, (err) => {
+        this.transientRefreshToken = refreshToken;
+        throw err;
       }).finally(() => this.refreshes.delete(key));
       this.refreshes.set(key, flight);
     }
@@ -246,6 +283,7 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   saveTokens(tokens: OAuthTokens): void {
+    this.transientRefreshToken = undefined;
     const tokenExpiresAt = typeof tokens.expires_in === "number" ? Date.now() + tokens.expires_in * 1000 : undefined;
     this.update(state => ({ ...state, tokens, tokenExpiresAt }));
   }
@@ -258,8 +296,10 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   invalidateCredentials(scope: InvalidationScope): void {
-    // A refresh that lost a race (another flight or process already rotated the tokens) must not delete the newer tokens.
-    if (scope === "tokens" && this.hasNewerTokens()) return;
+    // A transient token-endpoint outage (5xx/429/network) or a refresh that lost a race must not delete valid tokens.
+    const currentRefresh = this.load().tokens?.refresh_token;
+    const isTransient = Boolean(this.transientRefreshToken && currentRefresh === this.transientRefreshToken);
+    if (scope === "tokens" && (isTransient || this.hasNewerTokens())) return;
     if (scope === "all" || scope === "verifier") this.pendingAuthorizationUrl = undefined;
     this.update(state => {
       const next = { ...state };
@@ -269,6 +309,14 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   redirectToAuthorization(authorizationUrl: URL): never {
+    // If we only reached authorization fallback because the token endpoint had a transient 5xx/429/network outage,
+    // keep tokens intact and do not latch pendingAuthorizationUrl so automatic rediscovery retries and heals.
+    // Keep transientRefreshToken set across concurrent callers sharing the same failed refresh until a later refresh
+    // succeeds or definitively rejects the grant.
+    const currentRefresh = this.load().tokens?.refresh_token;
+    if (this.transientRefreshToken && currentRefresh === this.transientRefreshToken) {
+      throw new Error(`MCP server ${this.namespace} OAuth token refresh temporarily unavailable`);
+    }
     if (!this.pendingAuthorizationUrl) {
       this.pendingAuthorizationUrl = authorizationUrl.href;
       this.warn("OAuth authorization required; see mcp.oauth.status for the authorization URL, then call mcp.oauth.complete");
@@ -278,6 +326,7 @@ export class FileOAuthProvider implements OAuthClientProvider {
 
   /** The pending authorization was exchanged for tokens. */
   authorized(): void {
+    this.transientRefreshToken = undefined;
     this.pendingAuthorizationUrl = undefined;
     this.invalidateCredentials("verifier");
   }

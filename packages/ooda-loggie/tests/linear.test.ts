@@ -417,3 +417,57 @@ test("turns get the run signal for queued cancellation, noReply posts no sentine
   await eventually(() => logs.some(m => m.includes(`${ambiguous.id} could not confirm COMPLETED: HTTP_500`)));
   assert.deepEqual(actions(fixture.calls, ambiguous.id), ["claim", "context", "activities:thought", "start", "activities:response", "finish:COMPLETED", "finish:COMPLETED"]);
 });
+
+test("quiesced daemon (canAccept=false) skips claiming Linear deliveries, and aborted pre-dispatch settles denied ingress", async t => {
+  const fixture = await backend(t);
+  const delivery = fixture.add("quiesced-session");
+  let open = false;
+  const settled: string[] = [];
+  const logger = { info() {}, warn() {}, error() {}, debug() {} };
+  const config = fixture.configFor({ pollIntervalMs: 0, retryMs: 10, discoveryRetryMs: 25 });
+  const client = await resolveAuth(config, { home: fixture.home, env: {} });
+  const cfg = config.linear;
+  const linearClient = createLinearClient(client, cfg);
+  const runs = new LinearRuns();
+  const dispatch = createLinearDispatcher({
+    client,
+    config: cfg,
+    runs,
+    host: {
+      commitIngress: (input) => ({ accepted: true, sessionId: `s:${input.sessionKey}`, eventId: `ev:${input.eventKey}`, conversationId: "c", seq: 1 }),
+      dispatchTurn: async (input) => turn(input, "done after resume"),
+      settleDeniedIngress: (eventId) => { settled.push(eventId); return true; },
+    },
+  });
+  const runner = createLinearRunner({ client: linearClient, config: cfg, profileId: "profile", logger, canAccept: () => open, dispatch });
+  t.after(() => runner.stop());
+
+  // While quiesced (open = false), polling must NOT claim the delivery.
+  await runner.poll();
+  await delay(50);
+  assert.equal(delivery.status, "PENDING", "quiesced daemon never claims pending Linear deliveries");
+  assert.deepEqual(actions(fixture.calls, delivery.id), []);
+
+  // Reopening admission with pollIntervalMs=0 automatically recovers and completes the retained delivery!
+  open = true;
+  await eventually(() => delivery.status === "COMPLETED");
+
+  // Pre-dispatch abort settles the queued ingress row instead of stranding it.
+  const ac2 = new AbortController();
+  const dispatch2 = createLinearDispatcher({
+    client,
+    config: cfg,
+    runs,
+    host: {
+      commitIngress: (input) => { ac2.abort(new Error("mid-commit abort")); return { accepted: true, sessionId: `s:${input.sessionKey}`, eventId: "ev-stuck", conversationId: "c", seq: 1 }; },
+      dispatchTurn: async () => { throw new Error("should not dispatch"); },
+      settleDeniedIngress: (eventId) => { settled.push(eventId); return true; },
+    },
+  });
+  await assert.rejects(dispatch2({
+    context: { deliveryId: "d-abort-2", sessionId: "s-abort-2", connectionSlug: "linear", instructions: "do", context: {}, communicationEnabled: false },
+    claimToken: "t-abort-2",
+    signal: ac2.signal,
+  }));
+  assert.deepEqual(settled, ["ev-stuck"], "pre-dispatch abort settles queued ingress row");
+});

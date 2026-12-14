@@ -1574,6 +1574,12 @@ export interface OodaHostContext {
    */
   commitIngress(input: IngestMessageInput): IngestCommitReceipt;
 
+  /** Returns false while the daemon is quiesced or stopping (admission closed). */
+  isAcceptingIngress?(): boolean;
+
+  /** Marks an uncommitted/aborted queued ingress event as settled so it never remains stuck queued. */
+  settleDeniedIngress?(eventId: string): boolean;
+
   /** Dispatch a turn for an already-committed session. */
   dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult>;
 

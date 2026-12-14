@@ -165,3 +165,75 @@ test("claudeApiFailure classifies plain-text CLI OAuth expiration and login erro
   assert.equal(claudeApiFailure("some ordinary tool output mentioning nothing", "stream"), undefined);
   assert.equal(claudeApiFailure("GitHub OAuth token expired while cloning repo", "stream"), undefined);
 });
+
+test("storage retention migrates existing v1 DBs lacking ingress_dedupe.session_id, preserves :main crons, and ignores non-orchestrator completed workers", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-v1-upgrade-"));
+  const dbPath = path.join(dir, "ooda.db");
+  try {
+    // 1. Create a v1 database, then drop ingress_dedupe.session_id by rebuilding ingress_dedupe as pre-v0.0.49 schema.
+    const initial = new StateDb(dbPath);
+    initial.close();
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP INDEX IF EXISTS idx_ingress_dedupe_event_id;
+      ALTER TABLE ingress_dedupe RENAME TO ingress_dedupe_old;
+      CREATE TABLE ingress_dedupe (
+        event_key TEXT PRIMARY KEY,
+        event_id TEXT REFERENCES events(event_id),
+        created_at INTEGER NOT NULL
+      );
+      DROP TABLE ingress_dedupe_old;
+    `);
+    raw.close();
+
+    // 2. Re-open with StateDb: applyAdditiveV1Schema must restore ingress_dedupe.session_id on existing v1 DBs.
+    const db = new StateDb(dbPath);
+    try {
+      const now = 2_000_000_000_000;
+      const old = now - 30 * DAY_MS;
+
+      // Long-lived persistent :main cron session (must NOT be pruned by 14-day ephemeral retention)
+      const mainCron = seedSession(db, { sessionKey: "cron:job-1:inst-1:main", lane: "cron", eventKey: "ev-main-cron", ageDays: 30, now });
+
+      // Old isolated cron with completed non-orchestrator worker (resolution IS NULL): MUST be pruned!
+      const isolatedCron = seedSession(db, { sessionKey: "cron:job-2:run-99", lane: "cron", eventKey: "ev-iso-cron", ageDays: 30, now });
+      const workerChild = seedSession(db, { sessionKey: "subagent:w1", lane: "subagent", eventKey: "ev-w1", ageDays: 30, now });
+
+      // Old isolated cron with unresolved LEDGER ORCHESTRATOR (isOrchestrator=true, depth=1): MUST be preserved!
+      const orchParent = seedSession(db, { sessionKey: "cron:job-3:run-100", lane: "cron", eventKey: "ev-orch-parent", ageDays: 30, now });
+      const orchChild = seedSession(db, { sessionKey: "subagent:o1", lane: "subagent", eventKey: "ev-o1", ageDays: 30, now });
+
+      // Loggie ingress on an internal lane ('api') must still be external_untrusted (not internal).
+      const loggieReceipt = db.commitIngress({
+        eventKey: "loggie:test:deliv-1",
+        sessionKey: "loggie:test:linear:1",
+        lane: "api",
+        prompt: "External Linear issue",
+        principal: { medium: "loggie", accountId: "default", userId: "linear", chatType: "group" },
+      });
+      assert.ok(loggieReceipt.eventId);
+      const rawDb = (db as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+      const loggieEv = rawDb.prepare("SELECT trust_tier FROM events WHERE event_id = ?").get(loggieReceipt.eventId) as { trust_tier: string };
+      assert.equal(loggieEv.trust_tier, "external_untrusted");
+
+      rawDb.prepare(`INSERT INTO child_runs (run_id, parent_session_id, child_session_id, label, task, runner, model, status, started_at, ended_at, telemetry_json)
+        VALUES ('run-worker', ?, ?, 'worker', 'do work', 'pi', 'm', 'completed', ?, ?, ?)`).run(isolatedCron.sessionId, workerChild.sessionId, old, old, JSON.stringify({ depth: 1 }));
+      rawDb.prepare(`INSERT INTO child_runs (run_id, parent_session_id, child_session_id, label, task, runner, model, status, started_at, ended_at, telemetry_json)
+        VALUES ('run-orch', ?, ?, 'orch', 'orchestrate', 'pi', 'm', 'completed', ?, ?, ?)`).run(orchParent.sessionId, orchChild.sessionId, old, old, JSON.stringify({ isOrchestrator: true, depth: 1 }));
+
+      const cfg = defaultConfig().storage;
+      const stats = db.pruneStorage(cfg, { now });
+      assert.equal(stats.prunedSessions, 3, "prunes isolatedCron + workerChild + orchChild, preserving mainCron + orchParent");
+      const countEvents = (sid: string) =>
+        Number((rawDb.prepare("SELECT COUNT(*) AS n FROM events WHERE session_id = ?").get(sid) as { n: number }).n);
+      assert.equal(countEvents(mainCron.sessionId), 1, ":main cron session preserved");
+      assert.equal(countEvents(isolatedCron.sessionId), 0, "parent with completed non-orchestrator worker pruned");
+      assert.equal(countEvents(orchParent.sessionId), 1, "parent with unresolved orchestrator preserved");
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
