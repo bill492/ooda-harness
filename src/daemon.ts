@@ -1293,11 +1293,13 @@ export class OodaDaemon {
     this.pruningStorage = true;
     const maxTotal = this.cfg.storage.maxSessionsPerSweep;
     const CHUNK_SIZE = 25;
+    const vacuumBudget = this.cfg.storage.incrementalVacuumPages;
     void this.trackWorker((async () => {
       let totalPruned = 0;
       let totalPiEntries = 0;
       let totalEvents = 0;
       let totalCronRuns = 0;
+      let totalVacuumedPages = 0;
       let firstChunk = true;
       try {
         while (this.workersRunning && !this.isQuiesced()) {
@@ -1309,6 +1311,8 @@ export class OodaDaemon {
             ...this.cfg.storage,
             maxSessionsPerSweep: batchLimit,
             cronRunsRetentionDays: firstChunk ? this.cfg.storage.cronRunsRetentionDays : 0,
+            // One page budget per sweep, not per chunk; a spent budget is 0 (off) for the remaining chunks.
+            incrementalVacuumPages: Math.max(0, vacuumBudget - totalVacuumedPages),
           };
           firstChunk = false;
           const result = this.db.pruneStorage(chunkCfg, { now, activeSessionIds });
@@ -1316,13 +1320,14 @@ export class OodaDaemon {
           totalPiEntries += result.deletedPiEntries;
           totalEvents += result.deletedEvents;
           totalCronRuns += result.deletedCronRuns;
+          totalVacuumedPages += result.vacuumedPages;
           if (result.prunedSessions < batchLimit) break;
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         if (totalPruned > 0 || totalCronRuns > 0) {
           console.info("[storage] retention sweep completed:", {
             prunedSessions: totalPruned, deletedPiEntries: totalPiEntries,
-            deletedEvents: totalEvents, deletedCronRuns: totalCronRuns,
+            deletedEvents: totalEvents, deletedCronRuns: totalCronRuns, vacuumedPages: totalVacuumedPages,
           });
         }
       } catch (err) {

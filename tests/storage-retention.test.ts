@@ -2,11 +2,15 @@ import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { Principal } from "@unblocklabs/ooda-sdk";
 import { claudeApiFailure } from "../packages/ooda-runner-claude/src/index.ts";
+import { snapshotDatabase } from "../src/cli/snapshots.ts";
 import { defaultConfig, loadConfig } from "../src/config.ts";
+import { OodaDaemon } from "../src/daemon.ts";
 import { StateDb } from "../src/store/db.ts";
+import { schema } from "../src/store/schema.ts";
 
 const DAY_MS = 86_400_000;
 const principal: Principal = { medium: "slack", chatType: "direct", userId: "U1", senderVerified: true };
@@ -121,12 +125,12 @@ test("storage retention prunes expired ephemeral sessions and terminal cron_runs
 
     // Second sweep is a clean no-op (already-pruned sessions are not re-counted).
     const second = db.pruneStorage(cfg, { now, activeSessionIds: new Set([activeOldCron.sessionId]) });
-    assert.deepEqual(second, { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0 });
+    assert.deepEqual(second, { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0, vacuumedPages: 0 });
 
     // Setting all retention windows to 0 disables pruning completely.
     const zeroCfg = { ...cfg, ephemeralSessionRetentionDays: 0, sessionRetentionDays: 0, cronRunsRetentionDays: 0 };
     const zeroStats = db.pruneStorage(zeroCfg, { now: now + 365 * DAY_MS });
-    assert.deepEqual(zeroStats, { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0 });
+    assert.deepEqual(zeroStats, { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0, vacuumedPages: 0 });
   } finally {
     cleanup();
   }
@@ -236,4 +240,131 @@ test("storage retention migrates existing v1 DBs lacking ingress_dedupe.session_
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/**
+ * A Pi root session whose transcript carries the same ~100 KB system snapshot every session repeats, under the
+ * session's own entry ids, parent and timestamp (as Pi writes them).
+ */
+function seedPiSession(db: StateDb, sessionKey: string, systemPrompt: string, timestamp = "2026-12-01T00:00:00.000Z") {
+  const ingress = { eventKey: `ev-${sessionKey}`, sessionKey, lane: "cron" as const, prompt: "run", principal };
+  const { sessionId, conversationId, eventId } = db.commitIngress(ingress);
+  db.claimIngressDispatch(eventId!, `run-${sessionKey}`);
+  db.settleIngressDispatch(eventId!, "settled");
+  const req = { ...ingress, sessionId, conversationId, runId: `run-${sessionKey}`, agentId: "test-agent",
+    contextStrategy: "append" as const, systemPrompt: "", wakeContextBlocks: [] };
+  const [root, system, user] = ["root", "system", "user"].map((name) => `${name}:${sessionKey}`);
+  const entries = [
+    { type: "custom", id: root, parentId: null, timestamp, customType: "session-start" },
+    { type: "custom", id: system, parentId: root, timestamp, customType: "system-prompt", data: systemPrompt },
+    { type: "message", id: user, parentId: system, timestamp, message: { role: "user", content: "run", timestamp: 0 } },
+  ];
+  db.journalPiStep(req, "0", { header: { type: "session", id: sessionId }, entries });
+  return { sessionId, entries, leaf: user };
+}
+
+test("Pi entry bodies are stored once: repeated snapshots and fork copies share one blob that retention frees last", () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const raw = (db as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+    const count = (sql: string) => Number(raw.prepare(sql).get()?.n);
+    const systemPrompt = "You are the agent. ".repeat(5_000);
+    // Independent sessions: the snapshot's id, parentId and timestamp all differ; only its content repeats.
+    const a = seedPiSession(db, "cron:job:a", systemPrompt);
+    const b = seedPiSession(db, "cron:job:b", systemPrompt, "2026-12-02T09:30:00.000Z");
+    assert.notDeepEqual(a.entries[1], b.entries[1]);
+    const { session: child } = db.createChildRun({ sessionKey: "subagent:fork", lane: "subagent", principal },
+      { runId: "fork", parentSessionId: a.sessionId, label: "Fork", task: "Fork", runner: "pi", model: null, status: "failed",
+        medium: null, channelId: null, threadId: null, cardMessageId: null, startedAt: 0, endedAt: 0, resultText: null, error: "x",
+        telemetry: { depth: 2, profile: "worker", isOrchestrator: false, phase: null, lastActivityAt: 0, progressNote: null, lastTool: null } },
+      false, { leafId: a.leaf });
+
+    assert.equal(count("SELECT count(*) AS n FROM pi_entry_blobs"), 1, "two independent sessions and a fork share one body");
+    assert.equal(count("SELECT count(*) AS n FROM pi_entries WHERE blob_hash IS NOT NULL"), 3);
+    assert.equal(count("SELECT count(*) AS n FROM pi_entries WHERE blob_hash IS NULL"), 6, "small rows stay inline");
+    assert.ok(count("SELECT sum(length(entry_json)) AS n FROM pi_entries") < 3_000, "no session row repeats the 95 KB body");
+    // Each session reads back its own exact entries, re-attaching its own id/parentId/timestamp to the shared body.
+    for (const [sessionId, entries] of [[a.sessionId, a.entries], [b.sessionId, b.entries], [child.sessionId, a.entries]] as const) {
+      assert.deepEqual(db.loadPiSession(sessionId)?.entries, entries);
+    }
+    assert.deepEqual(db.loadPiSession(child.sessionId, "resume")?.entries, a.entries, "the fork resumes through the shared body");
+
+    // Retention frees the body only when its last referencing session is pruned.
+    const age = (ids: string[]) => raw.prepare("UPDATE sessions SET updated_at = 0 WHERE session_id IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(ids));
+    const cfg = { ...defaultConfig().storage, incrementalVacuumPages: 0 };
+    age([a.sessionId, b.sessionId]);
+    assert.equal(db.pruneStorage(cfg).prunedSessions, 2);
+    assert.equal(count("SELECT count(*) AS n FROM pi_entry_blobs"), 1);
+    assert.deepEqual(db.loadPiSession(child.sessionId)?.entries, a.entries);
+    age([child.sessionId]);
+    assert.equal(db.pruneStorage(cfg).prunedSessions, 1);
+    assert.equal(count("SELECT count(*) AS n FROM pi_entry_blobs"), 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("new databases vacuum incrementally, and a retention sweep returns at most incrementalVacuumPages free pages", () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const raw = (db as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+    const pragma = (name: string) => Number(raw.prepare(`PRAGMA ${name}`).get()?.[name]);
+    assert.equal(pragma("auto_vacuum"), 2, "INCREMENTAL");
+    const sessions = Array.from({ length: 4 }, (_, i) => seedPiSession(db, `cron:job:${i}`, `${i} `.repeat(60_000)).sessionId);
+    raw.prepare("UPDATE sessions SET updated_at = 0").run();
+    const cfg = { ...defaultConfig().storage, incrementalVacuumPages: 5 };
+
+    const pagesBefore = pragma("page_count");
+    const stats = db.pruneStorage(cfg);
+    assert.equal(stats.prunedSessions, sessions.length);
+    assert.equal(stats.vacuumedPages, 5);
+    assert.equal(pragma("page_count"), pagesBefore - 5);
+    assert.ok(pragma("freelist_count") > 0, "the rest stays on the freelist for reuse or a later sweep");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a snapshot of a pre-incremental database is written with incremental vacuum and leaves the source untouched", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-storage-snapshot-"));
+  try {
+    const legacy = path.join(dir, "legacy.db");
+    const raw = new DatabaseSync(legacy);
+    raw.exec(`${schema} PRAGMA user_version = 1;`);
+    raw.close();
+    const copy = snapshotDatabase(legacy, path.join(dir, "copy.db"));
+    const mode = (file: string) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try { return Number(db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum); } finally { db.close(); }
+    };
+    assert.equal(mode(legacy), 0);
+    assert.equal(mode(copy), 2);
+    assert.equal(StateDb.inspectDatabase(copy).validOodaSchema, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a daemon retention sweep spends incrementalVacuumPages once across all of its chunks", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-storage-sweep-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfg = defaultConfig();
+  Object.assign(cfg.agent, { workspace: dir, stateDir: dir, bootstrapFiles: [] });
+  Object.assign(cfg.storage, { incrementalVacuumPages: 100, maxSessionsPerSweep: 0 });
+  const daemon = new OodaDaemon(cfg, { localOnly: true });
+  t.after(() => daemon.db.close());
+  // Five full 25-session chunks, each able to free 40 pages if its budget allows.
+  const budgets: number[] = [];
+  t.mock.method(daemon.db, "pruneStorage", ((chunk: typeof cfg.storage) => {
+    budgets.push(chunk.incrementalVacuumPages);
+    return { prunedSessions: budgets.length < 5 ? chunk.maxSessionsPerSweep : 0, deletedPiEntries: 1, deletedEvents: 0,
+      deletedCronRuns: 0, vacuumedPages: Math.min(chunk.incrementalVacuumPages, 40) };
+  }) as StateDb["pruneStorage"]);
+  const sweep = daemon as unknown as { workersRunning: boolean; workerTasks: Set<Promise<unknown>>; pruneStorage(now: number): void };
+  sweep.workersRunning = true;
+  sweep.pruneStorage(Date.now());
+  await Promise.all(sweep.workerTasks);
+  sweep.workersRunning = false;
+  assert.deepEqual(budgets, [100, 60, 20, 0, 0], "100 pages per sweep, not per chunk; a spent budget is off");
 });

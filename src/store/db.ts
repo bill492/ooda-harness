@@ -26,8 +26,8 @@ import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionB
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
-  objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, resilienceAdditiveColumns, resilienceAdditiveSchema, schema,
-  sessionColumns,
+  objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, piEntryBlobColumns, piEntryBlobDependents, piEntryBlobsAdditiveSchema,
+  resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
 } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
@@ -150,7 +150,7 @@ function canonicalSchema() {
     };
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
     const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
-      group(observeAdditiveSchema, {}), group(notebookSchema, {})];
+      group(observeAdditiveSchema, {}), group(notebookSchema, {}), group(piEntryBlobsAdditiveSchema, piEntryBlobColumns)];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
 }
@@ -208,6 +208,26 @@ export interface PiSessionDelta {
 
 type PiForkPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
 type PiFork = { leafId: string; prompt?: PiForkPrompt; tools?: ForkToolSurface };
+
+/** Entries at least this large store their body once in `pi_entry_blobs`; smaller rows cost less inline than a blob row. */
+const PI_BLOB_MIN_BYTES = 1024;
+/** A `pi_entries` row's content whether inline or content-addressed (`e` joined to `pb` on `blob_hash`). */
+const PI_ENTRY_BODY = "COALESCE(pb.body_json, e.entry_json)";
+const PI_BLOB_JOIN = "LEFT JOIN pi_entry_blobs pb ON pb.sha256 = e.blob_hash";
+/** Per-entry fields kept in the row stub, so identical content from different sessions hashes to one blob. */
+const PI_ENTRY_META = ["id", "parentId", "timestamp"] as const;
+
+function piEntryMeta(entry: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(PI_ENTRY_META.flatMap((key) => entry[key] === undefined ? [] : [[key, entry[key]]]));
+}
+
+/** The original entry: an inline row as stored, or a blob body with its stub's id/parentId/timestamp re-attached. */
+function piEntryFromRow(entry: string, body: string | null): unknown {
+  const row = JSON.parse(entry) as Record<string, unknown>;
+  if (body === null) return row;
+  const content = JSON.parse(body) as Record<string, unknown>;
+  return { type: content.type, ...piEntryMeta(row), ...content };
+}
 
 function piAncestry(anchor: string): string {
   return `WITH RECURSIVE branch(id) AS (
@@ -302,6 +322,40 @@ export class StateDb {
   getSchemaVersion(): number { return getSchemaVersion(this.db); }
   quickCheck(): { ok: boolean; detail: string } { return quickCheck(this.db); }
 
+  /**
+   * Rewrite content-addressed Pi entries back inline (`blob_hash = NULL`) and drop their blobs, so a release that
+   * predates `pi_entry_blobs` reads whole entries instead of body-free stubs. Run only while no daemon has the DB open.
+   */
+  static inlinePiEntryBlobs(dbPath: string): number {
+    if (!fs.existsSync(dbPath)) return 0;
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pi_entry_blobs'").get()) return 0;
+      const selectBatch = db.prepare(`SELECT e.session_id, e.entry_id, e.entry_json, pb.body_json
+        FROM pi_entries e JOIN pi_entry_blobs pb ON pb.sha256 = e.blob_hash LIMIT 500`);
+      const inline = db.prepare("UPDATE pi_entries SET entry_json = ?, blob_hash = NULL WHERE session_id = ? AND entry_id = ?");
+      let total = 0;
+      for (;;) {
+        const rows = selectBatch.all();
+        if (!rows.length) break;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          for (const row of rows) {
+            inline.run(JSON.stringify(piEntryFromRow(String(row.entry_json), String(row.body_json))), row.session_id, row.entry_id);
+          }
+          db.exec("COMMIT");
+          total += rows.length;
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      }
+      db.exec("DELETE FROM pi_entry_blobs");
+      return total;
+    } finally { db.close(); }
+  }
+
   static inspectSchema(dbPath: string): number | null {
     return fs.existsSync(dbPath) ? inspectReadOnly(dbPath, getSchemaVersion) : null;
   }
@@ -357,6 +411,8 @@ export class StateDb {
       return version < CURRENT_SCHEMA_VERSION;
     };
     const pending = needsMigration();
+    // Only an empty database can choose its vacuum mode; existing files keep theirs (changing it needs a full VACUUM).
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) this.db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
     this.db.exec("PRAGMA journal_mode = WAL;");
     if (!pending) {
       this.write(() => this.applyAdditiveV1Schema());
@@ -427,6 +483,9 @@ export class StateDb {
     // Observe (v0.0.24): signals, cursors, watches, world state, sensors, and their objective triggers.
     this.db.exec(observeAdditiveSchema);
     this.db.exec(notebookSchema);
+    this.db.exec(piEntryBlobsAdditiveSchema);
+    this.addMissingColumns("pi_entries", piEntryBlobColumns.pi_entries);
+    this.db.exec(piEntryBlobDependents);
   }
 
   private addMissingColumns(table: string, definitions: readonly (readonly [string, string])[]) {
@@ -848,14 +907,15 @@ export class StateDb {
     const leaf = mode === "fork-base" ? forkBaseLeafId : activeLeafId;
     // Walk only indexed parent lookups. Detached rows contribute IDs, not payloads.
     const chain = leaf !== null && (mode === "resume" || mode === "fork-base") ? piAncestry("VALUES (?)") : "";
-    const payload = mode === "audit" ? "e.entry_json" : chain ? "CASE WHEN e.entry_id IN branch THEN e.entry_json END" : "NULL";
-    const rows = this.db.prepare(`${chain} SELECT e.entry_id, ${payload} AS entry
-      FROM pi_entries e WHERE e.session_id = ? ORDER BY e.entry_seq`).all(...(chain ? [leaf, sessionId, sessionId] : [sessionId]));
+    const included = mode === "audit" ? "1" : chain ? "e.entry_id IN branch" : "0";
+    const rows = this.db.prepare(`${chain} SELECT e.entry_id, CASE WHEN ${included} THEN e.entry_json END AS entry,
+      CASE WHEN ${included} THEN pb.body_json END AS body
+      FROM pi_entries e ${PI_BLOB_JOIN} WHERE e.session_id = ? ORDER BY e.entry_seq`).all(...(chain ? [leaf, sessionId, sessionId] : [sessionId]));
     return {
       header, activeLeafId, forkBaseLeafId,
-      entries: rows.map(({ entry, entry_id }) => entry === null
+      entries: rows.map(({ entry, body, entry_id }) => entry === null
         ? { type: "custom", id: String(entry_id), parentId: null, timestamp: "", customType: "ooda-audit-id" }
-        : JSON.parse(String(entry)) as unknown),
+        : piEntryFromRow(String(entry), body === null ? null : String(body))),
     };
   }
 
@@ -874,16 +934,19 @@ export class StateDb {
       .run(childSessionId, parent.header_json, childSessionId, leafId, JSON.stringify(prompt ?? null), JSON.stringify(tools ?? null), Date.now());
     onCommit?.(() => this.knownPiMeta.add(childSessionId));
     // Retain audit bytes and compaction anchors, stripping the parent wake payloads.
-    this.db.prepare(`${ancestry}
-      INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json)
-      SELECT ?, e.entry_seq, e.entry_id, CASE
-        WHEN json_extract(e.entry_json, '$.oodaInternalWake') = 1 OR
-          (json_extract(e.entry_json, '$.type') = 'custom_message' AND json_extract(e.entry_json, '$.customType') = 'ooda-context')
-        THEN json_object('type', 'custom', 'id', e.entry_id, 'parentId', json_extract(e.entry_json, '$.parentId'),
-          'timestamp', json_extract(e.entry_json, '$.timestamp'),
-          'customType', COALESCE(json_extract(e.entry_json, '$.customType'), 'ooda-internal-wake'))
-        ELSE e.entry_json END
-      FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id`).run(leafId, parentSessionId, childSessionId, parentSessionId);
+    // A copied body shares the parent's blob row instead of duplicating it.
+    this.db.prepare(`${ancestry}, copied AS (
+      SELECT e.entry_seq, e.entry_id, e.entry_json, e.blob_hash, ${PI_ENTRY_BODY} AS body,
+        json_extract(${PI_ENTRY_BODY}, '$.oodaInternalWake') = 1 OR (json_extract(${PI_ENTRY_BODY}, '$.type') = 'custom_message'
+          AND json_extract(${PI_ENTRY_BODY}, '$.customType') = 'ooda-context') AS wake
+      FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id ${PI_BLOB_JOIN})
+      INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json, blob_hash)
+      SELECT ?, entry_seq, entry_id, CASE WHEN wake
+        THEN json_object('type', 'custom', 'id', entry_id, 'parentId', json_extract(entry_json, '$.parentId'),
+          'timestamp', json_extract(entry_json, '$.timestamp'),
+          'customType', COALESCE(json_extract(body, '$.customType'), 'ooda-internal-wake'))
+        ELSE entry_json END, CASE WHEN wake THEN NULL ELSE blob_hash END
+      FROM copied`).run(leafId, parentSessionId, parentSessionId, childSessionId);
     this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(leafId, childSessionId);
     this.updateBackendHandle(childSessionId, "pi", childSessionId, 0);
     return session;
@@ -1010,10 +1073,24 @@ export class StateDb {
       onCommit(() => this.knownPiMeta.add(sessionId));
     }
     let nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(sessionId)?.seq ?? 0) + 1;
-    const insert = this.db.prepare(`INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, ?, ?, ?)
+    const insert = this.db.prepare(`INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json, blob_hash) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(session_id, entry_id) DO NOTHING`);
+    const insertBlob = this.db.prepare("INSERT INTO pi_entry_blobs (sha256, body_json) VALUES (?, ?) ON CONFLICT(sha256) DO NOTHING");
     for (const entry of entries) {
-      if (insert.run(sessionId, nextSeq, entry.id, JSON.stringify(entry)).changes) nextSeq++;
+      const json = JSON.stringify(entry);
+      if (Buffer.byteLength(json) < PI_BLOB_MIN_BYTES) {
+        if (insert.run(sessionId, nextSeq, entry.id, json, null).changes) nextSeq++;
+        continue;
+      }
+      // Fork copies and repeated prompt snapshots share content but not id/parentId/timestamp: hash and store the
+      // content once, and keep the per-entry fields in a body-free `custom` stub that ancestry walks still parse.
+      const { id: _id, parentId: _parentId, timestamp: _timestamp, ...content } = entry as unknown as Record<string, unknown>;
+      const body = JSON.stringify(content);
+      const hash = createHash("sha256").update(body).digest("hex");
+      const stub = JSON.stringify({ type: "custom", ...piEntryMeta(entry as unknown as Record<string, unknown>), customType: "ooda-pi-blob" });
+      if (!insert.run(sessionId, nextSeq, entry.id, stub, hash).changes) continue;
+      insertBlob.run(hash, body);
+      nextSeq++;
     }
   }
 
@@ -1604,13 +1681,13 @@ export class StateDb {
   pruneStorage(
     cfg: StorageConfig,
     opts: { now?: number; activeSessionIds?: ReadonlySet<string> } = {},
-  ): { prunedSessions: number; deletedPiEntries: number; deletedEvents: number; deletedCronRuns: number } {
+  ): { prunedSessions: number; deletedPiEntries: number; deletedEvents: number; deletedCronRuns: number; vacuumedPages: number } {
     const now = opts.now ?? Date.now();
     const ephemeralCutoff = cfg.ephemeralSessionRetentionDays > 0 ? now - cfg.ephemeralSessionRetentionDays * 86_400_000 : -1;
     const interactiveCutoff = cfg.sessionRetentionDays > 0 ? now - cfg.sessionRetentionDays * 86_400_000 : -1;
     const cronCutoff = cfg.cronRunsRetentionDays > 0 ? now - cfg.cronRunsRetentionDays * 86_400_000 : -1;
     if (ephemeralCutoff < 0 && interactiveCutoff < 0 && cronCutoff < 0) {
-      return { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0 };
+      return { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0, vacuumedPages: 0 };
     }
     const activeJson = JSON.stringify([...(opts.activeSessionIds ?? [])]);
     const stats = this.write((_committed, onCommit) => {
@@ -1709,10 +1786,25 @@ export class StateDb {
       return { prunedSessions, deletedPiEntries, deletedEvents, deletedCronRuns };
     });
 
+    let vacuumedPages = 0;
     if (stats.deletedPiEntries > 0 || stats.deletedEvents > 0 || stats.deletedCronRuns > 0) {
+      vacuumedPages = this.incrementalVacuum(cfg.incrementalVacuumPages);
       try { this.db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best effort */ }
     }
-    return stats;
+    return { ...stats, vacuumedPages };
+  }
+
+  /**
+   * Return up to `pages` free pages to the OS (`0` = off). Only databases created with `auto_vacuum = INCREMENTAL`
+   * can; older files reuse their free pages in place until an offline `VACUUM` converts them.
+   */
+  private incrementalVacuum(pages: number): number {
+    if (pages <= 0 || Number(this.db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum) !== 2) return 0;
+    const free = () => Number(this.db.prepare("PRAGMA freelist_count").get()?.freelist_count ?? 0);
+    const before = free();
+    if (!before) return 0;
+    try { this.db.exec(`PRAGMA incremental_vacuum(${Math.trunc(pages)})`); } catch { return 0; /* best effort, like the checkpoint */ }
+    return before - free();
   }
   getSignalCursor(consumer: string) { return signals.getSignalCursor(this.db, consumer); }
   ackSignalCursor(consumer: string, seq: number, now = Date.now()) { this.write(() => signals.ackSignalCursor(this.db, consumer, seq, now)); }

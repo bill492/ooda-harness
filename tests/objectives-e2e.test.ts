@@ -862,6 +862,35 @@ test("gate 4: a failing cron dedupes into one objective and a green run closes i
   assert.ok(daemon.db.listObjectiveNotes(closed.objectiveId).some(({ kind }) => kind === "cron_recovered"));
 });
 
+test("a fail-open trigger error after a successful payload opens a trigger-repair objective, never a payload re-run", async (t) => {
+  const { daemon } = await fixture(t);
+  const job = daemon.cron.upsertJob({ name: "Daily digest", scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command",
+    payloadText: "true", triggerScript: 'throw Error("sensor offline")', triggerOnError: "fail_open", objectiveMode: "on_failure" });
+  const tracked = () => daemon.db.listObjectives({ statuses: ["open", "blocked", "achieved", "cancelled"] })
+    .filter(({ cronJobId }) => cronJobId === job.id);
+
+  const run = await daemon.cron.runNow(job.id);
+  assert.equal(run.status, "ok", "the payload ran and succeeded");
+  assert.match(run.error ?? "", /Trigger error \(fail-open\): .*sensor offline/);
+  const [objective, ...extra] = tracked();
+  assert.equal(extra.length, 0);
+  assert.equal(objective.status, "open");
+  assert.match(objective.objective, /^Repair the trigger script of cron job Daily digest/);
+  assert.match(objective.objective, /do not re-run the payload/);
+  assert.doesNotMatch(objective.objective, /Restore cron job/);
+  const [note] = daemon.db.listObjectiveNotes(objective.objectiveId).filter(({ kind }) => kind === "cron_failure");
+  assert.equal(note.summary, "Cron trigger failed (fail-open); the payload ran and succeeded");
+  assert.equal((note.detail as { failure?: string }).failure, "trigger");
+
+  // A payload failure re-scopes the same objective to restoring the job; a clean run then closes it.
+  daemon.cron.upsertJob({ ...job, payloadText: "false" });
+  assert.equal((await daemon.cron.runNow(job.id)).status, "error");
+  assert.match(tracked()[0].objective, /^Restore cron job Daily digest/);
+  daemon.cron.upsertJob({ ...job, payloadText: "true", triggerScript: null });
+  assert.equal((await daemon.cron.runNow(job.id)).status, "ok");
+  assert.equal(tracked()[0].status, "achieved");
+});
+
 test("gate 4: the wake contributor dedupes by hash, tombstones once, and never leaks a private DM objective", async (t) => {
   const { harness, userTurn, toolAs, createObjective } = await fixture(t);
   const objectiveBlocks = async (principal: Principal, prompt: string) => {

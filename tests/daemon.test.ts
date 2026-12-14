@@ -2522,7 +2522,8 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   assert.equal(visible.filter(({ payload }) => payload.text === "queued user prompt").length, 1);
   assert.ok(!visible.some(({ payload }) => payload.text === "Pi steering only" || payload.text === "Checking the result"));
   const tool = branch.events.find(({ kind }) => kind === "tool_result");
-  assert.match(JSON.stringify(tool?.payload), /"omitted":true/);
+  // The event is a content-free receipt; the image result itself lives only in pi_entries.
+  assert.equal((tool?.payload.message as { content?: unknown } | undefined)?.content, undefined);
   assert.ok(!JSON.stringify(tool?.payload).includes(png));
   await pi("Continue C");
   assert.doesNotMatch(JSON.stringify(requests[3]), /foreign-result|Untrusted tool-result excerpts/);

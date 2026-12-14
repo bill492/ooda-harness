@@ -118,6 +118,8 @@ export type CronFailureObjectiveInput = Origin & {
   objective: string;
   cronRunId: string;
   error: string | null;
+  /** `trigger`: a fail-open trigger errored but the payload ran and succeeded, so only the trigger needs repair. */
+  failure?: "payload" | "trigger";
   now: number;
 };
 
@@ -794,6 +796,16 @@ export function upsertCronFailureObjective(
   let objective: ObjectiveRecord;
   let created = false;
   if (current) {
+    const lastFailure = db.prepare(`SELECT detail_json FROM objective_notes
+      WHERE objective_id = ? AND kind = 'cron_failure' ORDER BY note_id DESC LIMIT 1`).get(current.objectiveId);
+    let lastKind: string | undefined;
+    if (typeof lastFailure?.detail_json === "string") {
+      try {
+        const parsed = JSON.parse(lastFailure.detail_json) as { failure?: unknown };
+        lastKind = typeof parsed?.failure === "string" ? parsed.failure : "payload";
+      } catch { /* ignore malformed note detail */ }
+    }
+    const nextKind = input.failure ?? "payload";
     // Repeated failures dedupe into notes and keep the Steward's backoff; a parked objective stays parked.
     // Route and authority follow the latest job snapshot so a narrowed job never acts with its old ceiling.
     objective = mustPatch(db, current, {
@@ -803,6 +815,8 @@ export function upsertCronFailureObjective(
       origin_thread_id: input.originThreadId, origin_chat_type: input.originChatType,
       origin_principal_json: JSON.stringify(rawPrincipal(input.originPrincipal)),
       authority_ceiling_json: JSON.stringify(input.authorityCeiling),
+      // Only rewrite the objective text when the failure kind flips between trigger and payload, preserving operator edits.
+      ...(lastKind !== undefined && lastKind !== nextKind && { objective: input.objective }),
     }, now);
     if (input.originConversationId !== current.originConversationId) {
       linkObjectiveConversation(db, objective.objectiveId, input.originConversationId, now, "origin");
@@ -813,8 +827,9 @@ export function upsertCronFailureObjective(
   }
   addObjectiveNote(db, {
     objectiveId: objective.objectiveId, kind: "cron_failure", author: HARNESS_AUTHOR, conversationId: input.originConversationId,
-    summary: "Cron job failed",
-    detail: { cronJobId: input.cronJobId, cronJobInstanceId: input.cronJobInstanceId, cronRunId: input.cronRunId, error: input.error }, now,
+    summary: input.failure === "trigger" ? "Cron trigger failed (fail-open); the payload ran and succeeded" : "Cron job failed",
+    detail: { cronJobId: input.cronJobId, cronJobInstanceId: input.cronJobInstanceId, cronRunId: input.cronRunId, error: input.error,
+      failure: input.failure ?? "payload" }, now,
   });
   return { objective, created };
 }

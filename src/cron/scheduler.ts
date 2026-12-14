@@ -658,9 +658,14 @@ export class CronScheduler {
       sessionKey: `cron:${job.id}:${job.instanceId}:objective-origin`, principal: route,
       lane: route.medium === "cli" ? "cli" : route.channelId ? "user" : "cron",
     });
+    // "ok" with an error is a fail-open trigger error: the payload already delivered, so scope the goal to the trigger.
+    const triggerOnly = run.status === "ok";
     return { kind: "failure", defaultMode: config.cron.mode, input: {
       cronJobId: job.id, cronJobInstanceId: job.instanceId, cronRunId: run.id, title: job.name,
-      objective: `Restore cron job ${job.name} (${job.id}) and verify a successful run.`, error: run.error, now,
+      objective: triggerOnly
+        ? `Repair the trigger script of cron job ${job.name} (${job.id}). It errored and failed open, so the payload still ran and succeeded (run ${run.id}); do not re-run the payload. Fix only the trigger; the next clean scheduled run closes this objective.`
+        : `Restore cron job ${job.name} (${job.id}) and verify a successful run.`,
+      failure: triggerOnly ? "trigger" : "payload", error: run.error, now,
       originConversationId: origin.conversationId, originMedium: route.medium, originAccountId: route.accountId ?? null,
       originChannelId: route.channelId ?? null, originThreadId: route.threadId ?? null, originChatType: route.chatType,
       originPrincipal, authorityCeiling: {

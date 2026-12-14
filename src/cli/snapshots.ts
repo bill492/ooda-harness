@@ -114,12 +114,14 @@ export function restoreSnapshot(db: string, source: string): string | null {
   }
 }
 
-/** VACUUM INTO publishes a standalone snapshot including committed WAL frames. */
-export function snapshotDatabase(source: string, destPath: string): string {
-  const compressed = destPath.endsWith(".zst");
-  const zstd = compressed ? checkBin("zstd") : null;
-  const raw = compressed ? destPath.slice(0, -4) : destPath;
-  const dest = path.resolve(compressed && !zstd ? (raw.endsWith(".db") ? raw : raw + ".db") : destPath);
+/**
+ * VACUUM INTO publishes a standalone snapshot including committed WAL frames. `compress` (default: a `.zst` name)
+ * writes zstd when it is installed; without it a `.zst` name falls back to an uncompressed `.db`.
+ */
+export function snapshotDatabase(source: string, destPath: string, { compress = destPath.endsWith(".zst") } = {}): string {
+  const zstd = compress ? checkBin("zstd") : null;
+  const raw = destPath.endsWith(".zst") ? destPath.slice(0, -4) : destPath;
+  const dest = path.resolve(compress && !zstd ? (raw.endsWith(".db") ? raw : raw + ".db") : destPath);
   const temp = fs.mkdtempSync(path.join(path.dirname(dest), ".ooda-backup-"));
   const snapshot = path.join(temp, "snapshot.db");
   const archive = path.join(temp, "snapshot.db.zst");
@@ -127,6 +129,10 @@ export function snapshotDatabase(source: string, destPath: string): string {
     const db = new DatabaseSync(source, { readOnly: true });
     try {
       db.exec("PRAGMA busy_timeout = 5000");
+      // VACUUM INTO writes a pending vacuum mode into the copy only, so `ooda backup` + `ooda restore` converts an older
+      // file. Where SQLite would apply it to the read-only source instead (empty or already-converted files), it refuses
+      // and the copy keeps the source's mode.
+      try { db.exec("PRAGMA auto_vacuum = INCREMENTAL"); } catch { /* keep the source's mode */ }
       db.prepare("VACUUM INTO ?").run(snapshot);
     } finally { db.close(); }
     fs.chmodSync(snapshot, 0o600);

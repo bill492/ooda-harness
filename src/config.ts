@@ -289,6 +289,9 @@ export function defaultConfig(): OodaConfig {
       cronRunsRetentionDays: 30,
       pruneIntervalSec: 3600,
       maxSessionsPerSweep: 200,
+      toolResultEventMaxChars: 4000,
+      toolResultSearchMaxChars: 4000,
+      incrementalVacuumPages: 256,
     },
   };
 }
@@ -606,7 +609,7 @@ const reloadableSchemas = {
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
     port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String(), policyName: Type.Optional(nonempty) }),
   service: Type.Object({ label: nonempty, logMaxBytes: nonnegativeInt }),
-  update: Type.Object({ healthTimeoutSec: seconds, keepReleases: nonnegativeInt }),
+  update: Type.Object({ healthTimeoutSec: seconds, keepReleases: nonnegativeInt, keepDbBackups: Type.Optional(nonnegativeInt) }),
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
     triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, policyName: Type.Optional(nonempty),
     outageRetry: Type.Object({ enabled: Type.Boolean(), maxRetries: nonnegativeInt, maxHoldSec: seconds }, { additionalProperties: false }),
@@ -662,6 +665,9 @@ const reloadableSchemas = {
     cronRunsRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
     pruneIntervalSec: seconds,
     maxSessionsPerSweep: nonnegativeInt,
+    toolResultEventMaxChars: nonnegativeInt,
+    toolResultSearchMaxChars: nonnegativeInt,
+    incrementalVacuumPages: nonnegativeInt,
   }),
 } satisfies Record<keyof OodaConfig, TSchema>;
 

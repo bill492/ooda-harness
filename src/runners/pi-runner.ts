@@ -912,7 +912,7 @@ export class PiRunner implements OodaRunner {
         if (end <= journaledThrough) return;
         const native = entries.slice(journaledThrough, end).map(nativeEntry);
         const events = native.slice(Math.max(0, beforePrompt - journaledThrough))
-          .flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys));
+          .flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys, this.cfg.storage));
         // Replace temporary result entries with Pi's own graph entries as it appends them.
         const replaced = native.flatMap(({ id }) => nativeResultKeys.get(id) ?? []);
         if (journal({ header, entries: native, events }, replaced)) journaledThrough = end;
@@ -1149,7 +1149,7 @@ export class PiRunner implements OodaRunner {
                     timestamp: new Date(message.timestamp).toISOString(), message }),
                   originalToolImages.get(event.toolCallId),
                 );
-                if (journal({ header, entries: [entry], events: [piToolResultEvent(entry.message, req, key)] })) {
+                if (journal({ header, entries: [entry], events: [piToolResultEvent(entry.message, req, key, this.cfg.storage)] })) {
                   completedResultKeys.set(event.toolCallId, key);
                 }
               }
@@ -1290,7 +1290,7 @@ export class PiRunner implements OodaRunner {
             messages: childHistory.messagesFromSeq, tools: toolLimit ? recoveredTools[0]?.seq : undefined,
           } }),
           activeLeafId: sessionManager.getLeafId(),
-          events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys)),
+          events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys, this.cfg.storage)),
         };
         const finishTurn = (outcome: RunnerTurnResult) => this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);
         const commit = () => finishTurn(providerError ? { ...final, aborted: true } : final);

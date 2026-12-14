@@ -603,6 +603,8 @@ export interface OodaConfig {
   update: {
     healthTimeoutSec: number; // 0 = unlimited
     keepReleases: number; // 0 = keep all
+    /** Pre-update database backups to keep (`0` = follow `keepReleases`; unset = 1, or all when `keepReleases` is 0). */
+    keepDbBackups?: number;
   };
   objectives: ObjectivesConfig;
   signals: ObserveConfig["signals"];
@@ -626,6 +628,15 @@ export interface StorageConfig {
   pruneIntervalSec: number;
   /** Maximum sessions pruned per sweep (`0` = unlimited). */
   maxSessionsPerSweep: number;
+  /**
+   * Characters of a Pi tool result's text kept in its `tool_result` event (`0` = unlimited). The full result
+   * stays in `pi_entries`; the event keeps metadata plus this preview.
+   */
+  toolResultEventMaxChars: number;
+  /** Characters of a `tool_result` event indexed for search (`searchable_text` / `events_fts`); `0` = unlimited. */
+  toolResultSearchMaxChars: number;
+  /** Free pages a retention sweep that deleted rows returns to the OS via `PRAGMA incremental_vacuum` (`0` = off). */
+  incrementalVacuumPages: number;
 }
 
 /** Turn completion gate (`ooda.turnCompletionGate.v1`): one d1 check when a work turn wants to end. */

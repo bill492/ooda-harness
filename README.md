@@ -44,12 +44,15 @@ Set `OODA_API_TOKEN` for authenticated HTTP control.
 - **Recover:** `ooda backup [dest]` snapshots live SQLite. Stop OODA before
   `ooda restore <file>` (SQLite or, with `zstd` installed, a zstd snapshot);
   the existing DB and sidecars are kept beside it.
-  Updates also keep a pre-cutover backup and never restore it automatically.
+  Updates also keep a pre-cutover backup (zstd-compressed when installed) and never restore it automatically.
+  Snapshots use SQLite incremental vacuum, so backing up and restoring an older `ooda.db` lets retention
+  sweeps (`storage.incrementalVacuumPages`) return freed pages to disk; new databases start that way.
 
 Restarts and updates refuse busy daemons by default. Use `--wait[=sec]` to
 wait for idle (omitted seconds or `0` waits indefinitely), or `--force`
 to proceed despite active work. Set `update.healthTimeoutSec` to `0` for no
-health deadline and `update.keepReleases` to `0` to keep all releases.
+health deadline and `update.keepReleases` to `0` to keep all releases. `update.keepDbBackups`
+(default `1`, or all when `keepReleases` is `0`) bounds pre-update database backups separately; `0` keeps all backups.
 
 For the first upgrade from `0.0.2`, inspect the existing launchd plist or
 systemd user unit. Confirm its label, config path, and process belong to

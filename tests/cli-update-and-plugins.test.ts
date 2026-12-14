@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { CORE, Releases, type Installer, type PreflightRunner } from "../src/cli/releases.ts";
 import { CliError, EXIT } from "../src/cli/errors.ts";
+import { decompressSnapshot, isCompressedSnapshot } from "../src/cli/snapshots.ts";
 import { daemonStartId } from "../src/cli/host.ts";
 import { ipcJson, ipcRequest } from "../src/cli/ipc.ts";
 import type { ServiceManager } from "../src/cli/service.ts";
@@ -55,6 +56,14 @@ function home(t: TestContext, symlinked = false) {
     cwd: root, timeout: 10_000, env: { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, ".config") },
   });
   return { root, socket, configPath, config, authored, run };
+}
+
+/** Open a pre-update backup read-only; with zstd installed it is a compressed archive. */
+function openBackup(file: string) {
+  if (!isCompressedSnapshot(file)) return new DatabaseSync(file, { readOnly: true });
+  const plain = path.join(path.dirname(path.dirname(file)), `backup-${randomUUID()}.db`);
+  decompressSnapshot(file, plain);
+  return new DatabaseSync(plain, { readOnly: true });
 }
 
 function envelope(code: number, error: string) {
@@ -451,7 +460,7 @@ test("release preflight and busy guards don't cut over; wait adopts, health fail
   assert.equal(fs.readFileSync(path.join(manager.root, first.previous!, "legacy-marker"), "utf8"), "preserve");
   assert.ok(fs.lstatSync(runtime).isSymbolicLink());
   assert.equal(fs.realpathSync(runtime), fs.realpathSync(path.join(manager.root, first.current!)));
-  const snapshot = new DatabaseSync(first.backup, { readOnly: true });
+  const snapshot = openBackup(first.backup);
   try { assert.equal(snapshot.prepare("SELECT session_key FROM sessions").get()?.session_key, "backup-includes-committed-state"); }
   finally { snapshot.close(); }
   host.reject("0.0.4");
@@ -512,6 +521,7 @@ test("release retention protects current, previous and staged; zero keeps all", 
   const preRestore = path.join(root, "backups", "pre-restore-manual.db");
   const manualConfig = configPath + ".bak-manual";
   for (const file of [manual, preRestore, manualConfig]) fs.writeFileSync(file, "operator");
+  for (const { backup } of [first, second, third]) assert.ok(backup && fs.existsSync(backup), "keepReleases: 0 keeps every DB backup");
   config.update.keepReleases = 1;
   const staged = await stage("0.0.7", true);
   assert.equal(staged.current, third.current);
@@ -528,6 +538,89 @@ test("release retention protects current, previous and staged; zero keeps all", 
   const reusedStaged = reuse(staged.staged!);
   assert.equal((await releases.discardStaged()).staged, null);
   assert.equal(fs.readFileSync(reusedStaged, "utf8"), "operator");
+});
+
+test("pre-update DB backups are zstd archives under a name every CLI accepts, bounded by keepDbBackups", async (t) => {
+  if (spawnSync("zstd", ["--version"]).status !== 0) return t.skip("zstd is not installed");
+  const { root, configPath, config, socket } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.2");
+  const host = await resident(t, socket, runtime, "0.0.2");
+  host.idle();
+  const releases = new Releases(configPath, config, { ...host, installer: fixtureInstaller, preflight: acceptPreflight });
+  const dbPath = stateDbPath(config);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ('pre-update');");
+  db.close();
+  const update = (version: string) => releases.stage(() => ({
+    dependencies: { [CORE]: version }, configure: async () => ({ ...json(configPath), runtime: { streamIdleTimeoutSec: Number(version.at(-1)) } }),
+  }), {});
+  const updates = [await update("0.0.3"), await update("0.0.4"), await update("0.0.5")];
+  // v0.0.53 and older CLIs reject release state naming any DB backup outside this grammar.
+  for (const { backup } of updates) assert.match(path.basename(backup!), /^pre-update-.+\.zst\.db$/);
+  const latest = updates.at(-1)!.backup!;
+  assert.equal(fs.readFileSync(latest).readUInt32LE(), 0xfd2fb528, "zstd frame");
+  const restored = path.join(root, "restored.db");
+  assert.equal(spawnSync("zstd", ["-dq", "-o", restored, latest]).status, 0);
+  const copy = new DatabaseSync(restored, { readOnly: true });
+  assert.equal(copy.prepare("SELECT value FROM marker").get()?.value, "pre-update");
+  copy.close();
+  assert.deepEqual(updates.map(({ backup }) => fs.existsSync(backup!)), [false, false, true], "keepDbBackups: 1");
+  assert.ok(updates.every(({ configBackup }) => configBackup && fs.existsSync(configBackup)), "config backups follow keepReleases: 3");
+  assert.deepEqual(releases.state().managedBackups?.filter((file) => /pre-update-/.test(file)), [latest]);
+
+  config.update.keepDbBackups = 0;
+  const next = await update("0.0.6");
+  const after = await update("0.0.7");
+  const extra = await update("0.0.8");
+  const fourth = await update("0.0.9");
+  assert.ok([latest, next.backup!, after.backup!, extra.backup!, fourth.backup!].every((file) => fs.existsSync(file)), "0 keeps all DB backups");
+});
+
+test("cutover to a release older than this CLI inlines Pi entry blobs first; a newer one keeps them", async (t) => {
+  const { root, configPath, config, socket } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.2");
+  const host = await resident(t, socket, runtime, "0.0.2");
+  host.idle();
+  const releases = new Releases(configPath, config, { ...host, installer: fixtureInstaller, preflight: acceptPreflight });
+  const dbPath = stateDbPath(config);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  new StateDb(dbPath).close();
+  const update = (version: string) => releases.stage(() => ({
+    dependencies: { [CORE]: version }, configure: async () => ({ ...json(configPath), runtime: { streamIdleTimeoutSec: 1 } }),
+  }), {});
+  const older = await update("0.0.3");
+
+  // The running release journals a large Pi entry as a content-addressed stub.
+  const db = new StateDb(dbPath);
+  const ingress = { eventKey: "ev-blob", sessionKey: "cron:blob", lane: "cron" as const, prompt: "run",
+    principal: { medium: "cli", chatType: "internal" } as const };
+  const { sessionId, conversationId, eventId } = db.commitIngress(ingress);
+  db.claimIngressDispatch(eventId!, "run-blob");
+  db.settleIngressDispatch(eventId!, "settled");
+  const entries = [{ type: "custom", id: "system", parentId: null, timestamp: "2026-12-01T00:00:00.000Z", customType: "system-prompt",
+    data: "You are the agent. ".repeat(2_000) }];
+  db.journalPiStep({ ...ingress, sessionId, conversationId, runId: "run-blob", agentId: "test-agent", contextStrategy: "append",
+    systemPrompt: "", wakeContextBlocks: [] }, "0", { header: { type: "session", id: sessionId }, entries });
+  db.close();
+  /** What a pre-blob release reads: `pi_entries.entry_json` alone. */
+  const oldReader = () => {
+    const raw = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return { entries: raw.prepare("SELECT entry_json FROM pi_entries WHERE session_id = ? ORDER BY entry_seq").all(sessionId)
+        .map(({ entry_json }) => JSON.parse(String(entry_json))), blobs: Number(raw.prepare("SELECT count(*) AS n FROM pi_entry_blobs").get()?.n) };
+    } finally { raw.close(); }
+  };
+  assert.equal(oldReader().entries[0].customType, "ooda-pi-blob");
+
+  await update("999.0.0");
+  assert.equal(oldReader().blobs, 1, "a release newer than this CLI reads blobs; they are kept");
+  assert.equal((await releases.rollback({})).current, older.current);
+  assert.deepEqual(oldReader(), { entries, blobs: 0 }, "the older release reads whole entries, never stubs");
+  const reopened = new StateDb(dbPath);
+  try { assert.deepEqual(reopened.loadPiSession(sessionId)?.entries, entries); } finally { reopened.close(); }
 });
 
 test("the stable launcher honors a prerelease's recorded schema capability", async (t) => {
@@ -1123,7 +1216,7 @@ test("failed schema-1 cutover keeps v0.0.2 stopped and its real pre-update backu
     assert.match(err.message, /schema 1.*max 0/);
     backup = (err.details as { backup: string }).backup;
     assert.ok(fs.existsSync(backup));
-    const saved = new DatabaseSync(backup, { readOnly: true });
+    const saved = openBackup(backup);
     try { assert.equal(saved.prepare("PRAGMA user_version").get()?.user_version, 0); }
     finally { saved.close(); }
     return true;

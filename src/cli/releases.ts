@@ -15,7 +15,7 @@ import { authoredObject, backupAuthored, configFingerprint, loadCliConfig as loa
 import { atomicWrite, realpath, syncDirectory, writeJsonAtomic } from "./config-file.ts";
 import { optionalIpc, usage } from "./context.ts";
 import { CliError, EXIT } from "./errors.ts";
-import { assertLegacyWorkingDirectory, daemonStartId, daemonStatus, defaultSchemaCeiling, installedVersion, launcherFallback, requireSocket, rotateServiceLogs, runtimeIdentity, serviceFor, socketPath, type DaemonStatus } from "./host.ts";
+import { assertLegacyWorkingDirectory, checkBin, daemonStartId, daemonStatus, defaultSchemaCeiling, installedVersion, launcherFallback, requireSocket, rotateServiceLogs, runtimeIdentity, serviceFor, socketPath, type DaemonStatus } from "./host.ts";
 import { ipcJson, quiesceDaemon, unquiesceDaemon } from "./ipc.ts";
 import { ownsDaemonPid, type ServiceManager, type ServiceStatus } from "./service.ts";
 import { assertRestoreSettled, snapshotDatabase, timestamp } from "./snapshots.ts";
@@ -85,6 +85,17 @@ function publishSymlink(target: string, file: string, directory: string, type?: 
 }
 export const exactVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
 const legacy = (version: string) => /^0\.0\.[0-2](?:[-+]|$)/.test(version);
+/**
+ * Whether `version` may predate a storage format this CLI writes (content-addressed Pi entries). Only a newer core
+ * version or this exact version is assumed to read it; anything else, including unparseable versions, may not.
+ */
+const mayPredateSelf = (version: string, self = getPackageVersion()) => {
+  if (version === self) return false;
+  const core = (value: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(value)?.slice(1).map(Number);
+  const [target, own] = [core(version), core(self)];
+  const differs = target && own ? target.findIndex((part, i) => part !== own[i]) : -1;
+  return !target || !own || differs < 0 || target[differs] < own[differs];
+};
 /** Legacy releases cannot run doctor --preflight; optionally treat them as schema 0. */
 async function tolerateLegacy(run: () => Promise<number | void>, allowLegacy: boolean): Promise<number | void> {
   try { return await run(); }
@@ -794,15 +805,20 @@ export class Releases {
     await this.stopForCutover(opts, deadline, live, previousVersion, prepared);
     try {
       this.assertSchemaCompatible(nextConfig, targetMaxSchemaVersion);
+      // Before the backup, so both the target and its pre-update backup hold whole entries.
+      this.inlineForOlder(targetVersion);
       if (fs.existsSync(db)) {
         const dir = path.join(realpath(this.home), "backups");
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         if (!fs.lstatSync(dir).isDirectory()) throw new Error(`Not a regular backup directory: ${dir}`);
-        const backup = path.join(dir, `pre-update-${id}-${randomUUID()}.db`);
+        // zstd shrinks the backup ~5-10x. Keep the `.db` suffix every released CLI accepts in managedBackups;
+        // `ooda restore` detects compression from the file's magic bytes.
+        const compress = checkBin("zstd") !== null;
+        const backup = path.join(dir, `pre-update-${id}-${randomUUID()}${compress ? ".zst" : ""}.db`);
         tx = { ...tx, backup };
         prepared = this.withBackup({ ...prepared, pendingTransaction: tx }, backup);
         this.save(prepared);
-        snapshotDatabase(db, backup);
+        snapshotDatabase(db, backup, { compress });
       }
       prepared = this.finishAdoption(prepared, tx);
       prepared = this.pairConfig(prepared, previousReleaseId, before, previousMaxSchemaVersion);
@@ -1064,7 +1080,10 @@ export class Releases {
       if (tx.adoptLegacy && tx.previousReleaseId && !previous.releases?.[tx.previousReleaseId]) {
         previous = this.pairConfig(previous, tx.previousReleaseId, restored, tx.previousMaxSchemaVersion);
       }
-      if (tx.kind === "release") this.switchRuntime(tx.previousReleaseId);
+      if (tx.kind === "release") {
+        this.inlineForOlder(tx.previousVersion);
+        this.switchRuntime(tx.previousReleaseId);
+      }
       replaceAuthored(this.configPath, liveConfig, restored);
       const cfg = validateAuthored(this.configPath, restored ?? "{}");
       // Keep the journal until the previous pair is published. Persist the prior
@@ -1075,7 +1094,7 @@ export class Releases {
         try { this.assertSchemaCompatible(cfg, tx.previousMaxSchemaVersion); }
         catch (schemaError) {
           this.save(previous);
-          throw new Error(`${errorMessage(schemaError)}; daemon left stopped. Restore the pre-update backup or activate a compatible release`);
+          throw new Error(`${errorMessage(schemaError)}; daemon left stopped. Restore the pre-update backup with 'ooda restore' or activate a compatible release`);
         }
         if (tx.wasRunning) {
           await this.service.start();
@@ -1129,6 +1148,11 @@ export class Releases {
       if (inside(oldRoot, target)) continue;
       publishSymlink(target, file, directory);
     }
+  }
+
+  /** With the daemon stopped: a release older than this CLI must not open stubs it would read as empty entries. */
+  private inlineForOlder(version: string): void {
+    if (mayPredateSelf(version)) StateDb.inlinePiEntryBlobs(stateDbPath(this.config));
   }
 
   private switchRuntime(id: string | null): void {
@@ -1242,30 +1266,34 @@ export class Releases {
   }
 
   private prune(state: ReleaseState, receipt: { backup?: string | null; configBackup?: string | null } = {}): ReleaseState {
-    const keep = this.config.update.keepReleases;
-    if (!keep) return state;
-    const retain = new Set([...state.history.slice(0, keep), ...this.pinned(state)]);
-    for (const entry of fs.readdirSync(this.root, { withFileTypes: true })) {
+    const { keepReleases: keep, keepDbBackups } = this.config.update;
+    // A database backup is a full copy of ooda.db, so it has its own (smaller) limit; 0 keeps all backups.
+    // Unset keeps one, except that keepReleases: 0 ("keep all") also keeps every DB backup unless explicitly bounded.
+    const keepDb = keepDbBackups === undefined ? (keep ? 1 : 0) : keepDbBackups;
+    if (!keep && !keepDb) return state;
+    const retain = new Set([...keep ? state.history.slice(0, keep) : state.history, ...this.pinned(state)]);
+    for (const entry of keep ? fs.readdirSync(this.root, { withFileTypes: true }) : []) {
       if (entry.isDirectory() && releaseId(entry.name) && !retain.has(entry.name)) this.remove(entry.name);
     }
     const managedBackups: string[] = [];
     const canonicalBackups = [...new Set((state.managedBackups ?? []).map((file) => this.canonicalBackupPath(file)))];
-    for (const [kind, pinned] of [["db", state.pendingTransaction?.backup ?? receipt.backup],
-      ["config", state.pendingTransaction?.previousConfigBackup ?? receipt.configBackup]] as const) {
+    for (const [kind, pinned, limit] of [["db", state.pendingTransaction?.backup ?? receipt.backup, keepDb],
+      ["config", state.pendingTransaction?.previousConfigBackup ?? receipt.configBackup, keep]] as const) {
       const pinnedPath = pinned ? this.canonicalBackupPath(pinned) : undefined;
       const backups = canonicalBackups.filter((file) => this.backupKind(file) === kind)
-        .flatMap((file) => {
+        .flatMap((file, order) => {
           if (kind === "db" && !fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isDirectory()) return [];
           const info = fs.lstatSync(file, { throwIfNoEntry: false });
-          return info?.isFile() ? [{ file, mtime: info.mtimeMs }] : [];
+          return info?.isFile() ? [{ file, mtime: info.mtimeMs, order }] : [];
         })
-        .sort((a, b) => Number(b.file === pinnedPath) - Number(a.file === pinnedPath) || b.mtime - a.mtime);
-      for (const { file } of backups.slice(keep)) fs.unlinkSync(file);
-      managedBackups.push(...backups.slice(0, keep).map(({ file }) => file));
+        // zstd stores whole-second mtimes, so same-second backups tie; the later-recorded one is newer.
+        .sort((a, b) => Number(b.file === pinnedPath) - Number(a.file === pinnedPath) || b.mtime - a.mtime || b.order - a.order);
+      for (const { file } of limit ? backups.slice(limit) : []) fs.unlinkSync(file);
+      managedBackups.push(...backups.slice(0, limit || undefined).map(({ file }) => file));
     }
     const history = state.history.filter((id) => retain.has(id));
     const next = { ...state, history, managedBackups };
-    if (state.releases) next.releases = Object.fromEntries(Object.entries(state.releases).filter(([id]) => retain.has(id)));
+    if (keep && state.releases) next.releases = Object.fromEntries(Object.entries(state.releases).filter(([id]) => retain.has(id)));
     this.save(next);
     return next;
   }

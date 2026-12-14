@@ -19,7 +19,7 @@ import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, shieldDiscipline, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import { codemodePrompt, createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
-import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
+import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, piToolResultEvent, withNestedImages } from "../src/runners/pi-history.ts";
 import { clampThinkingLevel, getSupportedThinkingLevels, type AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
@@ -35,6 +35,9 @@ import { responsesServer } from "./helpers/responses-server.ts";
 import { waitForChild } from "./helpers/subagents.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
+/** Every stored Pi entry body, inline or content-addressed in `pi_entry_blobs`. */
+const piBodies = `SELECT e.session_id, e.entry_seq, e.entry_id, COALESCE(b.body_json, e.entry_json) AS entry_json
+  FROM pi_entries e LEFT JOIN pi_entry_blobs b ON b.sha256 = e.blob_hash`;
 
 async function registerFixturePlugin(plugin: OodaPluginDefinition, host: Partial<OodaHostContext>,
   registrations: Partial<Omit<OodaPluginApi, "host">>): Promise<void> {
@@ -545,7 +548,16 @@ const { mcpServers: { ooda: bridge } } = JSON.parse(readFileSync(arg('--mcp-conf
 const send = (data) => console.log(JSON.stringify({ session_id, ...data }));
 const stream = (delta) => send({ type: 'stream_event', event: { type: 'content_block_delta', delta } });
 const assistant = (content) => send({ type: 'assistant', message: { content } });
-process.on('SIGINT', () => { writeFileSync('claude-interrupted', 'SIGINT'); process.exit(0); });
+// Record the first signal. A CLI descheduled past the runner's SIGTERM escalation still has the earlier SIGINT
+// pending; without a SIGTERM handler the default action would kill it before the SIGINT handler could run.
+let signaled = false;
+const interrupted = (signal) => {
+  if (!signaled) writeFileSync('claude-interrupted', signal);
+  signaled = true;
+  process.exit(0);
+};
+process.on('SIGINT', interrupted);
+process.on('SIGTERM', interrupted);
 const input = createInterface({ input: process.stdin });
 for await (const line of input) {
   const m = JSON.parse(line);
@@ -2561,7 +2573,7 @@ test("Pi journals parallel tool results before the batch or turn settles, withou
   const finished = transcripts.readActiveBranch(sessionId)!.events.slice(2);
   assert.deepEqual(finished.map(({ kind }) => kind), ["user", "tool_call", "tool_call", "tool_result", "tool_result", "assistant"]);
   assert.equal(finished[3].eventId, resultId);
-  const results = sql.prepare(`SELECT entry_id FROM pi_entries WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult'`).all(sessionId);
+  const results = sql.prepare(`SELECT entry_id FROM (${piBodies}) WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult'`).all(sessionId);
   assert.equal(results.length, 2);
   assert.equal(status(), "settled");
   assert.equal(db.getBackendHandle(sessionId, "pi")?.coveredThroughSeq, finished.at(-1)?.seq);
@@ -2679,7 +2691,7 @@ test("Pi append resume reads the active native chain without touching abandoned 
   assert.ok(db.getBackendHandle(sessionId, "pi"));
   const sql = new DatabaseSync(db.dbPath);
   try {
-    const detach = sql.prepare("UPDATE pi_entries SET entry_json = ? WHERE session_id = ? AND entry_id = ?");
+    const detach = sql.prepare("UPDATE pi_entries SET entry_json = ?, blob_hash = NULL WHERE session_id = ? AND entry_id = ?");
     for (const entry of entries as { id: string }[]) assert.equal(detach.run("unreadable detached payload", sessionId, entry.id).changes, 1);
     await run("Resume the active frame");
     assert.match(JSON.stringify(wire[2].input), /Start the active append frame/);
@@ -2852,7 +2864,7 @@ test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and reta
     if (maxRetainedImages) assert.match(payload, /Earlier image omitted from context from tool call/);
     const sql = new DatabaseSync(db.dbPath, { readOnly: true });
     try {
-      assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[1].data') AS data FROM pi_entries
+      assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[1].data') AS data FROM (${piBodies})
         WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult' ORDER BY entry_seq`)
         .all(sessionId).map(({ data }) => data), images);
     } finally { sql.close(); }
@@ -3998,7 +4010,7 @@ test("Pi collapses malformed-argument echoes before they reach the model or SQLi
       const echoes = (query: string) => (sql.prepare(query).all(result.sessionId) as { text: string }[])
         .reduce((count, { text }) => count + text.split(garbage).length - 1, 0);
       const stored = {
-        entries: echoes("SELECT entry_json AS text FROM pi_entries WHERE session_id = ?"),
+        entries: echoes(`SELECT entry_json AS text FROM (${piBodies}) WHERE session_id = ?`),
         payloads: echoes("SELECT payload_json AS text FROM events WHERE session_id = ?"),
         searchable: echoes("SELECT searchable_text AS text FROM events WHERE session_id = ?"),
       };
@@ -4037,7 +4049,7 @@ test("Pi strips the raw received-arguments dump from short validation errors on 
     const sql = new DatabaseSync(db.dbPath, { readOnly: true });
     try {
       const rows = (query: string) => (sql.prepare(query).all(result.sessionId) as { text: string | null }[]).map(({ text }) => text ?? "");
-      const results = rows(`SELECT entry_json AS text FROM pi_entries WHERE session_id = ?
+      const results = rows(`SELECT entry_json AS text FROM (${piBodies}) WHERE session_id = ?
         AND json_extract(entry_json, '$.message.role') = 'toolResult'`);
       assert.ok(results.length >= 1);
       for (const text of results) assert.ok(!text.includes(secret) && !text.includes("Received arguments:\\n"), "native tool result");
@@ -4047,6 +4059,60 @@ test("Pi strips the raw received-arguments dump from short validation errors on 
       for (const text of rows("SELECT searchable_text AS text FROM events WHERE session_id = ?")) assert.ok(!text.includes(secret));
     } finally { sql.close(); }
   });
+});
+
+test("Pi tool_result events keep a bounded receipt while pi_entries keeps the full result for the next turn", { timeout: 15_000 }, async (t) => {
+  const output = Array.from({ length: 2_000 }, (_, i) => `row-${i}`).join(" ");
+  // The search limit applies to the full result, independent of the event preview.
+  for (const [eventMax, searchMax] of [[1_000, 300], [300, 0], [0, 0]]) await t.test(`event=${eventMax} search=${searchMax}`, async (t) => {
+    const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    Object.assign(cfg.storage, { toolResultEventMaxChars: eventMax, toolResultSearchMaxChars: searchMax });
+    tools.register({ name: "dump", label: "Dump", description: "Return a large result", parameters: { type: "object" },
+      async execute() { return { content: [{ type: "text", text: output }] }; } });
+    const bodies: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      bodies.push(body);
+      return bodies.length === 1 ? { name: "dump", args: {} } : "Done";
+    }));
+    await start();
+    const sessionKey = `pi:tool-diet-${eventMax}-${searchMax}`;
+    const first = await engine.runTurn({ sessionKey, principal, prompt: "Dump it" });
+    const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+    t.after(() => sql.close());
+    const [event] = sql.prepare(`SELECT payload_json, searchable_text FROM events WHERE session_id = ? AND kind = 'tool_result'`)
+      .all(first.sessionId) as { payload_json: string; searchable_text: string }[];
+    const payload = JSON.parse(event.payload_json);
+    assert.deepEqual(payload.message, { role: "toolResult", toolCallId: payload.toolCallId, toolName: "dump", isError: false,
+      timestamp: payload.message.timestamp }, "a content-free marker of Pi's own result");
+    if (eventMax) {
+      assert.equal(payload.text, `${output.slice(0, eventMax)}\n[… ${output.length - eventMax} more characters truncated]`);
+      assert.equal(payload.textChars, output.length);
+    } else {
+      assert.equal(payload.text, output, "0 = unlimited");
+    }
+    assert.equal(event.searchable_text, searchMax ? output.slice(0, searchMax) : output);
+    const fts = sql.prepare("SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH ? AND session_id = ?");
+    assert.equal(fts.get('"row-10"', first.sessionId)?.n, 1);
+    assert.equal(fts.get('"row-1999"', first.sessionId)?.n, searchMax ? 0 : 1, "only the search limit bounds the index");
+    // The full result stays in the Pi transcript and reaches the model on the resumed turn.
+    assert.equal(sql.prepare(`SELECT count(*) AS n FROM (${piBodies}) WHERE session_id = ? AND instr(entry_json, ?) > 0`)
+      .get(first.sessionId, output)?.n, 1);
+    await engine.runTurn({ sessionKey, principal, prompt: "Again", contextStrategy: "append" });
+    assert.ok(JSON.stringify(bodies.at(-1)).includes(output));
+  });
+});
+
+test("Pi tool_result receipts never end on half a surrogate pair and mark image-only results", () => {
+  const req = { runId: "r1" } as RunnerTurnRequest;
+  const result = (content: Parameters<typeof piToolResultEvent>[0]["content"], max = 0) => piToolResultEvent({ role: "toolResult",
+    toolCallId: "c1", toolName: "probe", isError: false, timestamp: 0, content }, req, "k", { toolResultEventMaxChars: max, toolResultSearchMaxChars: max });
+  const clipped = result([{ type: "text", text: "ab\u{1F600}cd" }], 3); // the emoji spans UTF-16 units 2-3
+  assert.equal(clipped.payload.text, "ab\n[… 4 more characters truncated]");
+  assert.equal(clipped.searchableText, "ab");
+  const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+  assert.equal(result([image]).payload.text, "[image omitted]");
+  assert.equal(result([image, image]).payload.text, "[2 images omitted]");
 });
 
 test("Pi anchors wake context to the turn's prompt through mid-turn steers and persists it for later turns", { timeout: 15_000 }, async (t) => {
@@ -4405,7 +4471,7 @@ test("Pi bounds error details and historical error echoes, and keeps recovery sc
   assert.ok(!errorOutput(bodies[4]).includes(garbage));
   const sql = new DatabaseSync(db.dbPath, { readOnly: true });
   try {
-    const rows = sql.prepare(`SELECT entry_json FROM pi_entries WHERE session_id = ?
+    const rows = sql.prepare(`SELECT entry_json FROM (${piBodies}) WHERE session_id = ?
       AND json_extract(entry_json, '$.message.role') = 'toolResult'`).all(fresh.sessionId) as { entry_json: string }[];
     assert.ok(rows.length >= 1);
     for (const { entry_json } of rows) {

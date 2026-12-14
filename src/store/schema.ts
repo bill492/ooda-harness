@@ -359,6 +359,24 @@ export const observeAdditiveSchema = `
   END;
 `;
 
+// Content-addressed Pi entry bodies (Wave 3A). Additive only: a row with `blob_hash` keeps a body-free `custom`
+// envelope (id/parentId/timestamp) in `entry_json`, so ancestry walks and older readers still parse it; rows
+// without one stay inline. The trigger frees a body once no entry references it, on every delete path.
+export const piEntryBlobsAdditiveSchema = `
+  CREATE TABLE IF NOT EXISTS pi_entry_blobs (
+    sha256 TEXT PRIMARY KEY NOT NULL,
+    body_json TEXT NOT NULL
+  );
+`;
+export const piEntryBlobColumns = { pi_entries: [["blob_hash", "TEXT"]] } as const satisfies Record<string, readonly (readonly [string, string])[]>;
+export const piEntryBlobDependents = `
+  CREATE INDEX IF NOT EXISTS idx_pi_entries_blob ON pi_entries(blob_hash) WHERE blob_hash IS NOT NULL;
+  CREATE TRIGGER IF NOT EXISTS pi_entries_blob_release AFTER DELETE ON pi_entries WHEN old.blob_hash IS NOT NULL BEGIN
+    DELETE FROM pi_entry_blobs WHERE sha256 = old.blob_hash
+      AND NOT EXISTS (SELECT 1 FROM pi_entries WHERE blob_hash = old.blob_hash);
+  END;
+`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,
