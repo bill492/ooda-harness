@@ -3,7 +3,7 @@ import {
   raceAbort, startTimer, type MailboxSteer, type RunnerTurnResult, type SteerOptions, type ToolExecutionResult,
   type TurnCompletionGateVerdict, type WorkerAuditFlag, type WorkerCompletionAuditor, type WorkerHealthMonitor,
 } from "@unblocklabs/ooda-sdk";
-import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList } from "../config.ts";
+import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList, normalizePiModelRef } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import { delegationDiscipline, observeFirst, workerRunDiscipline } from "../core/prompt.ts";
@@ -484,8 +484,12 @@ export class SubagentManager {
     // a different model or provider would miss the whole cached prefix.
     const parentRoute = forkPoint && !isOrchestrator ? this.engine.captureForkSurface(input.parentSessionId) : undefined;
     const inheritRoute = parentRoute && input.provider === undefined && input.model === undefined ? parentRoute : undefined;
-    const model = input.model ?? inheritRoute?.model ?? route?.model ?? settings.defaultModel;
-    const provider = input.provider ?? inheritRoute?.provider;
+    const pinnedProvider = input.provider ?? inheritRoute?.provider;
+    const requestedModel = input.model ?? inheritRoute?.model ?? route?.model ?? settings.defaultModel;
+    // A Pi child may name its model `<provider>/<model>`; only a provider split from it is new route state.
+    const ref = backend === "pi" && requestedModel ? normalizePiModelRef(this.cfg, pinnedProvider ?? route?.provider, requestedModel) : undefined;
+    const model = ref?.model ?? requestedModel;
+    const provider = ref?.provider !== undefined && ref.provider !== (pinnedProvider ?? route?.provider) ? ref.provider : pinnedProvider;
     const thinkingLevel = input.thinkingLevel ?? inheritRoute?.thinkingLevel;
     const latestPrompt = trackObjective && forkPoint && !resumed && !objectiveText && !input.focus?.trim()
       ? this.engine.latestAuthorizedUserPrompt(parentSessionId, input.principal, input.parentRunId)?.trim() : undefined;

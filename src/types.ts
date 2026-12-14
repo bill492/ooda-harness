@@ -506,6 +506,8 @@ export interface ToolAccessRule {
 export interface OodaConfig {
   controlBundle?: { file: string; publicKeyPem?: string; requireSignature?: boolean; required?: boolean; workspaceId?: string; profileId?: string };
   identities?: { files?: string[]; owner?: string[] };
+  /** Explicit owner delivery target (health alerts, owner notices, owner-routed objectives); else the verified owner DM. */
+  ownerDelivery?: { medium: string; channelId: string; accountId?: string; threadId?: string };
   toolPolicies?: Record<string, ToolPolicyConfig>;
   toolAccess?: ToolAccessRule[];
   surfaceCeilings?: Array<{ where: string[]; policy: string }>;

@@ -215,6 +215,12 @@ Set `api.policyName` to assign tools to API turns. It defaults to `full` without
 
 Use `ooda identity list`, `ooda identity resolve <handle> [--unverified]`, `ooda tools --handle <handle>` and `ooda doctor` to check access. Guards call registered pre-tool hooks, such as the optional OODA Decisions plugin. Granting `process`, `write_file`, or `edit_file` may confer daemon-level host access even when guarded. Restrictions on tools do not limit automatic memory recall or narrow the data visible through allowed read tools.
 
+Health alerts, owner notices and owner-routed objective replies go to the owner's newest verified DM. Set `ownerDelivery` to name the destination explicitly (for example on a freshly migrated node that nobody has DMed yet); it wins over DM discovery, including for objective replies that began in the owner's DM, and reloads live. If its medium is not registered, the daemon warns and uses the verified DM. `ooda doctor` warns when neither exists or when a running daemon has not registered the medium.
+
+```json
+{ "ownerDelivery": { "medium": "slack", "channelId": "D_OWNER", "accountId": "T_TEAM" } }
+```
+
 ### Synced control bundle
 
 Set `controlBundle` in `ooda.json` to use a synced authority file:
@@ -237,6 +243,7 @@ written, including their `exec` calls. The payload never runs, no announcement i
 sent, and trigger state is written only with `--persist-state`. Use a running
 daemon for plugin destination resolution. `--thinking <level|null>` on `cron add`
 or `cron update` overrides the runtime reasoning level for that job; `null` inherits it.
+An `announce` summary is skipped when the job's own turn already committed a post to the same medium, channel, thread and account (after alias resolution); posts elsewhere still get the summary.
 Use `--policy <name>` to assign a named tool policy as the local operator. Explicitly assign a policy to legacy jobs you intend to adopt; metadata-only edits do not adopt authority.
 
 ## Plugins

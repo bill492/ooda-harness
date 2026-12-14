@@ -14,7 +14,7 @@ import type {
 } from "@unblocklabs/ooda-sdk";
 import { HttpError, LocalApiServer, type DeliverMessageInput } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
-import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, isAdminPrincipal, loadConfig, matchesPrincipalList, resolveConfigPath, stateDbPath } from "./config.ts";
+import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, findOwnerDirectConversation, getPackageVersion, isVerifiedOwner, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, turnRetryDelayMs, type RouteHealthEvent } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
@@ -25,7 +25,7 @@ import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { validateCronPolicyReferences } from "./cron/read.ts";
 import { cronDeliveryTarget } from "./cron/schema.ts";
 import { createCronTools } from "./cron/tools.ts";
-import { rawPrincipal, type IdentitySnapshot } from "./identities.ts";
+import type { IdentitySnapshot } from "./identities.ts";
 import {
   canControlObjective, captureAuthorityCeiling, createObjectivesOperatorApi, createObjectivesWakeContributor,
   createObjectiveTools, objectiveCallerFromContext, ObjectiveSteward, resolveLiveObjectiveAuthority,
@@ -95,7 +95,7 @@ export const TURN_RETRY_FAILED_NOTICE = "Sorry — I couldn't complete my answer
 /** A recovery pass that claimed nothing never re-arms sooner than this (no 0 ms spin). */
 const TURN_RECOVERY_MIN_REARM_MS = 1_000;
 const OUTBOUND_INTENT_CONFLICT = /conflicting session, medium, target, or run ID/;
-type OwnerTarget = { medium: string; target: MediumDeliveryTarget; conversationId: string };
+type OwnerTarget = { medium: string; target: MediumDeliveryTarget; conversationId: string | null };
 
 /** Share the daemon's gate across HTTP, plugin ingress, and internal turn callers. */
 class DaemonEngine extends OodaEngine {
@@ -123,6 +123,7 @@ export class OodaDaemon {
   readonly steward: ObjectiveSteward;
   private readonly objectivesWake: ObjectivesWakeContributor;
   private readonly toolWhisperer: ToolWhispererWakeContributor;
+  private warnedOwnerDeliveryMedium?: string;
   readonly observe: ObserveRuntime;
   readonly cron: CronScheduler;
   readonly api: LocalApiServer;
@@ -620,6 +621,15 @@ export class OodaDaemon {
     const medium = job.deliveryMedium;
     const target = cronDeliveryTarget(job);
     if (!medium || !target) throw new Error("Cron announcement requires a medium and channel");
+    const adapter = this.cronMedium(medium);
+    // The turn already posted to this exact destination (e.g. with the `message` tool): announcing would repeat it.
+    // Aliases are resolved only when the turn committed a post on this medium; other destinations still get the summary.
+    const sessionId = run.sessionId;
+    if (turnRunId !== undefined && sessionId && this.transcripts.listOutboundIntents({ runId: turnRunId, sessionId })
+      .some((intent) => intent.medium === medium && intent.status === "committed")) {
+      const resolved = await adapter.previewDelivery?.(target, { signal }).catch(() => undefined);
+      if ([target, resolved].some((dest) => dest && this.db.hasSurvivingOutboundDelivery(sessionId, turnRunId, medium, dest))) return;
+    }
     const source = turnRunId === undefined ? {} : { runId: turnRunId };
     const intent = {
       operationId: `cron:${run.id}`, sessionId: run.sessionId ?? this.db.ensureSession({
@@ -627,7 +637,7 @@ export class OodaDaemon {
       }).sessionId,
       ...source, medium, target,
     };
-    await this.deliverWithIntent(intent, () => this.cronMedium(medium).deliver(target, text, { signal, ...source }));
+    await this.deliverWithIntent(intent, () => adapter.deliver(target, text, { signal, ...source }));
   }
 
   private async deliverWithIntent(intent: OutboundDelivery, send: Send) {
@@ -703,31 +713,36 @@ export class OodaDaemon {
     };
   }
 
-  /**
-   * A medium-verified sender who is the owner: `identities.owner` when configured, otherwise a permissions
-   * admin. Never inferred from an unverified claim or a conversation's peer ID.
-   */
   private isVerifiedOwner(principal: Principal): boolean {
-    if (principal.senderVerified !== true) return false;
-    const enriched = this.identities.enrichPrincipal(rawPrincipal(principal));
-    return this.cfg.identities?.owner?.length
-      ? enriched.personId === "_owner" || matchesPrincipalList(this.cfg.identities.owner, enriched)
-      : isAdminPrincipal(this.cfg, enriched);
+    return isVerifiedOwner(this.cfg, this.identities, principal);
   }
 
-  private findOwnerDirectTarget(): OwnerTarget | null {
-    for (const { conversation, principal } of this.db.listVerifiedDirectConversations()) {
-      if (!conversation.nativeChannelId || !this.mediums.has(conversation.medium) || principal.medium !== conversation.medium) continue;
-      // Ensure the verified owner event actually belongs to this DM (not a sessions_send from another conversation).
-      const matchesDest = (principal.channelId != null && principal.channelId === conversation.nativeChannelId)
-        || (conversation.nativePeerId != null && principal.userId === conversation.nativePeerId);
-      if (!matchesDest || !this.isVerifiedOwner(principal)) continue;
-      return {
-        medium: conversation.medium, conversationId: conversation.conversationId,
-        target: { channelId: conversation.nativeChannelId, threadId: conversation.threadId, accountId: conversation.accountId },
-      };
+  /** The configured `ownerDelivery` when its medium is registered; otherwise warns (once per medium) and yields none. */
+  private ownerDeliveryOverride(): OodaConfig["ownerDelivery"] {
+    const configured = this.cfg.ownerDelivery;
+    if (!configured || this.mediums.has(configured.medium)) return configured;
+    if (this.warnedOwnerDeliveryMedium !== configured.medium) {
+      this.warnedOwnerDeliveryMedium = configured.medium;
+      console.warn(`[owner delivery] ownerDelivery.medium "${configured.medium}" is not registered; using the verified owner DM`);
     }
-    return null;
+    return undefined;
+  }
+
+  /** Where owner-routed sends go: a usable configured `ownerDelivery`, else the newest verified owner DM. */
+  private findOwnerTarget(): OwnerTarget | null {
+    const verified = this.db.listVerifiedDirectConversations();
+    const configured = this.ownerDeliveryOverride();
+    if (configured) {
+      const { medium, channelId, threadId, accountId } = configured;
+      // A DM at the configured target still receives the Steward's reply mirror.
+      const dm = verified.find(({ conversation: c }) => c.medium === medium && c.nativeChannelId === channelId
+        && (c.threadId ?? undefined) === threadId && (accountId === undefined || c.accountId === accountId));
+      return { medium, target: { channelId, ...(threadId && { threadId }), ...(accountId && { accountId }) },
+        conversationId: dm?.conversation.conversationId ?? null };
+    }
+    const dm = findOwnerDirectConversation(verified, (principal) => this.isVerifiedOwner(principal), (medium) => this.mediums.has(medium));
+    return dm ? { medium: dm.medium, conversationId: dm.conversationId,
+      target: { channelId: dm.nativeChannelId!, threadId: dm.threadId, accountId: dm.accountId } } : null;
   }
 
   private async deliverObjective(req: ObjectiveDeliveryRequest): Promise<ObjectiveDeliveryStatus | ObjectiveDeliveryReceipt> {
@@ -751,12 +766,13 @@ export class OodaDaemon {
       const originIsOwnerDm = Boolean(first && first.originChatType === "direct"
         && first.originMedium && first.originChannelId && this.mediums.has(first.originMedium)
         && first.originPrincipal?.medium === first.originMedium && originMatchesDest && this.isVerifiedOwner(first.originPrincipal));
-      if (originIsOwnerDm && first) {
+      // An explicit, usable ownerDelivery wins; otherwise a reply stays in the owner DM it came from.
+      if (originIsOwnerDm && first && !this.ownerDeliveryOverride()) {
         medium = first.originMedium;
         target = { channelId: first.originChannelId!, threadId: first.originThreadId, accountId: first.originAccountId };
         destination = first.originConversationId;
       } else {
-        const ownerTarget = this.findOwnerDirectTarget();
+        const ownerTarget = this.findOwnerTarget();
         if (!ownerTarget) return "unreachable";
         medium = ownerTarget.medium;
         target = ownerTarget.target;
@@ -794,11 +810,12 @@ export class OodaDaemon {
     intent: { medium: string; target: MediumDeliveryTarget }): string | null {
     if (req.route === "origin") return req.conversationId;
     const first = req.objectives[0];
-    const same = (medium: string | null | undefined, channelId: string | null | undefined, threadId?: string | null) =>
-      medium === intent.medium && channelId === intent.target.channelId && (threadId ?? null) === (intent.target.threadId ?? null);
-    if (first && same(first.originMedium, first.originChannelId, first.originThreadId)) return first.originConversationId;
-    const owner = this.findOwnerDirectTarget();
-    return owner && same(owner.medium, owner.target.channelId, owner.target.threadId) ? owner.conversationId : null;
+    const same = (medium: string | null | undefined, channelId: string | null | undefined, threadId?: string | null,
+      accountId?: string | null) => medium === intent.medium && channelId === intent.target.channelId
+      && (threadId ?? null) === (intent.target.threadId ?? null) && (accountId ?? null) === (intent.target.accountId ?? null);
+    if (first && same(first.originMedium, first.originChannelId, first.originThreadId, first.originAccountId)) return first.originConversationId;
+    const owner = this.findOwnerTarget();
+    return owner && same(owner.medium, owner.target.channelId, owner.target.threadId, owner.target.accountId) ? owner.conversationId : null;
   }
 
   private resolvedPluginConfig(plugin: PluginConfig, runtime = this.cfg.runtime): Record<string, unknown> {
@@ -893,6 +910,7 @@ export class OodaDaemon {
         catch (err) { return { ok: false, error: errorMessage(err) }; }
       },
       recordOutboundIntent: (intent) => this.db.recordOutboundIntent(intent),
+      resolveProviderCredential: (options) => resolveProviderCredential(this.cfg.runtime.providers, options ?? {}),
       ...(cfg.signals.enabled && { signals: this.observe.signals }),
     };
     return {
@@ -968,7 +986,7 @@ export class OodaDaemon {
       // Observe consumers (bus, watches, gate, sensors, situation) read the live config; sensors re-reconcile on wake.
       signals: next.signals, watches: next.watches, sensors: next.sensors, gate: next.gate, situation: next.situation,
       completionGate: next.completionGate, storage: next.storage,
-      controlBundle: next.controlBundle, identities: next.identities, toolPolicies: next.toolPolicies,
+      controlBundle: next.controlBundle, identities: next.identities, ownerDelivery: next.ownerDelivery, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
     const candidatePolicy = this.policyResolver(applied, identities);
@@ -1546,7 +1564,7 @@ export class OodaDaemon {
       let { medium, target } = delivery;
       // Routed by explicit delivery kind, never by medium name: a plugin medium named `owner-dm` keeps its replies.
       if (typeof payload.kind === "string" && OWNER_DELIVERY_KINDS.has(payload.kind)) {
-        const owner = this.findOwnerDirectTarget();
+        const owner = this.findOwnerTarget();
         if (!owner) { retry("owner_unreachable"); return; }
         ({ medium, target } = owner);
       }
@@ -1588,4 +1606,21 @@ function incidentAlertText(incident: HealthIncidentRecord, phase: "open" | "reco
     ? `OODA health alert: ${incident.component} is failing (${incident.reason ?? "unknown"}; ${incident.failures} consecutive failures since ${since}). `
       + "Fallback routes and automatic retries are active."
     : `OODA health: ${incident.component} recovered${incident.openedAt ? ` (open since ${new Date(incident.openedAt).toISOString()})` : ""}.`;
+}
+
+/**
+ * The plaintext key (env-interpolated at load) of the matched configured provider. A `baseUrl` only selects/filters by
+ * origin: the host cannot stop the caller from sending the returned key elsewhere.
+ */
+function resolveProviderCredential(providers: OodaConfig["runtime"]["providers"], options: { provider?: string; baseUrl?: string }) {
+  const origin = (url: string) => { const value = URL.parse(url)?.origin; return value && value !== "null" ? value : undefined; };
+  const wanted = options.baseUrl === undefined ? undefined : origin(options.baseUrl);
+  if (options.baseUrl !== undefined && !wanted) return undefined;
+  if (options.provider !== undefined) {
+    const entry = Object.hasOwn(providers, options.provider) ? providers[options.provider] : undefined;
+    return entry && (!wanted || origin(entry.baseUrl) === wanted) ? entry.apiKey || undefined : undefined;
+  }
+  // Origin-only: resolve only when every keyed provider at that origin shares one key.
+  const keys = new Set(Object.values(providers).filter((entry) => entry.apiKey && origin(entry.baseUrl) === wanted).map((entry) => entry.apiKey));
+  return wanted && keys.size === 1 ? [...keys][0] : undefined;
 }

@@ -1,7 +1,7 @@
 {
   "id": "ooda-browser",
   "name": "OODA Browser",
-  "version": "0.0.52",
+  "version": "0.0.53",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js",
   "configSchema": {
@@ -22,6 +22,31 @@
         "maximum": 100,
         "default": 82,
         "description": "Default JPEG screenshot quality (1-100) when format is jpeg."
+      },
+      "defaultProfile": {
+        "type": "string",
+        "default": "main",
+        "description": "Profile used when a browser call omits profile. \"openclaw\" resolves here unless a profile with that name is configured."
+      },
+      "profiles": {
+        "type": "object",
+        "description": "Per-profile overrides keyed by name. cdpPort (main defaults to 18800; others take the next free port), cdpUrl to attach to an externally managed Chrome, userDataDir. Set profiles.main.cdpPort to move main off OpenClaw's 18800.",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "cdpPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "cdpUrl": {
+              "type": "string"
+            },
+            "userDataDir": {
+              "type": "string"
+            }
+          }
+        }
       }
     }
   }

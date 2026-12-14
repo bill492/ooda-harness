@@ -105,8 +105,8 @@ async function createDaemonFixture(
 }
 
 test("tool whisperer filters to authorized hidden non-pinned tools, escapes closing tag, injects after user message, and dedupes repeat turns", async (t) => {
-  assert.equal(OODA_PLUGIN_API_MINOR, 9);
-  assert.equal(SDK_MINOR_VERSION, 9);
+  assert.ok(OODA_PLUGIN_API_MINOR >= 9);
+  assert.equal(SDK_MINOR_VERSION, OODA_PLUGIN_API_MINOR);
 
   const wireRequests: WireRequest[] = [];
   const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));

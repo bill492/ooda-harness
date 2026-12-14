@@ -6,14 +6,15 @@ import { parseEnv } from "node:util";
 import { Type, type TLiteral, type TSchema, type TUnion } from "typebox";
 import { Check } from "typebox/value";
 import type { KnownProvider } from "@earendil-works/pi-ai";
-import type { TurnLane } from "@unblocklabs/ooda-sdk";
+import { getBuiltinModel, type BuiltinProvider } from "@earendil-works/pi-ai/providers/all";
+import type { ConversationRecord, TurnLane } from "@unblocklabs/ooda-sdk";
 import {
   cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies,
   type CodemodeConfig, type FallbackTarget, type OodaConfig, type Principal, type SubagentProfileConfig, type ThinkingLevel,
 } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
 import { defaultChildEnvStrip } from "./tools/shell.ts";
-import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
+import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle, rawPrincipal, type IdentitySnapshot } from "./identities.ts";
 import { validateToolPolicyConfig } from "./tool-policy.ts";
 
 export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
@@ -480,6 +481,8 @@ const reloadableSchemas = {
     workspaceId: Type.Optional(nonempty), profileId: Type.Optional(nonempty),
     requireSignature: Type.Optional(Type.Boolean()), required: Type.Optional(Type.Boolean()) }, { additionalProperties: false })),
   identities: Type.Optional(Type.Object({ files: Type.Optional(Type.Array(nonempty, { maxItems: 2 })), owner: Type.Optional(strings) }, { additionalProperties: false })),
+  ownerDelivery: Type.Optional(Type.Object({ medium: nonempty, channelId: nonempty, accountId: Type.Optional(nonempty),
+    threadId: Type.Optional(nonempty) }, { additionalProperties: false })),
   ...controlPolicySchemas,
   config: Type.Object({
     hotReload: Type.Boolean(),
@@ -842,6 +845,13 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
     if (value === undefined && Type.IsOptional(schema)) continue;
     if (!Check(schema, value)) throw new Error(`Invalid ooda config section: ${section}`);
   }
+  // Only an authored runtime.provider can conflict with a `<provider>/<model>` ref; the default one yields to it.
+  Object.assign(cfg.runtime, normalizePiModelRef(cfg, runtime && Object.hasOwn(runtime, "provider") ? cfg.runtime.provider : undefined, cfg.runtime.model));
+  for (const profile of Object.values(cfg.subagents.profiles)) {
+    if (profile.model && (profile.runner ?? cfg.subagents.defaultBackend ?? cfg.runtime.backend) === "pi") {
+      Object.assign(profile, normalizePiModelRef(cfg, profile.provider, profile.model));
+    }
+  }
   validateConfig(cfg);
   for (const [index, { match }] of (cfg.prompt.modelStyles ?? []).entries()) {
     try {
@@ -899,8 +909,28 @@ const builtinPiProviders: ReadonlySet<string> = new Set([
 ] satisfies KnownProvider[]);
 
 /**
+ * Splits an OpenClaw-style `<provider>/<model>` Pi ref. With an explicit provider only its own redundant prefix is
+ * stripped, so a proxy's vendor IDs (OpenRouter's `anthropic/...`, catalogued or not) stay intact. Without one, the
+ * prefix is a provider when it names a configured or built-in Pi provider. Either way a ref that is itself a model of
+ * the given (else runtime) provider, such as `openrouter/auto`, stays whole.
+ */
+export function normalizePiModelRef(cfg: Pick<OodaConfig, "runtime">, provider: string | undefined, model: string): { provider?: string; model: string } {
+  const providers = cfg.runtime.providers ?? {};
+  const slash = model.indexOf("/");
+  const prefix = model.slice(0, slash);
+  const target = provider ?? cfg.runtime.provider;
+  const split = slash > 0 && slash < model.length - 1 && (provider === undefined
+    ? Object.hasOwn(providers, prefix) || builtinPiProviders.has(prefix) : prefix === provider);
+  const whole = split && (Object.hasOwn(providers, target) ? providers[target].models.some(({ id }) => id === model)
+    : getBuiltinModel(target as BuiltinProvider, model as never) !== undefined);
+  if (!split || whole) return provider === undefined ? { model } : { provider, model };
+  return { provider: prefix, model: model.slice(slash + 1) };
+}
+
+/**
  * Validate fallback routes beyond their schema: strings must be non-blank and a Pi target must name a provider
  * the runtime can resolve (configured in `runtime.providers`, the runtime primary, or a pi-ai built-in).
+ * A Pi target's redundant `<provider>/` model prefix is stripped in place.
  */
 export function validateFallbackTargets(cfg: Pick<OodaConfig, "runtime">, targets: readonly FallbackTarget[] | undefined, field: string): void {
   if (targets === undefined) return;
@@ -917,6 +947,7 @@ export function validateFallbackTargets(cfg: Pick<OodaConfig, "runtime">, target
       && !builtinPiProviders.has(provider)) {
       throw new Error(`${where}.provider references unknown Pi provider "${provider}"`);
     }
+    target.model = normalizePiModelRef(cfg, provider, target.model).model;
   }
 }
 
@@ -1009,6 +1040,28 @@ export function classifyPrincipal(cfg: OodaConfig, principal: Principal): "denie
 
 export function isAdminPrincipal(cfg: OodaConfig, principal: Principal): boolean {
   return classifyPrincipal(cfg, principal) === "admin";
+}
+
+/**
+ * A medium-verified sender who is the owner: `identities.owner` when configured, otherwise a permissions
+ * admin. Never inferred from an unverified claim or a conversation's peer ID.
+ */
+export function isVerifiedOwner(cfg: OodaConfig, identities: Pick<IdentitySnapshot, "enrichPrincipal">, principal: Principal): boolean {
+  if (principal.senderVerified !== true) return false;
+  const enriched = identities.enrichPrincipal(rawPrincipal(principal));
+  return cfg.identities?.owner?.length
+    ? enriched.personId === "_owner" || matchesPrincipalList(cfg.identities.owner, enriched)
+    : isAdminPrincipal(cfg, enriched);
+}
+
+/** The newest verified owner DM on a usable medium; its verified event must belong to that DM (not a sessions_send). */
+export function findOwnerDirectConversation(verified: Array<{ conversation: ConversationRecord; principal: Principal }>,
+  isOwner: (principal: Principal) => boolean, hasMedium: (medium: string) => boolean): ConversationRecord | undefined {
+  return verified.find(({ conversation, principal }) => conversation.nativeChannelId && hasMedium(conversation.medium)
+    && principal.medium === conversation.medium
+    && ((principal.channelId != null && principal.channelId === conversation.nativeChannelId)
+      || (conversation.nativePeerId != null && principal.userId === conversation.nativePeerId))
+    && isOwner(principal))?.conversation;
 }
 
 export function findSubagentProfile(cfg: Pick<OodaConfig, "subagents">, name: string): SubagentProfileConfig | undefined {

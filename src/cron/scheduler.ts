@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { MediumDeliveryTarget, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { Cron } from "croner";
-import { canRunCommandCron, validateFallbackTargets } from "../config.ts";
+import { canRunCommandCron, normalizePiModelRef, validateFallbackTargets } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import type { HarnessEventBus } from "../core/events.ts";
@@ -418,6 +418,11 @@ export class CronScheduler {
       createdAt: previous?.createdAt ?? now, updatedAt: now, lastRunAt: previous?.lastRunAt ?? null,
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
     };
+    // Only a supplied route field (including a `null` clear) normalizes a Pi model ref; unrelated patches leave it as stored.
+    if (job.model && [input.model, input.provider, input.runner].some((value) => value !== undefined)
+      && (job.runner ?? this.cfg.runtime.backend) === "pi") {
+      Object.assign(job, normalizePiModelRef(this.cfg, job.provider ?? undefined, job.model));
+    }
     if (!cronDeliveryModes.includes(job.deliveryMode)) throw new Error("Invalid cron deliveryMode");
     if (objectiveMode !== undefined && !(cronObjectiveModes as readonly string[]).includes(objectiveMode)) {
       throw new Error("Invalid cron objectiveMode");

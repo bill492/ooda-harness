@@ -3,7 +3,8 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { daemonHealthCheck, doctorReport } from "../src/cli/checks.ts";
+import { daemonHealthCheck, doctorReport, ownerDeliveryCheck } from "../src/cli/checks.ts";
+import { StateDb } from "../src/store/db.ts";
 
 const runnerPlugins = (claude: string, codex: string, enabled = true) => [
   { id: "ooda-runner-claude", package: "@unblocklabs/ooda-runner-claude", enabled, config: { command: claude } },
@@ -116,6 +117,37 @@ test("a hung login probe warns after the configured timeout, and a 0 timeout ski
     ["warn", "Could not check the claude-cli login: `auth status` timed out after 300 ms"]);
   check = await doctor({ backend: "claude-cli" }, runnerPlugins(hung, hung), 0);
   assert.equal(check("claude-cli-auth"), undefined);
+});
+
+test("doctor warns when owner alerts have neither an ownerDelivery target nor a verified owner DM", async (t) => {
+  const { dir } = await home(t);
+  const configPath = join(dir, "ooda.json");
+  const ownerCheck = async (extra: Record<string, unknown> = {}) => {
+    await writeFile(configPath, JSON.stringify({ agent: { workspace: dir, stateDir: dir }, api: { socketPath: join(dir, "ooda.sock") },
+      permissions: { admin: ["U-owner"] }, ...extra }));
+    return (await doctorReport(configPath, true)).checks.find(({ id }) => id === "owner-delivery");
+  };
+  assert.match((await ownerCheck())?.detail ?? "", /state DB is missing or unreadable/, "no database yet");
+  const db = new StateDb(join(dir, "ooda.db"));
+  const dm = { medium: "slack", channelId: "D1", chatType: "direct", senderVerified: true } as const;
+  db.commitIngress({ eventKey: "guest", sessionKey: "dm-guest", prompt: "hi", principal: { ...dm, userId: "U-guest" } });
+  db.close();
+  assert.match((await ownerCheck())?.detail ?? "", /no verified owner DM/, "a verified DM from someone else is not the owner's");
+  assert.deepEqual(await ownerCheck({ ownerDelivery: { medium: "slack", channelId: "C-alerts" } }),
+    { id: "owner-delivery", status: "pass", detail: "ownerDelivery: slack C-alerts (medium not checked: daemon not reachable)" });
+  const owned = new StateDb(join(dir, "ooda.db"));
+  owned.commitIngress({ eventKey: "owner", sessionKey: "dm-owner", prompt: "hi", principal: { ...dm, channelId: "D2", userId: "U-owner" } });
+  owned.close();
+  assert.deepEqual(await ownerCheck(), { id: "owner-delivery", status: "pass", detail: "Verified owner DM on slack" });
+});
+
+test("doctor warns when ownerDelivery names a medium the running daemon has not registered", () => {
+  const target = { medium: "slak", channelId: "D1" };
+  const check = ownerDeliveryCheck(target, "slack", ["slack"]);
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /"slak" is not registered with the daemon; owner alerts fall back to the verified owner DM on slack/);
+  assert.match(ownerDeliveryCheck(target, undefined, []).detail, /unknown owner DM \(state DB missing or unreadable\)/);
+  assert.equal(ownerDeliveryCheck({ ...target, medium: "slack" }, null, ["slack"]).status, "pass");
 });
 
 test("daemon-health names every failed plugin, open incident, degraded component and unknown delivery", () => {

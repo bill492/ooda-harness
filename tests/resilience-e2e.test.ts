@@ -97,6 +97,8 @@ class Harness {
   ambiguousDeliver: ((text: string) => boolean) | undefined;
   /** Also register a real plugin medium literally named `owner-dm`. */
   ownerDmMedium = false;
+  /** Channel aliases the fixture medium's `previewDelivery` resolves (e.g. `#shared` → `C-shared`). */
+  readonly aliases = new Map<string, string>();
   readonly ownerDmDeliveries: Delivery[] = [];
   private callSeq = 0;
   private readonly waiters: { kind: "turn" | "delivery"; match: (value: never) => boolean; resolve: (value: never) => void }[] = [];
@@ -157,6 +159,7 @@ class Harness {
       get supportsIdempotentDelivery() { return harness.idempotentDelivery; },
       async start() {},
       async stop() {},
+      async previewDelivery(target) { return { ...target, channelId: harness.aliases.get(target.channelId) ?? target.channelId }; },
       async deliver(target, text, opts) {
         const delivery = { target: { channelId: target.channelId, threadId: target.threadId ?? null }, text, operationId: opts?.operationId };
         harness.deliveries.push(delivery);
@@ -1201,6 +1204,36 @@ test("the delivery outbox resends only on an idempotent medium and routes owner 
   assert.deepEqual(harness.ownerDmDeliveries.map(({ text }) => text), ["to the plugin"]);
 });
 
+test("owner alerts go to a configured ownerDelivery target on a node with no owner DM yet, and to the verified DM once it is unset", async (t) => {
+  const f = await fixture(t, { configure: (cfg) => { cfg.ownerDelivery = { medium: MEDIUM, channelId: "C-alerts", threadId: "9.1" }; } });
+  const { harness } = f;
+  const db = () => f.daemon.db;
+  const { sessionId } = db().ensureSession({ sessionKey: "health:test", lane: "heartbeat", principal: { medium: "heartbeat", chatType: "internal" } });
+  const alert = async (operationId: string) => {
+    db().enqueuePendingDelivery({ operationId, sessionId, medium: "owner-dm", target: { channelId: "owner" },
+      payload: { kind: "health_alert", text: operationId }, now: Date.now() });
+    await f.daemon.processDueDeliveries();
+    return { state: db().getPendingDelivery(operationId)?.state, to: harness.deliveries.find(({ text }) => text === operationId)?.target };
+  };
+
+  // A freshly migrated node: nobody has DMed it, yet the alert lands instead of retrying owner_unreachable.
+  assert.deepEqual(await alert("alert:fresh"), { state: "delivered", to: { channelId: "C-alerts", threadId: "9.1" } });
+  // The configured target wins over a verified owner DM.
+  await f.userTurn(owner, "Hi");
+  assert.deepEqual((await alert("alert:configured")).to, { channelId: "C-alerts", threadId: "9.1" });
+  // A target on an unregistered medium, or none at all after a hot reload, falls back to the verified owner DM.
+  const reload = async () => {
+    await writeFile(join(f.root, "ooda.json"), JSON.stringify(f.cfg));
+    assert.deepEqual((await f.daemon.reloadConfig()).restartRequired, []);
+  };
+  f.cfg.ownerDelivery = { medium: "not-loaded", channelId: "C-alerts" };
+  await reload();
+  assert.deepEqual(await alert("alert:unregistered"), { state: "delivered", to: { channelId: "D-owner", threadId: null } });
+  delete f.cfg.ownerDelivery;
+  await reload();
+  assert.deepEqual((await alert("alert:dm")).to, { channelId: "D-owner", threadId: null });
+});
+
 test("a database left by v0.0.22 with in-flight rows of every kind opens cleanly and is settled without replaying risk", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
     cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 0, maxAgeSec: 0 };
@@ -1303,6 +1336,47 @@ test("a cron job's session key is identical before and after an MCP namespace de
   await f.daemon.cron.runNow(job.id);
   assert.equal(lastCron().sessionKey, key, "nor does its recovery with new tools");
   assert.ok(lastCron().recentTexts.filter((text) => text.startsWith("CRON")).length >= 2, "the job's history survives the flap");
+});
+
+test("a cron announcement is skipped when its turn already posted to that exact destination, never for another one", async (t) => {
+  const f = await fixture(t);
+  const { harness } = f;
+  let sendTo: { channelId: string; threadId?: string } | undefined;
+  // What a medium's `message` tool does: post, then commit an outbound intent under the turn's session and run.
+  harness.handlers.push(async (req) => {
+    if (req.lane !== "cron") return;
+    if (sendTo) {
+      const posted = { target: { channelId: sendTo.channelId, threadId: sendTo.threadId ?? null }, text: `sent ${req.runId}` };
+      harness.deliveries.push(posted);
+      harness.api.host.recordOutboundIntent({ operationId: `message:${req.runId}`, sessionId: req.sessionId, runId: req.runId,
+        medium: MEDIUM, target: sendTo, status: "committed", platformReceipt: { action: "send", messageId: `m-${req.runId}` } });
+    }
+    return "Digest summary";
+  });
+  harness.aliases.set("#shared", "C-shared");
+  const job = f.daemon.cron.upsertJob({ name: "digest", scheduleKind: "every", scheduleExpr: "86400", payloadKind: "agentTurn",
+    payloadText: "Digest", deliveryMode: "announce", deliveryMedium: MEDIUM, deliveryChannel: "C-shared",
+    creatorPrincipal: { principal: { medium: "cli", chatType: "direct" }, lane: "cli" } });
+  const announced = () => harness.deliveries.filter(({ text }) => text === "Digest summary").map(({ target }) => target);
+
+  sendTo = { channelId: "C-shared" };
+  assert.equal((await f.daemon.cron.runNow(job.id)).status, "ok");
+  assert.deepEqual(announced(), [], "the turn's own post is the announcement");
+
+  // Same channel, different thread / different channel: the summary still goes to the job's destination.
+  for (const other of [{ channelId: "C-shared", threadId: "1.5" }, { channelId: "C-other" }]) {
+    sendTo = other;
+    await f.daemon.cron.runNow(job.id);
+  }
+  sendTo = undefined;
+  await f.daemon.cron.runNow(job.id);
+  assert.deepEqual(announced(), Array.from({ length: 3 }, () => ({ channelId: "C-shared", threadId: null })));
+
+  // An aliased destination is compared after the medium resolves it.
+  f.daemon.cron.upsertJob({ id: job.id, deliveryChannel: "#shared" });
+  sendTo = { channelId: "C-shared" };
+  assert.equal((await f.daemon.cron.runNow(job.id)).status, "ok");
+  assert.equal(announced().length, 3);
 });
 
 // ---------------------------------------------------------------------------

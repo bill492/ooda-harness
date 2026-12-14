@@ -1,13 +1,15 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { findUnknownConfigKeys, getPackageVersion, stateDbPath } from "../config.ts";
+import { findOwnerDirectConversation, findUnknownConfigKeys, getPackageVersion, isVerifiedOwner, stateDbPath } from "../config.ts";
 import { loadAuthoritySnapshot } from "../control-bundle.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "./authored.ts";
 import { errorMessage } from "../core/errors.ts";
 import { heartbeatInstructions, readCronJobs, validateCronPolicyReferences } from "../cron/read.ts";
 import { inspectPlugin } from "../plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
+import { inspectReadOnly, listVerifiedDirectConversations } from "../store/records.ts";
+import type { IdentitySnapshot } from "../identities.ts";
 import type { OodaConfig, PluginConfig } from "../types.ts";
 import { ToolPolicyResolver } from "../tool-policy.ts";
 import { checkBin, daemonStatus, serviceFor, type DaemonStatus } from "./host.ts";
@@ -42,6 +44,26 @@ function checkService(config: OodaConfig, configPath: string): Check {
 }
 
 /** Live degradation a reachable daemon reports: failed plugins, open incidents, degraded components, unknown deliveries. */
+/**
+ * Where owner alerts land. `ownerDm`: the verified owner DM's medium, null for none, undefined when the state DB could
+ * not be read. `mediums`: the running daemon's registered mediums (undefined when it is not reachable).
+ */
+export function ownerDeliveryCheck(target: OodaConfig["ownerDelivery"], ownerDm: string | null | undefined,
+  mediums: string[] | undefined): Check {
+  const id = "owner-delivery";
+  const fix = 'Set "ownerDelivery": { "medium": "<medium>", "channelId": "<owner DM channel>" } in ooda.json, or DM the agent once as the owner';
+  const dm = ownerDm ? `the verified owner DM on ${ownerDm}` : ownerDm === null ? "no verified owner DM" : "an unknown owner DM (state DB missing or unreadable)";
+  if (target && mediums && !mediums.includes(target.medium)) {
+    return { id, status: "warn", fix: `Set ownerDelivery.medium to one of: ${mediums.join(", ") || "(none registered)"}`,
+      detail: `ownerDelivery.medium "${target.medium}" is not registered with the daemon; owner alerts fall back to ${dm}` };
+  }
+  if (target) return { id, status: "pass", detail: `ownerDelivery: ${target.medium} ${target.channelId}${mediums ? "" : " (medium not checked: daemon not reachable)"}` };
+  if (ownerDm) return { id, status: "pass", detail: `Verified owner DM on ${ownerDm}` };
+  return { id, status: "warn", fix, detail: ownerDm === null
+    ? "No ownerDelivery target and no verified owner DM: health alerts and owner notices fail with owner_unreachable"
+    : "No ownerDelivery target, and the owner DM could not be checked: the state DB is missing or unreadable" };
+}
+
 export function daemonHealthCheck(live: DaemonStatus): Check {
   const incidents = live.healthIncidents ?? [];
   const issues = [
@@ -165,9 +187,11 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       ?? checkBin("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
   };
   if (config) {
+    let identities: IdentitySnapshot | undefined;
     try {
       const authority = loadAuthoritySnapshot(config, configPath);
-      const { identities, bundle } = authority;
+      const { bundle } = authority;
+      identities = authority.identities;
       config = authority.config;
       const catalog = await inspectToolCatalog(config, preflight).catch(() => inspectToolCatalog(authority.config, true));
       const resolver = new ToolPolicyResolver(config, identities, () => catalog.tools);
@@ -221,6 +245,16 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       try { validateCronPolicyReferences(config, readCronJobs(dbPath, { inspect: true })); }
       catch (err) { checks.push({ id: "cron-tool-policy", status: "fail", detail: errorMessage(err) }); }
     }
+    // Health alerts and owner notices go to a registered `ownerDelivery` medium, else to a verified owner DM.
+    let ownerDm: string | null | undefined; // undefined: the state DB is missing or unreadable
+    if (identities && inspectCronPolicies) {
+      const live = config;
+      try {
+        ownerDm = inspectReadOnly(dbPath, (db) => findOwnerDirectConversation(listVerifiedDirectConversations(db),
+          (principal) => isVerifiedOwner(live, identities, principal), () => true)?.medium) ?? null;
+      } catch { /* Unknown; the sqlite check reports why. */ }
+    }
+    let liveMediums: string[] | undefined;
     if (!preflight) {
       checks.push(checkService(config, configPath));
       let detail = "Daemon not reachable";
@@ -228,6 +262,7 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       try {
         const live = await daemonStatus(config);
         if (live) {
+          if (Array.isArray(live.mediums)) liveMediums = live.mediums.filter((medium) => typeof medium === "string");
           const installed = getPackageVersion();
           status = live.version === installed ? "pass" : "warn";
           detail = `Daemon ${live.version ?? "(unknown)"}; CLI ${installed}`;
@@ -238,6 +273,7 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       for (const check of [runnerAuthCheck(config, plugins, "claude-cli", binaries.claude, authTimeoutMs),
         runnerAuthCheck(config, plugins, "codex-cli", binaries.codex, authTimeoutMs)]) if (check) checks.push(check);
     }
+    if (identities) checks.push(ownerDeliveryCheck(config.ownerDelivery, ownerDm, liveMediums));
   }
   if (!preflight) {
     const missing = Object.entries(binaries).filter(([, binary]) => !binary).map(([name]) => name);

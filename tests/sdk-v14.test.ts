@@ -372,3 +372,34 @@ test("plugin RPC blocks quiesce while active and receives shutdown abort before 
   assert.equal(busy.body.activeRpcs, 1);
   assert.deepEqual(finished, { status: 200, body: { ok: true, result: "observed shutdown abort" } });
 });
+
+test("plugin host resolves one configured provider key by name or matching origin only", async (t) => {
+  const root = await workspace(t);
+  const cfg = defaultConfig();
+  Object.assign(cfg.agent, { workspace: root, stateDir: join(root, "state"), skillsDirs: [join(root, "skills")] });
+  Object.assign(cfg.api, { port: 0, token: "rpc-test-token", socketPath: join(root, "ooda.sock") });
+  cfg.cron.heartbeat.enabled = false;
+  const entry = (baseUrl: string, apiKey?: string) => ({ baseUrl, api: "openai-responses" as const, models: [], ...(apiKey !== undefined && { apiKey }) });
+  cfg.runtime.providers = {
+    lb: entry("https://LB.example.com:443/backend-api/codex", "lb-key"), mirror: entry("https://lb.example.com/v1", "lb-key"),
+    a: entry("http://127.0.0.1:2455/v1", "key-a"), b: entry("http://127.0.0.1:2455/other", "key-b"), open: entry("http://localhost:8080"),
+  };
+  const fixture = await plugin(root, "creds", "export default { register({ host }) { globalThis.__credsHost = host; } };", {});
+  cfg.plugins = [fixture.config];
+  const daemon = new OodaDaemon(cfg);
+  t.after(async () => { await daemon.stop(); delete (globalThis as { __credsHost?: unknown }).__credsHost; });
+  await daemon.start();
+  const host = (globalThis as { __credsHost?: { resolveProviderCredential?: (o: object) => string | undefined } }).__credsHost!;
+  assert.equal(typeof host.resolveProviderCredential, "function");
+  const resolve = (options: { provider?: string; baseUrl?: string }) => host.resolveProviderCredential!(options);
+  assert.equal(resolve({ provider: "lb" }), "lb-key");
+  assert.equal(resolve({ baseUrl: "https://lb.example.com/some/other/path" }), "lb-key"); // same origin, shared key
+  assert.equal(resolve({ provider: "lb", baseUrl: "https://lb.example.com:443/x" }), "lb-key");
+  for (const options of [
+    { baseUrl: "https://lb.example.com:8443/backend-api/codex" }, { baseUrl: "http://lb.example.com/backend-api/codex" },
+    { provider: "lb", baseUrl: "https://evil.example.com/backend-api/codex" }, { provider: "lb", baseUrl: "not a url" },
+    { provider: "missing" }, { provider: "toString" }, { provider: "open" }, { baseUrl: "http://127.0.0.1:2455/" }, {},
+  ]) assert.equal(resolve(options), undefined, JSON.stringify(options));
+  Object.assign(daemon.cfg, { runtime: { ...daemon.cfg.runtime, providers: { lb: entry("https://lb.example.com", "rotated") } } });
+  assert.equal(resolve({ provider: "lb" }), "rotated"); // live config, as after a reload
+});

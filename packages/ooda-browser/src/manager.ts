@@ -125,6 +125,7 @@ interface BrowserProfile {
 }
 
 const mainPort = 18800;
+export const legacyProfileAlias = "openclaw";
 
 function resolveProfiles(cfg: BrowserConfig): Map<string, BrowserProfile> {
   const names = [...new Set(["main", cfg.defaultProfile, ...Object.keys(cfg.profiles).sort()])];
@@ -581,8 +582,9 @@ export class BrowserManager {
   }
 
   private profile(name = this.cfg.defaultProfile): BrowserProfile {
-    const profile = this.configured.get(name);
-    if (!profile) throw new Error(`Unknown browser profile: ${name}`);
+    // OpenClaw's default profile name; an alias unless an operator configured it explicitly.
+    const profile = this.configured.get(name === legacyProfileAlias && !this.configured.has(name) ? this.cfg.defaultProfile : name);
+    if (!profile) throw new Error(`Unknown browser profile: ${name} (configured: ${[...this.configured.keys()].join(", ")})`);
     return profile;
   }
 

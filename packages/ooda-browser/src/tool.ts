@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { JSHandle, Page } from "playwright-core";
 import { abortReason, errorMessage, isRecord, raceAbort, textResult, type JsonSchemaObject, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { BrowserManager, BrowserTab, ScreenshotFormat } from "./manager.ts";
-import { dialogPending, readTabConsole } from "./manager.ts";
+import { dialogPending, legacyProfileAlias, readTabConsole } from "./manager.ts";
 
 const actions = ["status", "start", "stop", "profiles", "tabs", "open", "focus", "close", "navigate",
   "snapshot", "screenshot", "console", "text", "pdf", "act", "dialog", "downloads"] as const;
@@ -77,6 +77,11 @@ function requestArray(value: unknown): Record<string, unknown>[] {
 }
 
 export function createBrowserTool(manager: BrowserManager): OodaTool {
+  // Profiles are fixed for the manager's lifetime, so the schema can enumerate them once.
+  const profiles = manager.profiles();
+  const names = profiles.map(({ name }) => name);
+  const fallback = profiles.find((profile) => profile.default)!.name;
+  const aliased = !names.includes(legacyProfileAlias);
   return {
     name: "browser",
     label: "Browser",
@@ -86,7 +91,11 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
       required: ["action"],
       properties: {
         action: { type: "string", enum: [...actions] },
-        profile: { type: "string" },
+        profile: {
+          type: "string",
+          enum: aliased ? [...names, legacyProfileAlias] : names,
+          description: `Browser profile (default: ${fallback}).${aliased ? ` "${legacyProfileAlias}" is a legacy alias for ${fallback}.` : ""}`,
+        },
         targetId: { type: "string" },
         url: { type: "string" },
         targetUrl: { type: "string" },

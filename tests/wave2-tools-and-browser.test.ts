@@ -1096,6 +1096,7 @@ test("ooda-browser in-flight clickCoords and unscoped press honor abort and neve
     actionTimeoutMs: 10_000,
     screenshotFormat: "png" as const,
     screenshotQuality: 80,
+    profiles: () => [{ name: "main", default: true }],
     async withTab(_owner: string, _name: string | undefined, _id: string | undefined, signal: AbortSignal | undefined, run: (tab: typeof fakeTab, sig: AbortSignal) => Promise<unknown>) {
       const sig = signal ?? new AbortController().signal;
       return run(fakeTab, sig);
@@ -1218,6 +1219,7 @@ test("ooda-browser stops selector click and press when document revision changes
       actionTimeoutMs: 10_000,
       screenshotFormat: "png" as const,
       screenshotQuality: 80,
+      profiles: () => [{ name: "main", default: true }],
       async withTabBatch(
         _owner: string,
         _name: string | undefined,
@@ -1318,6 +1320,7 @@ test("ooda-browser cancels pre-input click trial, press focus, and evaluate fall
     actionTimeoutMs: 10_000,
     screenshotFormat: "png" as const,
     screenshotQuality: 80,
+    profiles: () => [{ name: "main", default: true }],
     async withTabBatch(
       _owner: string, _name: string | undefined, _id: string | undefined, _refs: readonly string[],
       signal: AbortSignal | undefined,
@@ -1379,6 +1382,7 @@ test("ooda-browser enforces step deadline and revision abort through evaluate ha
     actionTimeoutMs: 10_000,
     screenshotFormat: "png" as const,
     screenshotQuality: 80,
+    profiles: () => [{ name: "main", default: true }],
     async withTabBatch(
       _owner: string, _name: string | undefined, _id: string | undefined, _refs: readonly string[],
       signal: AbortSignal | undefined,

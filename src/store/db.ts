@@ -22,7 +22,7 @@ import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
 import * as resilience from "./resilience.ts";
 import * as signals from "./signals.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapConversation, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, listVerifiedDirectConversations, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
@@ -548,27 +548,7 @@ export class StateDb {
    * Routable direct conversations paired with the attested principal of their latest medium-verified user
    * event. Unverified DMs are omitted; callers must never fabricate `senderVerified`.
    */
-  listVerifiedDirectConversations(): Array<{ conversation: ReturnType<typeof mapConversation>; principal: Principal }> {
-    const rows = this.db.prepare(`SELECT c.*, (
-        SELECT json_extract(e.payload_json, '$.principal') FROM events e JOIN sessions s ON s.session_id = e.session_id
-        WHERE s.conversation_id = c.conversation_id AND e.kind = 'user'
-          AND json_extract(e.payload_json, '$.principal.senderVerified') = 1
-        ORDER BY e.observed_at DESC, e.seq DESC LIMIT 1
-      ) AS verified_principal_json
-      FROM conversations c
-      WHERE c.chat_type = 'direct' AND c.native_channel_id IS NOT NULL
-      ORDER BY c.updated_at DESC, c.conversation_id`).all();
-    const verified: Array<{ conversation: ReturnType<typeof mapConversation>; principal: Principal }> = [];
-    for (const row of rows) {
-      if (typeof row.verified_principal_json !== "string") continue;
-      let principal: Principal;
-      try { principal = JSON.parse(row.verified_principal_json) as Principal; }
-      catch { continue; }
-      if (principal?.senderVerified !== true) continue;
-      verified.push({ conversation: mapConversation(row), principal });
-    }
-    return verified;
-  }
+  listVerifiedDirectConversations() { return listVerifiedDirectConversations(this.db); }
   listSessions(limit = 50, medium?: string) { return listSessions(this.db, { limit, medium }); }
   countSessions(): number { return Number(this.db.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count); }
 

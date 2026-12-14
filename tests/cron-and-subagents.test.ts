@@ -2078,3 +2078,84 @@ test("work that lands during a heartbeat turn is not skipped on the next tick", 
   assert.equal((await fire()).status, "skipped");
   assert.equal(f.requests.length, 2);
 });
+
+test("config load splits OpenClaw-style Pi model refs and keeps vendor IDs under an explicit provider intact", async (t) => {
+  const f = await fixture(t);
+  const configPath = join(f.cfg.agent.workspace, "ooda.json");
+  const load = (runtime: Record<string, unknown>, profiles: Record<string, unknown> = {}) => loadConfig(configPath,
+    { authored: JSON.stringify({ runtime: { backend: "pi", ...runtime }, subagents: { profiles } }) }).config;
+  const router = { baseUrl: "http://127.0.0.1:1/v1", api: "openai-completions", models: [{ id: "anthropic/claude-x" }] };
+  const loaded = load({ model: "codex-lb/gpt-6.2-sol", providers: { router },
+    fallbacks: [{ runner: "pi", provider: "codex-lb", model: "codex-lb/gpt-6.1-terra" }] }, {
+    redundant: { provider: "codex-lb", model: "codex-lb/gpt-6.1-terra" },
+    routed: { provider: "router", model: "anthropic/claude-x" },
+    auto: { provider: "openrouter", model: "openrouter/auto" },
+    vendor: { model: "liquid/d1.2-ultra" },
+    cli: { runner: "codex-cli", model: "codex-lb/gpt-6.2-sol" },
+  });
+  assert.deepEqual([loaded.runtime.provider, loaded.runtime.model], ["codex-lb", "gpt-6.2-sol"]);
+  assert.deepEqual(loaded.runtime.fallbacks, [{ runner: "pi", provider: "codex-lb", model: "gpt-6.1-terra" }]);
+  assert.deepEqual(loaded.subagents.profiles, {
+    redundant: { provider: "codex-lb", model: "gpt-6.1-terra" },
+    routed: { provider: "router", model: "anthropic/claude-x" },
+    auto: { provider: "openrouter", model: "openrouter/auto" },
+    vendor: { model: "liquid/d1.2-ultra" },
+    cli: { runner: "codex-cli", model: "codex-lb/gpt-6.2-sol" },
+  });
+  // An unset runtime.provider is the built-in default, not an authored conflict.
+  const { runtime } = load({ model: "openrouter/openrouter/auto" });
+  assert.deepEqual([runtime.provider, runtime.model], ["openrouter", "openrouter/auto"]);
+  // An explicit provider strips only its own prefix: an uncatalogued OpenRouter vendor ID still loads as-is.
+  const proxied = load({ provider: "openrouter", model: "anthropic/claude-opus-5-5" }, { routed: { provider: "router", model: "codex-lb/gpt-6.2-sol" } });
+  assert.deepEqual([proxied.runtime.provider, proxied.runtime.model], ["openrouter", "anthropic/claude-opus-5-5"]);
+  assert.deepEqual(proxied.subagents.profiles.routed, { provider: "router", model: "codex-lb/gpt-6.2-sol" });
+});
+
+test("cron upsert splits a Pi job's OpenClaw-style model ref, including when a route field is cleared", async (t) => {
+  const f = await fixture(t);
+  const agent = { scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn", payloadText: "Report" } as const;
+  const job = f.scheduler.upsertJob({ ...agent, runner: "pi", model: "codex-lb/gpt-6.2-sol" });
+  assert.deepEqual([job.provider, job.model], ["codex-lb", "gpt-6.2-sol"]);
+  assert.deepEqual([f.scheduler.getJob(job.id)?.provider, f.scheduler.getJob(job.id)?.model], ["codex-lb", "gpt-6.2-sol"]);
+  const redundant = f.scheduler.upsertJob({ ...agent, runner: "pi", provider: "codex-lb", model: "codex-lb/gpt-6.1-terra" });
+  assert.deepEqual([redundant.provider, redundant.model], ["codex-lb", "gpt-6.1-terra"]);
+  const auto = f.scheduler.upsertJob({ ...agent, runner: "pi", provider: "openrouter", model: "openrouter/auto" });
+  assert.deepEqual([auto.provider, auto.model], ["openrouter", "openrouter/auto"]);
+  const vendor = f.scheduler.upsertJob({ ...agent, runner: "pi", model: "liquid/d1.2-ultra" });
+  assert.deepEqual([vendor.provider, vendor.model], [undefined, "liquid/d1.2-ultra"]);
+  // The fixture backend is not Pi: its model string is the runner's own.
+  const cli = f.scheduler.upsertJob({ ...agent, model: "codex-lb/gpt-6.2-sol" });
+  assert.deepEqual([cli.provider, cli.model], [undefined, "codex-lb/gpt-6.2-sol"]);
+  const proxied = f.scheduler.upsertJob({ ...agent, runner: "pi", provider: "openrouter", model: "anthropic/claude-opus-5-5" });
+  assert.deepEqual([proxied.provider, proxied.model], ["openrouter", "anthropic/claude-opus-5-5"]);
+  // Clearing a CLI runner back to a Pi default backend is a route change too.
+  const codex = f.scheduler.upsertJob({ ...agent, runner: "codex-cli", model: "codex-lb/gpt-6.2-sol" });
+  assert.deepEqual([codex.provider, codex.model], [undefined, "codex-lb/gpt-6.2-sol"]);
+  f.cfg.runtime.backend = "pi";
+  const cleared = f.scheduler.upsertJob({ id: codex.id, runner: null });
+  assert.deepEqual([cleared.runner, cleared.provider, cleared.model], [null, "codex-lb", "gpt-6.2-sol"]);
+});
+
+test("a Pi subagent spawn splits an OpenClaw-style model ref and keeps a vendor ID under an explicit provider", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.engine.registerRunner({
+    id: "pi", capabilities: { supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: false, enforcesHarnessToolList: true,
+      supportsImages: false },
+    async runTurn(req) {
+      f.requests.push(req);
+      return { runId: req.runId, sessionId: req.sessionId, runner: "pi", model: req.model ?? "", durationMs: 0, text: "done" };
+    },
+    async steer() { return false; }, async abort() { return true; }, async dispose() {},
+  });
+  const spawn = (model: string, provider?: string) => f.subagents.spawn({ parentSessionId: f.parent.sessionId,
+    principal: f.ctx.principal, task: "Check", backend: "pi", model, ...(provider && { provider }) });
+  const child = spawn("codex-lb/gpt-6.2-sol");
+  await waitForChild(f.subagents, child.runId);
+  assert.deepEqual([f.requests[0].provider, f.requests[0].model], ["codex-lb", "gpt-6.2-sol"]);
+  const continuation = f.subagents.parentTurnOptions(child.childSessionId);
+  assert.deepEqual([continuation?.provider, continuation?.model], ["codex-lb", "gpt-6.2-sol"]);
+  await waitForChild(f.subagents, spawn("liquid/d1.2-ultra").runId);
+  assert.equal(f.requests[1].model, "liquid/d1.2-ultra");
+  await waitForChild(f.subagents, spawn("anthropic/claude-opus-5-5", "openrouter").runId);
+  assert.deepEqual([f.requests[2].provider, f.requests[2].model], ["openrouter", "anthropic/claude-opus-5-5"]);
+});

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { BrowserManager, readTabConsole, type BrowserTab } from "../src/manager.ts";
 import { createBrowserTool } from "../src/tool.ts";
@@ -188,4 +189,54 @@ test("ooda-browser integration: default snapshot diff, split console/network rin
   assert.equal(receipt.results[0]?.url, undefined);
   assert.equal(receipt.results[1]?.url, undefined);
   assert.equal(receipt.results[1]?.value, "hello");
+});
+
+async function closedPort(): Promise<number> {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+async function profileFixture(t: { after: (fn: () => Promise<void>) => void }, cfg: Record<string, unknown>) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-browser-profiles-"));
+  const manager = new BrowserManager(cfg, path.join(dir, "browser.db"));
+  t.after(async () => {
+    await manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const tool = createBrowserTool(manager);
+  const status = async (profile: string) => {
+    const args = validateToolArguments(tool as never, { type: "toolCall", id: "c1", name: "browser", arguments: { action: "status", profile } });
+    const res = await tool.execute(args, makeCtx(dir));
+    return JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "") as { profile: string; cdpUrl: string };
+  };
+  return { manager, tool, status };
+}
+
+test("browser tool schema enumerates configured profiles and resolves the legacy openclaw alias to the default", async (t) => {
+  const port = await closedPort();
+  const { manager, tool, status } = await profileFixture(t, { profiles: { main: { cdpPort: port }, work: {} } });
+  const schema = (tool.parameters.properties as Record<string, { enum?: string[]; description?: string }>).profile;
+  assert.deepEqual(schema?.enum, ["main", "work", "openclaw"]);
+  assert.match(schema?.description ?? "", /default: main/);
+  // The pi runner validates arguments against this schema before execute.
+  assert.throws(() => validateToolArguments(tool as never, { type: "toolCall", id: "c0", name: "browser", arguments: { action: "status", profile: "nope" } }));
+  const aliased = await status("openclaw");
+  assert.equal(aliased.profile, "main");
+  assert.equal(aliased.cdpUrl, `http://127.0.0.1:${port}`);
+  assert.deepEqual(manager.profiles().map(({ name }) => name), ["main", "work"]);
+});
+
+test("an explicitly configured openclaw profile is used as-is and listed once", async (t) => {
+  const [mainPort, openclawPort] = [await closedPort(), await closedPort()];
+  const { manager, tool, status } = await profileFixture(t, {
+    profiles: { main: { cdpPort: mainPort }, openclaw: { cdpUrl: `http://127.0.0.1:${openclawPort}` } },
+  });
+  assert.deepEqual((tool.parameters.properties as Record<string, { enum?: string[] }>).profile?.enum, ["main", "openclaw"]);
+  assert.deepEqual(manager.profiles().map(({ name }) => name), ["main", "openclaw"]);
+  const explicit = await status("openclaw");
+  assert.equal(explicit.profile, "openclaw");
+  assert.equal(explicit.cdpUrl, `http://127.0.0.1:${openclawPort}`);
 });

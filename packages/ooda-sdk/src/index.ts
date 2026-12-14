@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 9;
+export const OODA_PLUGIN_API_MINOR = 10;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -1632,6 +1632,15 @@ export interface OodaHostContext {
   /** Signal Bus and world state (SDK 1.8, hosts >= v0.0.24). Absent when the host disables signals. */
   readonly signals?: OodaSignals;
 
+  /**
+   * Optional. Returns the single resolved API key of one configured `runtime.providers` entry, read from live config.
+   * Matches by `provider` name and/or by `baseUrl` origin (scheme, host, port; default ports normalized). When both
+   * are given the provider's configured origin must equal `baseUrl`'s. An origin-only lookup resolves only when every
+   * keyed provider at that origin shares one key. Returns undefined on no match, conflict, ambiguity, or empty key.
+   * The result is the configured plaintext key; `baseUrl` only selects the match, and the host does not control
+   * where the caller sends the key afterwards (SDK 1.10, hosts >= v0.0.53).
+   */
+  resolveProviderCredential?(options: { provider?: string; baseUrl?: string }): string | undefined;
 }
 
 /** @deprecated Use `OodaHostContext`. */

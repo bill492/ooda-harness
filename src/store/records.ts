@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import type { SQLOutputValue } from "node:sqlite";
-import type { CanonicalEvent, ConversationRecord, SessionRecord, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { CanonicalEvent, ConversationRecord, Principal, SessionRecord, TurnLane } from "@unblocklabs/ooda-sdk";
 
 export type Row = Record<string, SQLOutputValue>;
 
@@ -128,6 +128,29 @@ export function getSessionById(db: DatabaseSync, sessionId: string): SessionReco
 export function getSessionByKey(db: DatabaseSync, sessionKey: string): SessionRecord | null {
   const row = db.prepare("SELECT * FROM sessions WHERE session_key = ? AND status != 'archived'").get(sessionKey);
   return row ? mapSession(row) : null;
+}
+
+/** Direct conversations with a native channel, each with its latest medium-verified sender (newest first). */
+export function listVerifiedDirectConversations(db: DatabaseSync): Array<{ conversation: ConversationRecord; principal: Principal }> {
+  const rows = db.prepare(`SELECT c.*, (
+      SELECT json_extract(e.payload_json, '$.principal') FROM events e JOIN sessions s ON s.session_id = e.session_id
+      WHERE s.conversation_id = c.conversation_id AND e.kind = 'user'
+        AND json_extract(e.payload_json, '$.principal.senderVerified') = 1
+      ORDER BY e.observed_at DESC, e.seq DESC LIMIT 1
+    ) AS verified_principal_json
+    FROM conversations c
+    WHERE c.chat_type = 'direct' AND c.native_channel_id IS NOT NULL
+    ORDER BY c.updated_at DESC, c.conversation_id`).all();
+  const verified: Array<{ conversation: ConversationRecord; principal: Principal }> = [];
+  for (const row of rows) {
+    if (typeof row.verified_principal_json !== "string") continue;
+    let principal: Principal;
+    try { principal = JSON.parse(row.verified_principal_json) as Principal; }
+    catch { continue; }
+    if (principal?.senderVerified !== true) continue;
+    verified.push({ conversation: mapConversation(row), principal });
+  }
+  return verified;
 }
 
 export function getConversation(db: DatabaseSync, conversationId: string): ConversationRecord | null {
