@@ -40,8 +40,15 @@ export interface TypedRunnerFailure {
   retryAfterMs?: number;
   httpStatus?: number;
   code?: string;
+  /** True when an opaque CLI runner wrote the user prompt into its native session before rejecting admission. */
+  nativeSessionDirty?: boolean;
   message: string;
 }
+
+/** Failure kinds that may be reclassified to `connect` when an opaque CLI rejects admission before any assistant progress. */
+export const PRE_ASSISTANT_ADMISSION_FAILURES: ReadonlySet<RunnerFailureKind> = new Set<RunnerFailureKind>([
+  "auth_invalid", "billing", "rate_limit", "overload",
+]);
 
 export class OodaRunnerError extends Error {
   readonly failure: TypedRunnerFailure;

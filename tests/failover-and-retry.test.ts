@@ -745,3 +745,285 @@ test("R2 Astra P1 #5: an automatic replay never records human ingress a second t
   assert.deepEqual(outcomes.map(({ status }) => status), ["settled"]);
   assert.equal(recorded.mock.callCount(), 1, "the replay does not advance progress or clear a check-in again");
 });
+
+test("claude-cli pre-assistant auth_invalid fails over on turn 1 while post-output/tool errors preserve the opaque barrier", { timeout: 30_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-claude-failover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const makeScript = async (name: string, body: string) => {
+    const file = join(dir, name);
+    await writeFile(file, `#!/usr/bin/env node\nimport { createInterface } from 'node:readline';\n${body}`, { mode: 0o700 });
+    return file;
+  };
+  const backup = await provider(t, () => "pi fallback answer");
+
+  // 1) Turn 1 succeeds and persists a Claude native handle; Turn 2 (--resume) hits the real Claude CLI synthetic
+  //    error-tagged assistant envelope + result before any output: fails over to Pi, does not leak synthetic
+  //    error text, AND clears the dirty native handle so future Claude attempts never resume it.
+  const authFailCmd = await makeScript("claude-auth-fail.mjs", String.raw`
+    const resuming = process.argv.includes('--resume');
+    for await (const line of createInterface({ input: process.stdin })) {
+      const ev = JSON.parse(line);
+      if (ev.type === 'control_request') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: ev.request_id } }));
+      } else if (ev.type === 'user') {
+        if (!resuming) {
+          console.log(JSON.stringify({ type: 'result', is_error: false, subtype: 'success', result: 'claude turn 1' }));
+        } else {
+          console.log(JSON.stringify({ type: 'assistant', error: 'authentication_failed',
+            message: { role: 'assistant', content: [{ type: 'text', text: 'Failed to authenticate: OAuth session expired and could not be refreshed' }] } }));
+          console.log(JSON.stringify({ type: 'result', is_error: true, subtype: 'error_during_execution',
+            result: 'Failed to authenticate: OAuth session expired and could not be refreshed' }));
+        }
+        process.exit(0);
+      }
+    }
+  `);
+  const { db, engine, start } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "claude-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-claude", package: "@unblocklabs/ooda-runner-claude", config: { command: authFailCmd } });
+  });
+  await start();
+  const first = await engine.runTurn({ sessionKey: "claude:oauth:turn1", principal: owner, prompt: "Turn 1" });
+  assert.equal(first.text, "claude turn 1");
+  assert.ok(db.getBackendHandle(first.sessionId, "claude-cli")?.nativeHandleId, "turn 1 saved a native handle");
+  const deltas: string[] = [];
+  const res = await engine.runTurn({
+    sessionKey: "claude:oauth:turn1", principal: owner, prompt: "Turn 2",
+    onEvent: (ev) => { if (ev.type === "delta") deltas.push(ev.text); },
+  });
+  assert.equal(res.text, "pi fallback answer");
+  assert.equal(backup.requests.length, 1, "resumed turn failed over directly to Pi");
+  assert.equal(deltas.join("").includes("Failed to authenticate"), false, "synthetic auth error envelope is not streamed");
+  assert.equal(db.getBackendHandle(first.sessionId, "claude-cli"), null, "dirty resumed native handle is cleared");
+
+  // 2) Permission request (can_use_tool) before 429: keeps opaque barrier and blocks failover.
+  const permFailCmd = await makeScript("claude-perm-fail.mjs", String.raw`
+    for await (const line of createInterface({ input: process.stdin })) {
+      const ev = JSON.parse(line);
+      if (ev.type === 'control_request') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: ev.request_id } }));
+      } else if (ev.type === 'user') {
+        console.log(JSON.stringify({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: 'a.txt' } } }));
+      } else if (ev.type === 'control_response') {
+        console.log(JSON.stringify({ type: 'result', is_error: true, subtype: 'error_during_execution',
+          result: 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}' }));
+        process.exit(0);
+      }
+    }
+  `);
+  const backup2 = await provider(t, () => "should not run");
+  const { engine: engine2, start: start2 } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "claude-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup2.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-claude", package: "@unblocklabs/ooda-runner-claude", config: { command: permFailCmd } });
+  });
+  await start2();
+  const err2 = await engine2.runTurn({ sessionKey: "claude:perm-midturn", principal: owner, prompt: "Hello" })
+    .then(() => undefined, (err: unknown) => err);
+  assert.ok(err2 instanceof Error);
+  assert.equal(isEffectBarrierTripped(err2), true, "can_use_tool before 429 keeps the opaque effect barrier");
+  assert.equal(backup2.requests.length, 0);
+
+  // 3) Native tool_use (with no text) before 529: keeps opaque barrier and blocks failover.
+  const toolUseFailCmd = await makeScript("claude-tooluse-fail.mjs", String.raw`
+    for await (const line of createInterface({ input: process.stdin })) {
+      const ev = JSON.parse(line);
+      if (ev.type === 'control_request') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: ev.request_id } }));
+      } else if (ev.type === 'user') {
+        console.log(JSON.stringify({ type: 'assistant', message: { role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu-1', name: 'Bash', input: { command: 'echo hi' } }] } }));
+        console.log(JSON.stringify({ type: 'result', is_error: true, subtype: 'error_during_execution',
+          result: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}' }));
+        process.exit(0);
+      }
+    }
+  `);
+  const backup3 = await provider(t, () => "should not run");
+  const { engine: engine3, start: start3 } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "claude-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup3.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-claude", package: "@unblocklabs/ooda-runner-claude", config: { command: toolUseFailCmd } });
+  });
+  await start3();
+  const err3 = await engine3.runTurn({ sessionKey: "claude:tooluse-midturn", principal: owner, prompt: "Hello" })
+    .then(() => undefined, (err: unknown) => err);
+  assert.ok(err3 instanceof Error);
+  assert.equal(isEffectBarrierTripped(err3), true, "native tool_use before 529 keeps the opaque effect barrier");
+  assert.equal(backup3.requests.length, 0);
+});
+
+test("codex-cli pre-assistant unauthorized fails over on turn 1 while imageGeneration, commandExecution, and live steer preserve the opaque barrier", { timeout: 30_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-codex-failover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const makeScript = async (name: string, body: string) => {
+    const file = join(dir, name);
+    await writeFile(file, `#!/usr/bin/env node\nimport { createInterface } from 'node:readline';\n${body}`, { mode: 0o700 });
+    return file;
+  };
+
+  // 1) Pre-assistant unauthorized fails over on Turn #1 to Pi.
+  const unauthCmd = await makeScript("codex-unauth.mjs", String.raw`
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }));
+      else if (msg.method === 'thread/start') console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 'th-1' } } }));
+      else if (msg.method === 'turn/start') {
+        console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-1', status: 'inProgress' } } }));
+        console.log(JSON.stringify({ method: 'error', params: { threadId: 'th-1', turnId: 'turn-1', willRetry: false,
+          error: { message: 'Unauthorized', codexErrorInfo: 'unauthorized' } } }));
+      }
+    }
+  `);
+  const backup = await provider(t, () => "pi rescued codex");
+  const { engine, start } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "codex-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-codex", package: "@unblocklabs/ooda-runner-codex", config: { command: unauthCmd } });
+  });
+  await start();
+  const res = await engine.runTurn({ sessionKey: "codex:unauth:turn1", principal: owner, prompt: "Hello" });
+  assert.equal(res.text, "pi rescued codex");
+  assert.equal(backup.requests.length, 1);
+
+  // 2) Completed imageGeneration item followed by usageLimitExceeded keeps opaque barrier.
+  const imgCmd = await makeScript("codex-imagegen.mjs", String.raw`
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }));
+      else if (msg.method === 'thread/start') console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 'th-2' } } }));
+      else if (msg.method === 'turn/start') {
+        console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-2', status: 'inProgress' } } }));
+        console.log(JSON.stringify({ method: 'item/completed', params: { threadId: 'th-2', turnId: 'turn-2',
+          item: { id: 'img-1', type: 'imageGeneration', status: 'completed' } } }));
+        console.log(JSON.stringify({ method: 'error', params: { threadId: 'th-2', turnId: 'turn-2', willRetry: false,
+          error: { message: 'Usage limit', codexErrorInfo: 'usageLimitExceeded' } } }));
+      }
+    }
+  `);
+  const backup2 = await provider(t, () => "should not run");
+  const { engine: engine2, start: start2 } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "codex-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup2.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-codex", package: "@unblocklabs/ooda-runner-codex", config: { command: imgCmd } });
+  });
+  await start2();
+  const err2 = await engine2.runTurn({ sessionKey: "codex:imagegen", principal: owner, prompt: "Draw" })
+    .then(() => undefined, (err: unknown) => err);
+  assert.ok(err2 instanceof Error);
+  assert.equal(isEffectBarrierTripped(err2), true, "imageGeneration before usageLimitExceeded keeps opaque barrier");
+  assert.equal(backup2.requests.length, 0);
+
+  // 3) commandExecution item/started followed by unauthorized keeps opaque barrier.
+  const cmdExecCmd = await makeScript("codex-cmdexec.mjs", String.raw`
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }));
+      else if (msg.method === 'thread/start') console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 'th-3' } } }));
+      else if (msg.method === 'turn/start') {
+        console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-3', status: 'inProgress' } } }));
+        console.log(JSON.stringify({ method: 'item/started', params: { threadId: 'th-3', turnId: 'turn-3',
+          item: { id: 'cmd-1', type: 'commandExecution', command: 'echo hi' } } }));
+        console.log(JSON.stringify({ method: 'error', params: { threadId: 'th-3', turnId: 'turn-3', willRetry: false,
+          error: { message: 'Unauthorized', codexErrorInfo: 'unauthorized' } } }));
+      }
+    }
+  `);
+  const backup3 = await provider(t, () => "should not run");
+  const { engine: engine3, start: start3 } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "codex-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup3.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-codex", package: "@unblocklabs/ooda-runner-codex", config: { command: cmdExecCmd } });
+  });
+  await start3();
+  const err3 = await engine3.runTurn({ sessionKey: "codex:cmdexec", principal: owner, prompt: "Run" })
+    .then(() => undefined, (err: unknown) => err);
+  assert.ok(err3 instanceof Error);
+  assert.equal(isEffectBarrierTripped(err3), true, "commandExecution before unauthorized keeps opaque barrier");
+  assert.equal(backup3.requests.length, 0);
+
+  // 4) Acknowledged live turn/steer followed by usageLimitExceeded keeps opaque barrier.
+  const steerCmd = await makeScript("codex-steer.mjs", String.raw`
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }));
+      else if (msg.method === 'thread/start') console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 'th-4' } } }));
+      else if (msg.method === 'turn/start') {
+        console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-4', status: 'inProgress' } } }));
+      } else if (msg.method === 'turn/steer') {
+        // Emit the steer ack and terminal error in a single stdout chunk to deterministically test the same-chunk race.
+        process.stdout.write(
+          JSON.stringify({ id: msg.id, result: { turnId: 'turn-4' } }) + '\n' +
+          JSON.stringify({ method: 'error', params: { threadId: 'th-4', turnId: 'turn-4', willRetry: false,
+            error: { message: 'Usage limit', codexErrorInfo: 'usageLimitExceeded' } } }) + '\n'
+        );
+      }
+    }
+  `);
+  const backup4 = await provider(t, () => "should not run");
+  const { db: db4, engine: engine4, start: start4 } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "codex-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup4.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-codex", package: "@unblocklabs/ooda-runner-codex", config: { command: steerCmd } });
+  });
+  await start4();
+  const turnPromise = engine4.runTurn({ sessionKey: "codex:steer", principal: owner, prompt: "Original" })
+    .then(() => undefined, (err: unknown) => err);
+  let steered = false;
+  for (let i = 0; i < 100 && !steered; i++) {
+    const sess = db4.getSessionByKey("codex:steer");
+    if (sess) steered = await engine4.steer(sess.sessionId, "Updated instructions");
+    if (!steered) await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(steered, true, "live steer was acknowledged before admission failure");
+  const err4 = await turnPromise;
+  assert.ok(err4 instanceof Error);
+  assert.equal(isEffectBarrierTripped(err4), true, "acknowledged steer before usageLimitExceeded keeps opaque barrier");
+  assert.equal(backup4.requests.length, 0);
+
+  // 5) Genuine pre-submit connect failure (initialize RPC timeout) fails over AND preserves the clean native handle.
+  const preSubmitCmd = await makeScript("codex-presubmit-timeout.mjs", String.raw`
+    const countFile = process.env.COUNT_FILE;
+    const { existsSync, writeFileSync } = await import('node:fs');
+    const second = existsSync(countFile);
+    writeFileSync(countFile, '1');
+    for await (const line of createInterface({ input: process.stdin })) {
+      const msg = JSON.parse(line);
+      if (second) continue; // stall on initialize before prompt submission
+      if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }));
+      else if (msg.method === 'thread/start') console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 'th-clean' } } }));
+      else if (msg.method === 'turn/start') {
+        console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-clean', status: 'inProgress' } } }));
+        console.log(JSON.stringify({ method: 'item/completed', params: { threadId: 'th-clean', turnId: 'turn-clean',
+          item: { id: 'msg-1', type: 'agentMessage', text: 'codex clean 1' } } }));
+        console.log(JSON.stringify({ method: 'turn/completed', params: { threadId: 'th-clean', turnId: 'turn-clean',
+          turn: { id: 'turn-clean', status: 'completed' } } }));
+      }
+    }
+  `);
+  process.env.COUNT_FILE = join(dir, "codex-presubmit-count");
+  t.after(() => { delete process.env.COUNT_FILE; });
+  const backup5 = await provider(t, () => "pi backup 5");
+  const { db: db5, engine: engine5, start: start5 } = await fixture(t, (cfg) => {
+    cfg.runtime.backend = "codex-cli";
+    cfg.runtime.providers.backup = { baseUrl: backup5.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.plugins.push({ id: "ooda-runner-codex", package: "@unblocklabs/ooda-runner-codex", config: { command: preSubmitCmd, rpcTimeoutMs: 800 } });
+  });
+  await start5();
+  const clean1 = await engine5.runTurn({ sessionKey: "codex:presubmit", principal: owner, prompt: "Turn 1" });
+  assert.equal(clean1.text, "codex clean 1");
+  assert.equal(db5.getBackendHandle(clean1.sessionId, "codex-cli")?.nativeHandleId, "th-clean");
+  const clean2 = await engine5.runTurn({ sessionKey: "codex:presubmit", principal: owner, prompt: "Turn 2" });
+  assert.equal(clean2.text, "pi backup 5");
+  assert.equal(db5.getBackendHandle(clean1.sessionId, "codex-cli")?.nativeHandleId, "th-clean",
+    "genuine pre-submit connect timeout preserves the clean native handle");
+});

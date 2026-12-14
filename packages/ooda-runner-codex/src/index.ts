@@ -4,8 +4,8 @@ import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import { Check } from "typebox/value";
 import {
-  createStreamIdleWatchdog, defineOodaPlugin, isRecord, isSilentReply, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer,
-  typedRunnerFailure as typedFailure,
+  createStreamIdleWatchdog, defineOodaPlugin, isRecord, isSilentReply, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError,
+  PRE_ASSISTANT_ADMISSION_FAILURES, startTimer, typedRunnerFailure as typedFailure,
 } from "@unblocklabs/ooda-sdk";
 import type {
   OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerFailureStage,
@@ -378,9 +378,15 @@ class CodexCliRunner implements OodaRunner {
     const fail = (err: unknown) => settle(toError(err));
     // Nothing reached the model before turn/start; no tool can have run before the first item.
     let submitted = false;
+    let assistantActivity = false;
     const stage = (): RunnerFailureStage => !submitted ? "connect" : tracker.toolCalls.length || tools.size || nativeTools.size ? "tool" : "stream";
     const turnFailure = (error: unknown, message: string): Error => {
-      const failure = codexTurnFailure(error, stage());
+      const rawStage = stage();
+      let failure = codexTurnFailure(error, rawStage);
+      const noProgressYet = !assistantActivity && !tracker.toolCalls.length && !tools.size && !nativeTools.size && !endedTools.size;
+      if (failure && rawStage === "stream" && noProgressYet && PRE_ASSISTANT_ADMISSION_FAILURES.has(failure.kind)) {
+        failure = { ...failure, stage: "connect", nativeSessionDirty: true };
+      }
       return failure ? new OodaRunnerError(failure, { message }) : new Error(message);
     };
     // Active host (`host:`-keyed) and native tool calls pause the watchdog; it only runs while the turn is running.
@@ -444,6 +450,7 @@ class CodexCliRunner implements OodaRunner {
 
     const handleItem = (item: Record<string, unknown>, complete: boolean) => {
       if (typeof item.id !== "string") return;
+      if (item.type !== "userMessage") assistantActivity = true;
       if (item.type === "agentMessage") {
         if (complete && typeof item.text === "string") tracker.completeMessage(item.id, item.text);
         else if (!complete) tracker.startMessage(item.id);
@@ -499,6 +506,7 @@ class CodexCliRunner implements OodaRunner {
       const inThread = current?.phase === "running" && !signal.aborted && params.threadId === current.threadId;
       const inTurn = inThread && params.turnId === current.turnId;
       const inTurnOrNullTurn = inThread && (params.turnId === null || inTurn);
+      if (inTurnOrNullTurn) assistantActivity = true;
       const canApprove = inTurn && autoApprove;
       if (method !== "item/tool/call") {
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
@@ -556,9 +564,11 @@ class CodexCliRunner implements OodaRunner {
     const handleNotification = (method: string, params: Record<string, unknown>) => {
       switch (method) {
         case "item/agentMessage/delta":
+          assistantActivity = true;
           if (typeof params.itemId === "string" && typeof params.delta === "string") tracker.appendMessage(params.itemId, params.delta);
           break;
         case "item/reasoning/textDelta": case "item/reasoning/summaryTextDelta":
+          assistantActivity = true;
           if (typeof params.delta === "string") req.onEvent?.({ type: "thinking", text: params.delta });
           break;
         case "item/started": case "item/completed":
@@ -680,6 +690,9 @@ class CodexCliRunner implements OodaRunner {
         const current = turn;
         if (current?.phase !== "running" || signal.aborted) return false;
         const { threadId, turnId } = current;
+        // Mark activity synchronously before sending turn/steer so a same-chunk ack + error cannot race
+        // past the microtask continuation and silently drop the live correction on failover.
+        assistantActivity = true;
         try {
           await peer.request("turn/steer", { threadId, expectedTurnId: turnId, input: [inputText(text)] });
           return true;

@@ -5,7 +5,8 @@ import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import {
-  createStreamIdleWatchdog, defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, typedRunnerFailure as typedFailure,
+  createStreamIdleWatchdog, defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError,
+  PRE_ASSISTANT_ADMISSION_FAILURES, typedRunnerFailure as typedFailure,
 } from "@unblocklabs/ooda-sdk";
 import type {
   OodaHostContext, OodaPluginManifest, OodaRunner, RunnerFailureStage, RunnerRecordedToolCall,
@@ -47,17 +48,23 @@ export function claudeApiFailure(details: string, stage: RunnerFailureStage, now
   // Subscription limits name their reset as an epoch: `Claude AI usage limit reached|1767225600`.
   const reset = /usage limit reached\|(\d{9,})/i.exec(details)?.[1];
   if (reset) return typedFailure("rate_limit", "credential", true, stage, { code: "usage_limit", retryAfterMs: Math.max(0, Number(reset) * 1000 - now) });
-  if (type === "rate_limit_error" || httpStatus === 429) return typedFailure("rate_limit", "endpoint", true, stage, extra);
-  if (type === "overloaded_error" || httpStatus === 529) return typedFailure("overload", "endpoint", true, stage, extra);
-  if (type === "authentication_error" || type === "permission_error" || httpStatus === 401 || httpStatus === 403) {
-    return typedFailure("auth_invalid", "credential", false, stage, extra);
+  if (type === "rate_limit_error" || httpStatus === 429 || /^\s*rate_limit\s*$/i.test(details)) {
+    return typedFailure("rate_limit", "endpoint", true, stage, extra.code ? extra : { ...extra, code: "rate_limit" });
+  }
+  if (type === "overloaded_error" || httpStatus === 529 || /^\s*overloaded_error\s*$/i.test(details)) {
+    return typedFailure("overload", "endpoint", true, stage, extra.code ? extra : { ...extra, code: "overloaded_error" });
+  }
+  if (type === "authentication_error" || type === "permission_error" || httpStatus === 401 || httpStatus === 403
+    || /^\s*authentication_failed\s*$/i.test(details)) {
+    return typedFailure("auth_invalid", "credential", false, stage, extra.code ? extra : { ...extra, code: "authentication_failed" });
   }
   if (/^\s*(?:Error:\s*)?(?:Failed to authenticate\b|Not logged in\b|Invalid API key\b|OAuth (?:session|token) (?:expired|has expired)\b)/im.test(details)
     || /OAuth session expired and could not be refreshed/i.test(details)) {
     return typedFailure("auth_invalid", "credential", false, stage, { ...extra, code: extra.code ?? "cli_auth_error" });
   }
-  if (type === "billing_error" || httpStatus === 402 || /credit balance is too low/i.test(details)) {
-    return typedFailure("billing", "credential", false, stage, extra);
+  if (type === "billing_error" || httpStatus === 402 || /credit balance is too low/i.test(details)
+    || /^\s*billing_error\s*$/i.test(details)) {
+    return typedFailure("billing", "credential", false, stage, extra.code ? extra : { ...extra, code: "billing_error" });
   }
   if (/prompt is too long|context (?:window|length)/i.test(details)) return typedFailure("context_overflow", "turn", false, stage, extra);
   if (type === "api_error" || (httpStatus !== undefined && httpStatus >= 500)) return typedFailure("server_error", "endpoint", true, stage, extra);
@@ -149,6 +156,10 @@ class ClaudeCliRunner implements OodaRunner {
     let sent = false;
     const toolCalls: RunnerRecordedToolCall[] = [];
     let assistantStarted = false;
+    let toolPermissionRequested = false;
+    let foreignSessionEvent = false;
+    let hookRan = false;
+    let syntheticError: string | undefined;
     // Post-submit from the moment the prompt is written to stdin: the CLI may already be running native tools
     // the host never sees, so an idle timeout or error after that point must keep the opaque effect barrier.
     const stage = (): RunnerFailureStage => !sent ? "connect" : toolCalls.length ? "tool" : "stream";
@@ -239,6 +250,7 @@ class ClaudeCliRunner implements OodaRunner {
           (part.type === "thinking" && typeof part.thinking === "string" && part.thinking) ||
           (part.type === "redacted_thinking" && typeof part.data === "string" && part.data)) {
           assistantStarted = true;
+          syntheticError = undefined;
         }
       };
       const stderr = createStderrTail(child.stderr, stderrMaxChars);
@@ -251,7 +263,17 @@ class ClaudeCliRunner implements OodaRunner {
           /^(?:no (?:conversation|session) found with session id\b|no session found with id\b|session not found\s*(?::|$))/i.test(line.trim()))) {
           return Object.assign(new Error(message), { code: "MISSING_NATIVE_HANDLE" });
         }
-        const failure = claudeApiFailure(details, stage());
+        const rawStage = stage();
+        let failure = claudeApiFailure(details, rawStage)
+          ?? (syntheticError ? claudeApiFailure(syntheticError, rawStage) : undefined);
+        // Claude CLI authenticates and requests model admission only after `initialize` + user message write (`sent = true`).
+        // If Anthropic rejects admission before any assistant content, hook, or tool execution began, no side effect ran.
+        const noProgressYet = !assistantStarted && !text && !streamedMessage && !toolPermissionRequested
+          && !foreignSessionEvent && !hookRan && toolCalls.length === 0 && !nativeTools.size
+          && !toolStarts.size && !mcpCallIds.size && !streamingNativeTools.size;
+        if (failure && rawStage === "stream" && noProgressYet && PRE_ASSISTANT_ADMISSION_FAILURES.has(failure.kind)) {
+          failure = { ...failure, stage: "connect", nativeSessionDirty: true };
+        }
         return failure ? new OodaRunnerError(failure, { message }) : new Error(message);
       };
       let stop = (): void => {};
@@ -295,7 +317,10 @@ class ClaudeCliRunner implements OodaRunner {
           const receive = async (line: string): Promise<void> => {
             if (finished || !line.trim()) return;
             const event = object(JSON.parse(line));
-            if (expectedHandleId && typeof event.session_id === "string" && event.session_id !== expectedHandleId) return;
+            if (expectedHandleId && typeof event.session_id === "string" && event.session_id !== expectedHandleId) {
+              if (sent) foreignSessionEvent = true;
+              return;
+            }
             const resultError = event.type === "result" && (event.is_error === true || event.subtype !== "success");
             if (!sent && event.type !== "control_response" && !resultError) return;
             watchdog.touch();
@@ -324,6 +349,7 @@ class ClaudeCliRunner implements OodaRunner {
                   write({ type: "control_response", response: { subtype: "error", request_id: event.request_id, error: "Unsupported control request" } });
                   break;
                 }
+                toolPermissionRequested = true;
                 const name = request.tool_name;
                 const input = object(request.input);
                 const allowed = name.startsWith(mcpPrefix)
@@ -379,7 +405,18 @@ class ClaudeCliRunner implements OodaRunner {
                 }
                 break;
               }
+              case "system": {
+                if (sent && typeof event.subtype === "string" && event.subtype.startsWith("hook_")) hookRan = true;
+                break;
+              }
               case "assistant": case "user": {
+                // Claude CLI emits synthetic error-tagged assistant envelopes (e.g. error="authentication_failed")
+                // right before the terminal error result; record the error tag as fallback classification without
+                // treating it as real assistant progress or streaming it.
+                if (event.type === "assistant" && typeof event.error === "string" && event.error.length > 0) {
+                  if (event.parent_tool_use_id == null) syntheticError = event.error;
+                  break;
+                }
                 const content = object(event.message).content;
                 if (!Array.isArray(content)) break;
                 for (const value of content) {

@@ -1018,10 +1018,17 @@ export class OodaEngine {
               // (only the adapter that observed a failed spawn may assert preflight, with a typed error).
               : classifyRunnerFailure(err, { stage: "stream", runner: runner.id });
             // Before submission nothing can have run natively; after it, the outcome is unknowable.
-            if (opaque && failure.stage !== "preflight" && failure.stage !== "connect") {
-              replayBlocked = true;
-              // The CLI's native session now holds a partial turn; never resume it on failover or retry.
-              if (failoverAware) this.db.clearBackendHandle(sessionId, runner.id);
+            if (opaque) {
+              if (failure.stage !== "preflight" && failure.stage !== "connect") {
+                replayBlocked = true;
+                // The CLI's native session now holds a partial turn; never resume it on failover or retry.
+                if (failoverAware) this.db.clearBackendHandle(sessionId, runner.id);
+              } else if (failoverAware && failure.nativeSessionDirty === true) {
+                // Pre-assistant admission rejection happened after prompt write: safe to replay, but clear
+                // the dirty native handle so failover/retry never resumes an unanswered prompt. Clean
+                // pre-submit `connect` failures (e.g. initialize/resume timeout) keep their existing handle intact.
+                this.db.clearBackendHandle(sessionId, runner.id);
+              }
             }
             if (!signal.aborted) this.recordRouteFailure(scopeKey, target, failure);
             lastFailure = failure;
