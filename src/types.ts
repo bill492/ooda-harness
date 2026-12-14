@@ -406,6 +406,15 @@ export interface CronConfig {
   pollIntervalMs: number;
   triggerTimeoutSec: number; // 0 = unlimited
   commandMaxOutputChars: number; // 0 = unlimited
+  /**
+   * A scheduled agent turn (or heartbeat) that fails on a retryable provider outage before any effect barrier is held
+   * and re-run in the same slot (paced by `core/outage.ts`) instead of settling as an error.
+   */
+  outageRetry: {
+    enabled: boolean;
+    maxRetries: number; // 0 = unlimited
+    maxHoldSec: number; // 0 = unlimited
+  };
   heartbeat: {
     enabled: boolean;
     policyName?: string;

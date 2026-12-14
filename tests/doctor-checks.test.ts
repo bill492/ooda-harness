@@ -75,6 +75,37 @@ test("doctor probes the login of CLI runners the config routes to, never echoing
   assert.equal(check("codex-cli-auth")?.status, "fail");
 });
 
+test("doctor flags runtime.fallbacks routes failover could not run, without calling a model", { timeout: 60_000 }, async (t) => {
+  const { bin, doctor, dir } = await home(t);
+  const claude = await bin("claude-in", JSON.stringify({ loggedIn: true }));
+  delete process.env.OODA_DOCTOR_UNSET_KEY;
+  const providers = {
+    lb: { baseUrl: "http://127.0.0.1:9", api: "openai-responses", apiKey: "${OODA_DOCTOR_UNSET_KEY}", models: [{ id: "m" }] },
+    gated: { baseUrl: "http://127.0.0.1:9", api: "openai-responses", authHeader: true, models: [{ id: "m" }] },
+    local: { baseUrl: "http://127.0.0.1:9", api: "openai-responses", models: [{ id: "m" }] },
+  };
+  const fallbacks = [{ runner: "pi", provider: "lb", model: "m" }, { runner: "pi", provider: "gated", model: "m" },
+    { runner: "pi", provider: "local", model: "other" }, { runner: "codex-cli" }, { runner: "claude-cli" },
+    { runner: "pi", provider: "openai", model: "gpt-4o-typo" }];
+  const [claudePlugin] = runnerPlugins(join(dir, "missing-claude"), "codex");
+  let check = await doctor({ providers, fallbacks }, [claudePlugin]);
+  assert.equal(check("runtime-fallbacks")?.status, "warn");
+  assert.deepEqual(check("runtime-fallbacks")?.detail.split("\n"), [
+    "runtime.fallbacks[0] (pi:lb/m): runtime.providers.lb.apiKey is empty (unset environment variable?)",
+    "runtime.fallbacks[1] (pi:gated/m): runtime.providers.gated sends an auth header but has no apiKey",
+    "runtime.fallbacks[2] (pi:local/other): model is unknown to Pi (not in its built-in catalog or runtime.providers.local.models)",
+    "runtime.fallbacks[3] (codex-cli): runner plugin ooda-runner-codex is not enabled, so failover skips it",
+    "runtime.fallbacks[4] (claude-cli): claude-cli binary not found",
+    // An unconfigured built-in provider resolves against Pi's offline catalog, so a typo'd model is caught too.
+    "runtime.fallbacks[5] (pi:openai/gpt-4o-typo): model is unknown to Pi (not in its built-in catalog or runtime.providers.openai.models)",
+  ]);
+  check = await doctor({ providers, fallbacks: [{ runner: "pi", provider: "local", model: "m" }, { runner: "claude-cli" },
+    { runner: "pi", provider: "openai", model: "gpt-4o" }] }, runnerPlugins(claude, "codex").slice(0, 1));
+  assert.deepEqual([check("runtime-fallbacks")?.status, check("runtime-fallbacks")?.detail], ["pass", "3 fallback route(s) resolvable"]);
+  check = await doctor({ providers, fallbacks: [] }, []);
+  assert.equal(check("runtime-fallbacks"), undefined, "no fallbacks, no check");
+});
+
 test("a hung login probe warns after the configured timeout, and a 0 timeout skips the probes", { timeout: 60_000 }, async (t) => {
   const { bin, doctor } = await home(t);
   const hung = await bin("claude-hung", "", 0, true);

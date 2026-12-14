@@ -215,6 +215,18 @@ export class ObjectiveSteward {
     return scope && new Set(scope.claims.keys());
   };
 
+  /**
+   * The exact cron job incarnations behind the live cron objectives an in-flight Steward turn claimed: the only jobs
+   * that turn may inspect or re-run through the cron tool beyond what its own authority already reaches.
+   */
+  stewardCronJobs = (sessionKey: string): { cronJobId: string; cronJobInstanceId: string }[] =>
+    [...this.scopes.get(sessionKey)?.claims.keys() ?? []].flatMap((objectiveId) => {
+      const objective = this.options.db.getObjective(objectiveId);
+      const { cronJobId, cronJobInstanceId } = objective ?? {};
+      return objective?.source === "cron" && isActiveObjective(objective) && cronJobId && cronJobInstanceId
+        ? [{ cronJobId, cronJobInstanceId }] : [];
+    });
+
   /** The objective version a Steward turn claimed, when the objective is in its scope. */
   stewardClaimedVersion(sessionKey: string, objectiveId: string): number | undefined {
     return this.scopes.get(sessionKey)?.claims.get(objectiveId)?.version;

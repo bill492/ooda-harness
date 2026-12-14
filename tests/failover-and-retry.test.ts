@@ -24,7 +24,7 @@ import {
 import { OodaDaemon } from "../src/daemon.ts";
 import { piProviderFailure } from "../src/runners/pi-runner.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../src/tools/whisperer.ts";
-import type { OodaConfig } from "../src/types.ts";
+import type { CronRunRecord, OodaConfig } from "../src/types.ts";
 import { responsesServer, type ResponsesReply } from "./helpers/responses-server.ts";
 
 const owner = { medium: "api", chatType: "internal", userId: "owner" } satisfies Principal;
@@ -120,6 +120,29 @@ test("classifyRunnerFailure reads structured status, codes, envelopes, and cause
   assert.equal(piProviderFailure("server_is_overloaded: Overloaded").kind, "overload");
   assert.equal(piProviderFailure("Connection error. (cause: connect ECONNREFUSED 127.0.0.1:1)").kind, "network");
   assert.equal(piProviderFailure('OpenAI API error (400): {"error":{"code":"context_length_exceeded"}}').kind, "context_overflow");
+});
+
+test("a structured provider fault outranks a proxy's 401/403, while a bare 401/403 stays an auth failure", () => {
+  const wrapped = (status: number, body: Record<string, unknown>) => classifyRunnerFailure(Object.assign(new Error("x"), { status, error: body }));
+  for (const fault of [{ error: { code: "server_error" } }, { error: { code: "upstream_error" } }, { type: "error", error: { type: "api_error" } }]) {
+    const failure = wrapped(403, fault);
+    assert.deepEqual([failure.kind, failure.scope, failure.retryable], ["server_error", "endpoint", true], JSON.stringify(fault));
+  }
+  const cut = wrapped(403, { error: { code: "stream_incomplete" } });
+  assert.deepEqual([cut.kind, cut.retryable], ["network", true]);
+  // codex-lb's 403-wrapped fault, as Pi flattens it, is a retryable outage the cron and Steward paths can hold.
+  assert.equal(piProviderFailure('codex-lb API error (403): {"error":{"code":"server_error","message":"upstream failed"}}').kind, "server_error");
+  // Genuine authentication and permission failures keep failing as credential errors.
+  for (const status of [401, 403]) assert.equal(wrapped(status, {}).kind, "auth_invalid", String(status));
+  assert.equal(wrapped(403, { type: "error", error: { type: "permission_error" } }).kind, "auth_invalid");
+  assert.equal(piProviderFailure('codex-lb API error (401): {"error":{"code":"invalid_api_key"}}').kind, "auth_invalid");
+  // An explicit auth or billing code beside a structured fault in one envelope stays a credential failure.
+  assert.equal(wrapped(403, { type: "error", error: { type: "api_error", code: "invalid_api_key" } }).kind, "auth_invalid");
+  assert.equal(wrapped(500, { error: { type: "server_error", code: "insufficient_quota" } }).kind, "billing");
+  // 402 and 429 keep their own meaning whatever generic fault code rides along.
+  assert.equal(wrapped(402, { type: "error", error: { type: "api_error" } }).kind, "billing");
+  assert.equal(wrapped(429, { error: { code: "server_error" } }).kind, "rate_limit");
+  assert.equal(piProviderFailure('codex-lb API error (403): {"error":{"type":"api_error","code":"invalid_api_key"}}').kind, "auth_invalid");
 });
 
 test("failover eligibility separates transient outages, independent routes, and request-shaped failures", () => {
@@ -525,6 +548,126 @@ test("tool-whisperer codemode hints reach a Pi attempt but never a claude-cli fa
   assert.equal(result.runner, "claude-cli");
   assert.match(wire(primary.requests), /relevant_tools/, "the Pi attempt got the hint");
   assert.ok(!cli.requests[0].wakeContextBlocks?.some((block) => block.includes("relevant_tools")), "the CLI fallback did not");
+});
+
+/** The next settled run of `jobId` (the builtin heartbeat and other jobs are ignored). */
+function nextCronSettle(daemon: OodaDaemon, jobId: string): Promise<CronRunRecord> {
+  return new Promise((resolve) => {
+    const previous = daemon.cron.onRunSettled;
+    daemon.cron.onRunSettled = (job, run) => {
+      previous?.(job, run);
+      if (job.id !== jobId) return;
+      daemon.cron.onRunSettled = previous;
+      resolve({ ...run });
+    };
+  });
+}
+
+test("a cron job's model override keeps runtime.fallbacks as its failover chain", { timeout: 30_000 }, async (t) => {
+  const primary = await provider(t, () => poolDown);
+  const backup = await provider(t, () => "from backup");
+  const { daemon, start } = await fixture(t, (cfg) => {
+    usePiProviders(cfg, primary.baseUrl, backup.baseUrl);
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+  });
+  await start();
+  const job = daemon.cron.upsertJob({ name: "Model override", scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "Summarize", model: "m" });
+  const run = await daemon.cron.runNow(job.id);
+  assert.deepEqual([run.status, run.summary], ["ok", "from backup"]);
+  assert.equal(primary.requests.length, 1);
+  // `fallbacks: []` stays the strict pin.
+  const pinned = daemon.cron.upsertJob({ name: "Strict pin", scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "Summarize", model: "m", fallbacks: [] });
+  assert.equal((await daemon.cron.runNow(pinned.id)).status, "error");
+  assert.equal(backup.requests.length, 1);
+});
+
+/** A one-shot job already due: the scheduler's own poll claims its slot. Resolves with its settled run. */
+function dueCronJob(daemon: OodaDaemon, id: string, fields: Partial<Parameters<OodaDaemon["cron"]["upsertJob"]>[0]> = {}) {
+  const settled = nextCronSettle(daemon, id);
+  daemon.cron.upsertJob({ id, name: id, scheduleKind: "at", scheduleExpr: new Date(Date.now() - 1000).toISOString(),
+    payloadKind: "agentTurn", payloadText: `Report ${id}`, objectiveMode: "on_failure", ...fields });
+  return settled;
+}
+
+/** A started daemon whose scheduler polls fast and holds outages per `outageRetry`, with no turn-retry pacing. */
+async function heldCronFixture(t: TestContext, reply: () => ResponsesReply, outageRetry: OodaConfig["cron"]["outageRetry"]) {
+  const primary = await provider(t, reply);
+  const { daemon, start } = await fixture(t, (cfg) => {
+    usePiProviders(cfg, primary.baseUrl, primary.baseUrl);
+    Object.assign(cfg.cron, { pollIntervalMs: 20, outageRetry });
+    cfg.runtime.turnRetry.baseDelaySec = 0;
+  });
+  await start();
+  daemon.cron.start(); // A local-only daemon leaves its scheduler stopped.
+  return { daemon, primary };
+}
+
+test("a scheduled cron slot is held through a provider outage and re-run, within cron.outageRetry", { timeout: 30_000 }, async (t) => {
+  let down = 1;
+  const { daemon, primary } = await heldCronFixture(t, () => down-- > 0 ? poolDown : "cron recovered",
+    { enabled: true, maxRetries: 1, maxHoldSec: 0 });
+  const run = await dueCronJob(daemon, "held");
+  assert.deepEqual([run.status, run.summary, run.error], ["ok", "cron recovered", null]);
+  assert.equal(primary.requests.length, 2, "the same slot ran again after the outage");
+  assert.deepEqual(daemon.db.listObjectives({ cronJobId: "held" }), [], "an outage is not a cron failure");
+
+  // A persistent outage still fails once maxRetries is spent: one retry, then a real error and its objective.
+  down = Number.POSITIVE_INFINITY;
+  const failed = await dueCronJob(daemon, "exhausted");
+  assert.equal(failed.status, "error");
+  assert.equal(primary.requests.length, 4);
+  assert.equal(daemon.db.listObjectives({ cronJobId: "exhausted" }).length, 1);
+});
+
+test("held cron retries replay one prompt: N outages then success leave a single copy in the session", { timeout: 30_000 }, async (t) => {
+  let down = 3;
+  const { daemon, primary } = await heldCronFixture(t, () => down-- > 0 ? poolDown : "main recovered",
+    { enabled: true, maxRetries: 0, maxHoldSec: 0 });
+  const run = await dueCronJob(daemon, "main-held", { sessionTarget: "main" });
+  assert.deepEqual([run.status, run.summary], ["ok", "main recovered"]);
+  assert.equal(primary.requests.length, 4, "three held retries, then the answer");
+  const copies = (text: string) => text.split("Report main-held").length - 1;
+  assert.equal(copies(wire(primary.requests)), 1, "the answered request saw the prompt once");
+  const users = (daemon.transcripts.readActiveBranch(run.sessionId!, { forContext: true })?.events ?? [])
+    .filter((event) => event.kind === "user");
+  assert.equal(users.length, 1, "the session holds one cron prompt, not one per attempt");
+});
+
+test("an edit during an outage hold releases the slot instead of retrying the stale job", { timeout: 30_000 }, async (t) => {
+  let daemon: OodaDaemon | undefined;
+  const held = await heldCronFixture(t, () => {
+    // The operator fixes the job while its slot is failing.
+    daemon!.cron.upsertJob({ id: "edited", payloadText: "Report the edited thing" });
+    return poolDown;
+  }, { enabled: true, maxRetries: 0, maxHoldSec: 0 });
+  daemon = held.daemon;
+  const run = await dueCronJob(daemon, "edited");
+  assert.equal(run.status, "interrupted");
+  assert.match(run.error ?? "", /job change/);
+  assert.equal(held.primary.requests.length, 1, "the stale snapshot never re-ran");
+  assert.ok(!wire(held.primary.requests).includes("edited thing"));
+  assert.deepEqual(daemon.db.listObjectives({ cronJobId: "edited" }), [], "an edit is not a cron failure");
+});
+
+test("maintenance during an outage hold keeps a one-shot slot due instead of dropping it", { timeout: 30_000 }, async (t) => {
+  let paused = false;
+  const held = await heldCronFixture(t, () => {
+    if (held.primary.requests.length > 1) return "one-shot ran";
+    paused = true; // Maintenance (or shutdown) begins while the slot is failing.
+    return poolDown;
+  }, { enabled: true, maxRetries: 0, maxHoldSec: 0 });
+  const { daemon } = held;
+  Reflect.set(daemon.cron, "isQuiescing", () => paused);
+  const run = await dueCronJob(daemon, "one-shot");
+  assert.equal(run.status, "interrupted");
+  const due = daemon.cron.getJob("one-shot")?.nextRunAt;
+  assert.ok(due != null && due <= Date.now(), "the paused one-shot is due again, not spent");
+  const rerun = nextCronSettle(daemon, "one-shot");
+  paused = false;
+  assert.deepEqual([(await rerun).status, held.primary.requests.length], ["ok", 2]);
+  assert.equal(daemon.cron.getJob("one-shot")?.nextRunAt, null);
 });
 
 test("a global runtime.timeoutSec surfaces as a timeout error, never a silent abort", { timeout: 30_000 }, async (t) => {

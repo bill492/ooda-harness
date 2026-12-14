@@ -175,6 +175,12 @@ export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
    */
   admit?: () => boolean;
   jobId?: string;
+  /**
+   * Same-slot re-run of a failed turn (a cron slot held through an outage): the engine records the committed ingress
+   * here, and a later call with the same handle replays that ingress while nothing visible follows it on the active
+   * branch, instead of committing (and showing the model) the prompt again.
+   */
+  retryHandle?: { ingressEventId?: string };
 };
 
 /** A queued turn whose `admit` check refused it at dequeue; nothing was committed. */
@@ -529,14 +535,30 @@ export class OodaEngine {
       }
       if (input.admit && !input.admit()) throw new TurnNotAdmittedError();
       const prompt = input.parentMailbox?.appendToPrompt(input.prompt) ?? input.prompt;
+      const replay = this.replayableIngress(input.sessionKey, principal, input.retryHandle?.ingressEventId);
+      if (replay) return this.execute({ ...input, principal, prompt, ...replay }, replay.ingress, input.jobId);
       const receipt = this.db.commitIngress({ ...input, principal, prompt, displayText: input.displayText ?? input.prompt,
         eventKey: randomUUID() }, input.parentSessionId, this.cfg);
+      if (input.retryHandle) input.retryHandle.ingressEventId = receipt.eventId;
       const turn = { ...input, principal, prompt,
         sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
       const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
       if (!ingress) throw new Error("Committed ingress event not found on active branch");
       return this.execute(turn, ingress, input.jobId);
     });
+  }
+
+  /**
+   * A failed (interrupted) ingress still unanswered on the active branch, requeued for one more execution. Only its
+   * failed attempt's hidden record may follow it: any newer visible event means the conversation moved on.
+   */
+  private replayableIngress(sessionKey: string, principal: Principal, eventId: string | undefined) {
+    const session = eventId === undefined ? undefined : this.db.getSessionByKey(sessionKey);
+    if (!session || session.status === "archived") return undefined;
+    const ingress = this.transcripts.findActiveIngress(session.sessionId, "", principal, eventId);
+    const after = ingress && this.transcripts.readActiveBranch(session.sessionId, { fromSeq: ingress.seq, forContext: true })?.events;
+    return ingress && after?.length === 1 && this.db.requeueIngressForRecovery(ingress.eventId)
+      ? { sessionId: session.sessionId, ingressEventId: ingress.eventId, ingress } : undefined;
   }
 
   async dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult> {

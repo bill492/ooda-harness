@@ -4,8 +4,9 @@ import { canManageAllCrons, canManageCron, canRunCommandCron, literals } from ".
 import { errorMessage } from "../core/errors.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
-import type { CronJob, HarnessTool, OodaConfig } from "../types.ts";
+import type { HarnessTool, OodaConfig } from "../types.ts";
 import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
+import type { CronJobInstance } from "./read.ts";
 import type { CronScheduler } from "./scheduler.ts";
 
 export const cronToolNames = ["cron", "automations"] as const;
@@ -35,7 +36,15 @@ function result(details: Record<string, unknown>, isError = false) {
   return jsonResult(details, { structuredContent: details, isError });
 }
 
-export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): HarnessTool[] {
+/** Steward actions on the job behind a claimed objective: inspect it, or test/re-run it under live job policy. */
+const stewardCronActions = new Set(["get", "runs", "test", "run"]);
+
+/**
+ * `stewardCronJobs` resolves the exact `(cronJobId, cronJobInstanceId)` pairs an in-flight Steward turn (by its
+ * harness-issued session key) claimed through live cron objectives.
+ */
+export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig,
+  stewardCronJobs?: (sessionKey: string) => readonly { cronJobId: string; cronJobInstanceId: string }[]): HarnessTool[] {
   const cron: HarnessTool = {
     name: cronToolNames[0],
     label: "Cron",
@@ -69,14 +78,19 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       const commandDenied = "Command cron denied by permissions.cron.allowCommandPayload";
       const processDenied = "Command cron or shell trigger requires process";
       const caller = verifiedHandle(authority.principal);
-      const accessError = (candidate: CronJob): string | undefined => {
+      // A Steward turn reaches the one job incarnation behind its claimed objective, never by creator string or manageAll.
+      const stewardJobs = stewardCronActions.has(action) ? stewardCronJobs?.(ctx.sessionKey) ?? [] : [];
+      const stewardBound = (candidate: CronJobInstance) => !candidate.ownerPluginId && stewardJobs.some(({ cronJobId, cronJobInstanceId }) =>
+        cronJobId === candidate.id && cronJobInstanceId === candidate.instanceId);
+      const ownAccess = (candidate: CronJobInstance): boolean => {
         const capped = strict || candidate.toolCap !== undefined || candidate.policyName !== undefined;
         const owned = capped
           ? caller !== undefined && scheduler.isCreator(candidate, caller, resolved.personId)
           : principal.userId !== undefined && candidate.createdBy === principal.userId;
-        if (!(manageAll && (!capped || grant.isOwner)) && (!owned || candidate.ownerPluginId)) {
-          return "Cron job access denied";
-        }
+        return (manageAll && (!capped || grant.isOwner)) || (owned && !candidate.ownerPluginId);
+      };
+      const accessError = (candidate: CronJobInstance): string | undefined => {
+        if (!ownAccess(candidate) && !stewardBound(candidate)) return "Cron job access denied";
         if (!canRunCommand && (candidate.payloadKind === "command" || candidate.triggerScript != null)) return commandDenied;
       };
       const visibleJobs = (includeDisabled?: boolean) =>
@@ -85,6 +99,14 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         const error = accessError(job);
         if (error) return denied(error);
         if (job.ownerPluginId && (action === "update" || action === "remove")) return denied("Cron job is managed by a plugin");
+        if (!ownAccess(job)) {
+          // Steward-bound access only: a test never persists trigger state (that is an edit), and without agentic outreach
+          // (no outbound send tools) a re-run never announces.
+          if (action === "test" && persistState) return denied("A Steward cron test cannot persist trigger state");
+          if (action === "run" && job.deliveryMode === "announce" && cfg.objectives.steward.outreachPolicy !== "agentic") {
+            return denied("A Steward cannot re-run an announcing cron job unless objectives.steward.outreachPolicy is agentic");
+          }
+        }
       }
       if (!canRunCommand && (fields.payloadKind === "command" || fields.triggerScript != null)) return denied(commandDenied);
       switch (action) {

@@ -198,6 +198,10 @@ const authCodes = /^(?:invalid_api_key|authentication_error|permission_error|una
 const contextCodes = /^(?:context_length_exceeded|context_window_exceeded|string_above_max_length|request_too_large)$/i;
 const policyCodes = /^(?:content_policy_violation|content_filter|policy_violation|safety)$/i;
 const unavailableCodes = /^(?:model_not_found|unsupported_model|unknown_model|invalid_model|model_not_available|unsupported_image|unsupported_frame|unsupported_fork|ENOENT_EXECUTABLE)$/i;
+/** Structured provider-side faults: transient whatever HTTP status a proxy (e.g. codex-lb's 403) wraps them in. */
+const serverFaultCodes = /^(?:server_error|upstream_error|api_error)$/i;
+/** A response stream cut off before completion: a transport break, retryable like a dropped connection. */
+const streamIncompleteCodes = /^stream_incomplete$/i;
 /** Structured unknown-model codes: the endpoint is healthy whatever HTTP status (400 or 404) carries them. */
 const modelUnavailableCodes = /^(?:model_not_found|unsupported_model|unknown_model|invalid_model|model_not_available)$/i;
 
@@ -224,6 +228,10 @@ export function classifyRunnerFailure(err: unknown, context: { stage?: RunnerFai
   if (codes.includes(POOL_UNAVAILABLE)) return failure("pool_unavailable", "endpoint", true, stage, { ...extra, code: POOL_UNAVAILABLE });
   if (has(contextCodes)) return failure("context_overflow", "turn", false, stage, extra);
   if (has(policyCodes)) return failure("policy_denied", "turn", false, stage, extra);
+  // A structured provider fault outranks a proxy's 401/403 (or a missing status), never 402/429 or an explicit auth or
+  // billing code beside it.
+  if (has(serverFaultCodes) && (status === undefined || status === 401 || status === 403) && !has(authCodes) && !has(billingCodes)) return failure("server_error", "endpoint", true, stage, extra);
+  if (has(streamIncompleteCodes)) return failure("network", "endpoint", true, stage, extra);
   if (status === 402 || has(billingCodes)) return failure("billing", "credential", false, stage, extra);
   if (status === 401 || status === 403 || has(authCodes)) return failure("auth_invalid", "credential", false, stage, extra);
   if (status === 429 || has(rateLimitCodes)) return failure("rate_limit", "endpoint", true, stage, extra);

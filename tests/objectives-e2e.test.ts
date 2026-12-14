@@ -1263,3 +1263,98 @@ test("a blocked needs_user/needs_third_party objective with nothing new since it
   assert.equal(woke.dispatched, 1);
   assert.equal(harness.turnsFor("objective-steward:").length, 1);
 });
+
+test("a steward turn may inspect and re-run only the cron job incarnation behind its claimed objective", async (t) => {
+  const { daemon, harness, raw } = await fixture(t);
+  // Operator-created jobs: the Steward acts with the objective's frozen ceiling, never as the job's creator.
+  const add = (name: string) => daemon.cron.upsertJob({ name, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: `run ${name}`, objectiveMode: "on_failure" }).id;
+  const target = add("Steward target");
+  const other = add("Steward other");
+  let healthy = false;
+  harness.handlers.push((req) => {
+    if (req.lane === "cron" && !healthy) throw new Error("cron payload failed");
+    return undefined;
+  });
+  for (const id of [target, other]) assert.equal((await daemon.cron.runNow(id)).status, "error");
+  const [tracked] = daemon.db.listObjectives({ cronJobId: target });
+  const [untracked] = daemon.db.listObjectives({ cronJobId: other });
+  raw.prepare("UPDATE objectives SET next_check_at = NULL WHERE objective_id = ?").run(untracked.objectiveId);
+  raw.prepare("UPDATE objectives SET next_check_at = ? WHERE objective_id = ?").run(Date.now() - 1, tracked.objectiveId);
+
+  const seen: Record<string, ToolResult> = {};
+  harness.handlers.unshift(async (req, call) => {
+    if (!req.sessionKey.startsWith("objective-steward:")) return;
+    seen.get = await call("cron", { action: "get", jobId: target });
+    seen.runs = await call("cron", { action: "runs", jobId: target });
+    seen.getOther = await call("cron", { action: "get", jobId: other });
+    seen.list = await call("cron", { action: "list" });
+    seen.update = await call("cron", { action: "update", jobId: target, payloadText: "rewritten" });
+    seen.test = await call("cron", { action: "test", jobId: target });
+    seen.persist = await call("cron", { action: "test", jobId: target, persistState: true });
+    healthy = true;
+    seen.run = await call("cron", { action: "run", jobId: target });
+    return "NO_REPLY";
+  });
+  assert.equal((await daemon.steward.sweep()).dispatched, 1);
+  assert.equal(detailsOf<{ job: { id: string } }>(seen.get).job.id, target);
+  assert.ok(detailsOf<{ runs: { jobId: string }[] }>(seen.runs).runs.every(({ jobId }) => jobId === target));
+  assert.match(errorText(seen.getOther), /access denied/i);
+  assert.deepEqual(detailsOf<{ jobs: unknown[] }>(seen.list).jobs, []);
+  assert.match(errorText(seen.update), /access denied/i);
+  assert.equal(detailsOf<{ jobId: string }>(seen.test).jobId, target);
+  assert.match(errorText(seen.persist), /cannot persist trigger state/);
+  assert.equal(detailsOf<{ run: { status: string } }>(seen.run).run.status, "ok");
+  assert.equal(daemon.db.getObjective(tracked.objectiveId)?.status, "achieved");
+  assert.equal(daemon.cron.getJob(target)?.payloadText, "run Steward target");
+});
+
+/** One operator-created cron job whose failed run left a due objective; `steward` runs as the Steward turn's body. */
+async function stewardOnFailedCronJob(t: TestContext, fields: Record<string, unknown>,
+  steward: (call: Call, jobId: string, daemon: OodaDaemon) => Promise<void>) {
+  const { daemon, harness, raw } = await fixture(t);
+  const jobId = daemon.cron.upsertJob({ name: "Steward job", scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "run steward job", objectiveMode: "on_failure", ...fields }).id;
+  harness.handlers.push((req) => {
+    if (req.lane === "cron") throw new Error("cron payload failed");
+    return undefined;
+  });
+  assert.equal((await daemon.cron.runNow(jobId)).status, "error");
+  const [objective] = daemon.db.listObjectives({ cronJobId: jobId });
+  raw.prepare("UPDATE objectives SET next_check_at = ? WHERE objective_id = ?").run(Date.now() - 1, objective.objectiveId);
+  harness.handlers.unshift(async (req, call) => {
+    if (!req.sessionKey.startsWith("objective-steward:")) return;
+    await steward(call, jobId, daemon);
+    return "NO_REPLY";
+  });
+  assert.equal((await daemon.steward.sweep()).dispatched, 1);
+}
+
+test("a steward turn cannot re-run an announcing cron job unless outreach is agentic", async (t) => {
+  const seen: Record<string, ToolResult> = {};
+  await stewardOnFailedCronJob(t, { deliveryMode: "announce", deliveryMedium: "slack", deliveryChannel: "C-room" }, async (call, jobId, daemon) => {
+    seen.get = await call("cron", { action: "get", jobId });
+    // A non-agentic Steward never gets the cron tool; a hot reload mid-turn (applied in place) must still stop the announce.
+    const { objectives } = daemon.cfg;
+    daemon.cfg.objectives = { ...objectives, steward: { ...objectives.steward, outreachPolicy: "owner_only" } };
+    seen.run = await call("cron", { action: "run", jobId });
+  });
+  assert.equal(detailsOf<{ job: { deliveryMode: string } }>(seen.get).job.deliveryMode, "announce");
+  assert.match(errorText(seen.run), /unless objectives\.steward\.outreachPolicy is agentic/);
+});
+
+test("a steward turn loses cron access when its job is deleted and recreated under the same id", async (t) => {
+  const seen: Record<string, ToolResult> = {};
+  await stewardOnFailedCronJob(t, {}, async (call, jobId, daemon) => {
+    seen.before = await call("cron", { action: "get", jobId });
+    // A store-level delete keeps the objective live, so only the (jobId, instanceId) binding stands in the way.
+    const { instanceId: _instanceId, ...previous } = daemon.cron.getJob(jobId)!;
+    daemon.db.deleteCronJob(jobId);
+    daemon.cron.upsertJob({ ...previous, id: jobId });
+    seen.after = await call("cron", { action: "get", jobId });
+    seen.run = await call("cron", { action: "run", jobId });
+  });
+  assert.equal(detailsOf<{ job: { name: string } }>(seen.before).job.name, "Steward job");
+  assert.match(errorText(seen.after), /access denied/i);
+  assert.match(errorText(seen.run), /access denied/i);
+});

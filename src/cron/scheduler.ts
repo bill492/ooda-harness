@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { MediumDeliveryTarget, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import type { MediumDeliveryTarget, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { Cron } from "croner";
 import { canRunCommandCron, validateFallbackTargets } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import type { HarnessEventBus } from "../core/events.ts";
+import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
 import { trackPending } from "../core/queue.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { isDuration, startTimer } from "../core/timer.ts";
@@ -94,6 +95,15 @@ class CronAuthorizationError extends Error {}
 
 function isMissingFile(err: unknown): boolean {
   return !!err && typeof err === "object" && "code" in err && err.code === "ENOENT";
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => { cancel(); signal.removeEventListener("abort", done); resolve(); };
+    const cancel = startTimer(ms, done);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 function newRun(jobId: string, startedAt = Date.now()): RunResult {
@@ -519,7 +529,8 @@ export class CronScheduler {
           const run = newRun(job.id, now);
           const nextRunAt = job.scheduleKind === "at" ? null : nextRun(job, now);
           if (this.db.claimCronSlot(job, run, nextRunAt)) {
-            void this.track(job, { run, nextRunAt })
+            // The claim stamps updated_at; only a later write (an edit) may differ from this snapshot.
+            void this.track({ ...job, updatedAt: run.startedAt }, { run, nextRunAt })
               .catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
           }
         } catch (err) {
@@ -667,6 +678,8 @@ export class CronScheduler {
       }
       if (!slot) this.db.recordCronRun(run, job.instanceId); // Manual runs and heartbeat do not consume a persisted slot.
       const isolatedKey = job.sessionTarget === "isolated" ? `cron:${job.id}:${run.id}` : undefined;
+      /** A one-shot slot paused by shutdown/maintenance mid-hold stays due (its claim cleared `next_run_at`). */
+      let rearm: number | undefined;
       let objectivePolicy: ReturnType<CronScheduler["jobPolicy"]>;
       let policyResolved = false;
       try {
@@ -735,39 +748,61 @@ export class CronScheduler {
             };
             // A background task announcing to a room must not load private bootstrap files.
             const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel;
-            const current = this.liveJobPolicy(job, caller);
-            this.assertTargetScope(job, current);
-            if (current) this.engine.assertToolPolicyRunner(job.runner ?? undefined, current.grant, { jobId: job.id });
-            const dispatchPolicy = current && { ...current, grant: {
-              ...current.grant, allowed: new Set([...current.grant.allowed].filter((name) => !policy || policy.grant.allowed.has(name))),
-              guarded: new Set([...current.grant.guarded, ...policy?.grant.guarded ?? []]),
-            } };
-            objectivePolicy = dispatchPolicy;
-            const sessionKey = isolatedKey ?? (job.sessionTarget === "main" ? cronSessionKey(job)
-              : this.db.getSessionById(job.sessionTarget)?.sessionKey ?? cronSessionKey(job));
-            let unbind: (() => void) | undefined;
-            const turn = await this.engine.runTurn({
-              onRunStart: runId => { unbind = bindCronWakeClaim(runId, job, sessionKey); },
-              sessionKey, prompt, cleanUserText: payload, runner: job.runner ?? undefined, model: job.model ?? undefined,
-              provider: job.provider ?? undefined,
-              // A job chain (including []) replaces runtime.fallbacks; a job that pins its route never widens to it.
-              ...(job.fallbacks !== undefined && { fallbacks: job.fallbacks }),
-              ...((job.runner != null || job.model != null || job.provider != null) && { explicitPin: true }),
-              thinkingLevel: job.thinking ?? undefined,
-              lane, jobId: job.id,
-              timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal,
-              principal: publicDelivery ? { ...source, chatType: "channel" } : source, originPrincipal: caller?.originPrincipal ?? source,
-              ...(dispatchPolicy && {
-                capToolNames: [...dispatchPolicy.grant.allowed], guardToolNames: [...dispatchPolicy.grant.guarded],
-                toolAuthority: dispatchPolicy.authority, toolConstraints: dispatchPolicy.constraints,
-              }),
-            }).finally(() => unbind?.());
-            run.sessionId = turn.sessionId;
-            turnRunId = turn.runId;
-            output = turn.text;
-            noReply = turn.noReply ?? false;
-            run.summary = output || null;
-            if (turn.aborted) throw new Error("Agent turn aborted");
+            // A scheduler-owned slot (not an operator's run-now) is held through a retryable provider outage.
+            const holdable = !caller && (slot !== undefined || job.id === HEARTBEAT_CRON_ID);
+            const heldSince = Date.now();
+            // A held slot's retry replays its own failed prompt instead of committing another copy into the session.
+            const retryHandle = {};
+            let turn: RunnerTurnResult | undefined;
+            for (let retries = 0; !turn; retries++) {
+              const current = this.liveJobPolicy(job, caller);
+              this.assertTargetScope(job, current);
+              if (current) this.engine.assertToolPolicyRunner(job.runner ?? undefined, current.grant, { jobId: job.id });
+              const dispatchPolicy = current && { ...current, grant: {
+                ...current.grant, allowed: new Set([...current.grant.allowed].filter((name) => !policy || policy.grant.allowed.has(name))),
+                guarded: new Set([...current.grant.guarded, ...policy?.grant.guarded ?? []]),
+              } };
+              objectivePolicy = dispatchPolicy;
+              const sessionKey = isolatedKey ?? (job.sessionTarget === "main" ? cronSessionKey(job)
+                : this.db.getSessionById(job.sessionTarget)?.sessionKey ?? cronSessionKey(job));
+              let unbind: (() => void) | undefined;
+              try {
+                turn = await this.engine.runTurn({
+                  onRunStart: runId => { unbind = bindCronWakeClaim(runId, job, sessionKey); },
+                  sessionKey, prompt, cleanUserText: payload, runner: job.runner ?? undefined, model: job.model ?? undefined,
+                  provider: job.provider ?? undefined,
+                  // Like a profile, a job's runner/provider/model is its primary route, not a strict pin: absent a job chain
+                  // it inherits runtime.fallbacks; a job chain replaces it, and `fallbacks: []` is the strict pin.
+                  ...(job.fallbacks !== undefined && { fallbacks: job.fallbacks }),
+                  thinkingLevel: job.thinking ?? undefined,
+                  lane, jobId: job.id,
+                  timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal, retryHandle,
+                  principal: publicDelivery ? { ...source, chatType: "channel" } : source, originPrincipal: caller?.originPrincipal ?? source,
+                  ...(dispatchPolicy && {
+                    capToolNames: [...dispatchPolicy.grant.allowed], guardToolNames: [...dispatchPolicy.grant.guarded],
+                    toolAuthority: dispatchPolicy.authority, toolConstraints: dispatchPolicy.constraints,
+                  }),
+                }).finally(() => unbind?.());
+              } catch (err) {
+                const hold = holdable ? await this.holdForOutage(job, err, retries, heldSince) : undefined;
+                if (!hold) throw err;
+                if (hold !== "retry") {
+                  // Shutdown, maintenance or a job change ends the hold like a restart would: interrupted, never a failure objective.
+                  run.status = "interrupted";
+                  if (hold === "paused" && slot && job.scheduleKind === "at") rearm = job.nextRunAt ?? undefined;
+                  run.error = `Held for a provider outage, released by shutdown, maintenance or a job change: ${errorMessage(err)}`;
+                  break;
+                }
+              }
+            }
+            if (turn) {
+              run.sessionId = turn.sessionId;
+              turnRunId = turn.runId;
+              output = turn.text;
+              noReply = turn.noReply ?? false;
+              run.summary = output || null;
+              if (turn.aborted) throw new Error("Agent turn aborted");
+            }
           }
         }
         if (run.status === "running") {
@@ -795,13 +830,13 @@ export class CronScheduler {
       catch (err) { console.error(`[cron objective] ${job.id}:`, errorMessage(err)); }
       try {
         // One transaction: the terminal run, the job's last_* fields, and its failure/recovery objective.
-        const settled = this.db.settleCronRun(run, job, { skip, objective });
+        const settled = this.db.settleCronRun(run, job, { skip, objective, rearm });
         if (settled.closed) this.notifyCronObjectiveClosed(settled.closed.objectiveId, "Cron job recovered");
       } catch (err) {
         if (objective === undefined) throw err;
         // Never lose the terminal run because the objective write failed: settle the run alone, then report.
         console.error(`[cron objective] ${job.id}:`, errorMessage(err));
-        this.db.settleCronRun(run, job, { skip });
+        this.db.settleCronRun(run, job, { skip, rearm });
       }
       this.onRunSettled?.(job, run);
       if (isolatedKey && run.sessionId) {
@@ -811,6 +846,34 @@ export class CronScheduler {
     } finally {
       this.runningJobs.delete(job.instanceId);
     }
+  }
+
+  /**
+   * Holds a scheduled slot through a retryable provider outage that tripped no effect barrier, instead of settling it
+   * as an error: waits until routes may recover (`outageHoldUntil`, never faster than the poll cadence), then the
+   * caller re-runs the turn in the same slot. Undefined when the failure stands (not an outage, a possible effect, or
+   * `cron.outageRetry` exhausted); "paused" when shutdown or maintenance ends the hold; "released" when a job change
+   * (edit, disable, removal, a disabled or re-targeted heartbeat) does, so a stale snapshot never re-runs.
+   */
+  private async holdForOutage(job: CronJobInstance, err: unknown, retries: number, heldSince: number): Promise<"retry" | "paused" | "released" | undefined> {
+    const { enabled, maxRetries, maxHoldSec } = this.cfg.cron.outageRetry;
+    const outage = enabled && !isEffectBarrierTripped(err) ? retryableOutage(err) : undefined;
+    if (!outage || (maxRetries > 0 && retries >= maxRetries)) return undefined;
+    const now = Date.now();
+    const until = Math.max(outageHoldUntil(this.cfg, this.db, outage, now), now + this.cfg.cron.pollIntervalMs);
+    if (maxHoldSec > 0 && until - heldSince > maxHoldSec * 1000) return undefined;
+    console.warn(`[cron] ${job.id}: provider outage (${outage.kind}); slot held until ${new Date(until).toISOString()}`);
+    const released = () => this.shutdown.signal.aborted || this.isQuiescing();
+    while (!released() && Date.now() < until) await sleep(Math.min(until - Date.now(), this.cfg.cron.pollIntervalMs), this.shutdown.signal);
+    if (released()) return "paused";
+    if (job.id === HEARTBEAT_CRON_ID) {
+      const { enabled: on, everySec, policyName, targetChannel, targetMedium } = this.cfg.cron.heartbeat;
+      return on && everySec > 0 && policyName === job.policyName && targetChannel === job.deliveryChannel
+        && targetMedium === job.deliveryMedium ? "retry" : "released";
+    }
+    // An edit keeps the instance but moves updatedAt.
+    const live = this.getJob(job.id);
+    return live?.instanceId === job.instanceId && live.updatedAt === job.updatedAt && live.enabled ? "retry" : "released";
   }
 
   private async evaluateCronTrigger(job: CronJobInstance, persistState: boolean, runId: string, caller?: ToolCallContext): Promise<GateReceipt> {

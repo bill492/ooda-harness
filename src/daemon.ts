@@ -387,7 +387,7 @@ export class OodaDaemon {
       this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
     };
     this.cron.onRunSettled = (job, run) => { this.observe.emitCronRun(job, run); };
-    if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
+    if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg, (sessionKey) => this.steward.stewardCronJobs(sessionKey)));
     this.api = new LocalApiServer(cfg, this.engine, this.db, this.transcripts, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
       quiesce: (options) => this.quiesce(options),

@@ -1371,6 +1371,8 @@ export class StateDb {
    */
   settleCronRun(run: CronRunRecord, job: CronJobInstance, opts: {
     skip?: { from: number; to: number | null };
+    /** Re-arm a one-shot whose claimed slot was paused (shutdown/maintenance), unless the job changed since the claim. */
+    rearm?: number;
     objective?: { kind: "success" } | { kind: "failure"; input: objectives.CronFailureObjectiveInput; defaultMode: CronObjectiveMode };
   } = {}): { closed: ObjectiveRecord | null; upserted: { objective: ObjectiveRecord; created: boolean } | null } {
     return this.write(() => {
@@ -1382,6 +1384,9 @@ export class StateDb {
         WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ? AND schedule_kind <> 'at'
           AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
         .run(skip.to, job.id, job.instanceId, skip.from, job.scheduleKind, job.scheduleExpr, job.timezone);
+      if (opts.rearm !== undefined && job.scheduleKind === "at") this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?
+        WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at IS NULL AND schedule_kind = 'at' AND updated_at = ?`)
+        .run(opts.rearm, job.id, job.instanceId, job.updatedAt);
       const result = { closed: null as ObjectiveRecord | null, upserted: null as { objective: ObjectiveRecord; created: boolean } | null };
       const objective = opts.objective;
       if (!objective) return result;
