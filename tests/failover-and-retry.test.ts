@@ -365,6 +365,26 @@ test("scheduled route pins are visible and an explicit backup takes over on a pr
   assert.equal(routes(), undefined, "the job now inherits runtime fallbacks and needs no override diagnostics");
 });
 
+test("an unpinned scheduled turn does not replay a mutating tool after a provider 403", { timeout: 30_000 }, async (t) => {
+  const primary = await provider(t, (body) => JSON.stringify(body.input).includes("function_call_output")
+    ? { error: { status: 403, body: { message: "Invalid response status" } } }
+    : { call: { name: "send_email", args: { to: "fixture@example.invalid" } } });
+  const backup = await provider(t, () => "must not reach backup");
+  const { daemon, start, executed } = await fixture(t, (cfg) => {
+    usePiProviders(cfg, primary.baseUrl, backup.baseUrl);
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.cron.enabled = false;
+  });
+  await start();
+  const job = daemon.cron.upsertJob({ scheduleKind: "cron", scheduleExpr: "0 0 * * *", payloadKind: "agentTurn",
+    payloadText: "Run the fixture tool", deliveryMode: "none", enabled: false, sessionTarget: "isolated" });
+  const run = await daemon.cron.runNow(job.id);
+  assert.equal(run.status, "error");
+  assert.match(run.error!, /403/);
+  assert.deepEqual(executed, ["send_email:fixture@example.invalid"]);
+  assert.equal(backup.requests.length, 0, "the inherited route cannot replay a potentially mutating turn");
+});
+
 test("a restricted non-owner turn never falls back to an unenforced CLI", { timeout: 30_000 }, async (t) => {
   const primary = await provider(t, () => poolDown);
   const cli = new MockCli();
