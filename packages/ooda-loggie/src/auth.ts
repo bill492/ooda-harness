@@ -63,6 +63,15 @@ export class LoggieRequestError extends Error {
   constructor() { super("Loggie request failed"); }
 }
 
+/** Named TimeoutError so callers can tell a deadline from a network failure; still a LoggieRequestError for retry logic. */
+export class LoggieTimeoutError extends LoggieRequestError {
+  constructor() {
+    super();
+    this.name = "TimeoutError";
+    this.message = "Loggie request timed out";
+  }
+}
+
 export class LoggieResponseSizeError extends Error {
   constructor() { super("Loggie response exceeds the configured size limit"); }
 }
@@ -159,11 +168,15 @@ export async function resolveAuth(
       }
       const requestHeaders = new Headers(init?.headers);
       for (const [name, value] of Object.entries(headers)) requestHeaders.set(name, value);
-      const timeout = AbortSignal.timeout(timeoutMs);
-      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      // 0 means unlimited; AbortSignal.timeout(0) would abort immediately.
+      const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+      const signal = init?.signal && timeout ? AbortSignal.any([init.signal, timeout]) : init?.signal ?? timeout;
       try {
         return await fetch(url, { ...init, headers: requestHeaders, redirect: "manual", signal });
       } catch {
+        // Like fetch, surface the caller's own abort reason; never the URL-bearing network error.
+        if (init?.signal?.aborted) throw init.signal.reason;
+        if (timeout?.aborted) throw new LoggieTimeoutError();
         throw new LoggieRequestError();
       }
     },

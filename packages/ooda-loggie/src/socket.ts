@@ -8,6 +8,7 @@ import { record, string } from "./state.ts";
 
 const approvalEvent = "control.action_approval.resolved";
 const bundleEvent = "control.policy_bundle.updated";
+const linearEvents = new Set(["linear.agent.delivery", "linear.agent.control"]);
 type Progress = { durable: string; busy: boolean; drain?: () => void };
 
 export interface LoggieEvent {
@@ -71,12 +72,14 @@ export class LoggieSocket {
   readonly #onEvent: (event: LoggieEvent, signal: AbortSignal) => Promise<void>;
   readonly #onApproval: (payload: unknown, aggregateId?: string) => void;
   readonly #onBundle?: () => void;
+  readonly #onLinear?: (event: LoggieEvent) => void;
 
   constructor(
     config: LoggieConfig, client: LoggieClient, logger: OodaLogger,
     onEvent: (event: LoggieEvent, signal: AbortSignal) => Promise<void>,
     onApproval: (payload: unknown, aggregateId?: string) => void,
     onBundle?: () => void,
+    onLinear?: (event: LoggieEvent) => void,
   ) {
     this.#config = config;
     this.#client = client;
@@ -84,6 +87,7 @@ export class LoggieSocket {
     this.#onEvent = onEvent;
     this.#onApproval = onApproval;
     this.#onBundle = onBundle;
+    this.#onLinear = onLinear;
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -229,9 +233,12 @@ export class LoggieSocket {
         // Decisions may unblock the very turn holding the durable event queue.
         if (matchesProfile && event.type === approvalEvent) this.#onApproval(event.payload, event.aggregateId);
         if (matchesProfile && event.type === bundleEvent) this.#onBundle?.();
+        // Linear work is server-leased, not cursor-owned: a stop must never wait behind the queue.
+        const linear = matchesProfile && linearEvents.has(event.type) && this.#onLinear !== undefined;
+        if (linear) this.#onLinear?.(event);
         enqueue(async () => {
           if (BigInt(event.cursor) <= BigInt(progress.durable)) return;
-          if (matchesProfile && event.type !== approvalEvent && !(event.type === bundleEvent && this.#onBundle)) {
+          if (matchesProfile && !linear && event.type !== approvalEvent && !(event.type === bundleEvent && this.#onBundle)) {
             await this.#onEvent(event, signal);
           }
           signal.throwIfAborted();

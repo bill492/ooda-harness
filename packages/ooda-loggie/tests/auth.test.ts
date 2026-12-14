@@ -3,7 +3,8 @@ import { chmod, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { resolveAuth } from "../src/auth.ts";
+import { createServer } from "node:http";
+import { LoggieRequestError, resolveAuth } from "../src/auth.ts";
 import { parseConfig } from "../src/config.ts";
 
 test("saved credentials stay paired with their server; overrides never inherit a saved URL", async t => {
@@ -86,4 +87,20 @@ test("legacy saved auth and defaults work; missing or malformed secrets never en
   await assert.rejects(resolveAuth(parseConfig({ token: "dummy", baseUrl: "https://user:secret@example.test" }), {
     home, env: {},
   }), (error: unknown) => error instanceof Error && error.message === "Invalid Loggie baseUrl");
+});
+
+test("request timeouts: 0 is unlimited, a deadline is a TimeoutError, and a caller abort keeps its own reason", async t => {
+  const server = createServer((_req, res) => { setTimeout(() => res.end("{}"), 60); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  const client = await resolveAuth(parseConfig({ token: "dummy", baseUrl: `http://127.0.0.1:${address.port}` }), { env: {} });
+  assert.equal((await client.request("/slow", undefined, 0)).status, 200);
+  await assert.rejects(client.request("/slow", undefined, 10), (error: unknown) =>
+    error instanceof LoggieRequestError && error.name === "TimeoutError" && !String(error.message).includes("127.0.0.1"));
+  const caller = new AbortController();
+  const reason = new Error("caller cancelled");
+  setTimeout(() => caller.abort(reason), 10);
+  await assert.rejects(client.request("/slow", { signal: caller.signal }, 0), (error: unknown) => error === reason);
 });

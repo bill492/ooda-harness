@@ -9,11 +9,16 @@ import type { LoggieClient } from "./auth.ts";
 import { parseConfig } from "./config.ts";
 import type { LoggieConfig } from "./config.ts";
 import { ControlBundle, ControlBundleRollbackError } from "./control-bundle.ts";
+import { createLinearClient } from "./linear/client.ts";
+import { createLinearDispatcher } from "./linear/dispatch.ts";
+import { LinearRuns } from "./linear/run-context.ts";
+import { createLinearRunner, type LinearRunner } from "./linear/runner.ts";
 import { ingestMeeting } from "./meetings.ts";
 import { emitLoggieSignal } from "./signals.ts";
 import { LoggieSocket } from "./socket.ts";
 import { record } from "./state.ts";
 import { ToolCatalog } from "./tool-catalog.ts";
+import { createLoggieTools } from "./tools.ts";
 
 function createCoalescedTask(signal: AbortSignal, run: () => Promise<void>) {
   let task: Promise<void> | undefined;
@@ -38,6 +43,10 @@ function createCoalescedTask(signal: AbortSignal, run: () => Promise<void>) {
 class LoggieRuntime {
   readonly approvals?: Approvals;
   readonly audit?: ActionLogs;
+  readonly client: LoggieClient;
+  readonly config: LoggieConfig;
+  readonly linearRuns = new LinearRuns();
+  #linear?: LinearRunner;
   readonly #bundleSync?: ReturnType<typeof createCoalescedTask>;
   readonly #catalogSync?: ReturnType<typeof createCoalescedTask>;
   readonly #controller = new AbortController();
@@ -52,6 +61,8 @@ class LoggieRuntime {
   #retryMs: number;
 
   constructor(config: LoggieConfig, client: LoggieClient, host: OodaHostContext) {
+    this.config = config;
+    this.client = client;
     this.#config = config;
     this.#host = host;
     this.#retryMs = config.reconnectMinMs;
@@ -86,19 +97,36 @@ class LoggieRuntime {
         catch { if (!this.#signal.aborted) this.#host.logger.warn("Loggie tool catalog sync failed"); }
       });
     }
-    if (config.meetings.enabled || this.#bundleSync || this.approvals) {
+    if (config.meetings.enabled || config.linear.enabled || this.#bundleSync || this.approvals) {
       this.#socket = new LoggieSocket(config, client, host.logger,
         (event, signal) => event.type === "meeting.transcript.ready" ? ingestMeeting(event, config, client, host, signal)
           : emitLoggieSignal(host, client, event),
         (payload, aggregateId) => this.approvals?.resolved(payload, aggregateId),
-        () => this.refreshBundle());
+        () => this.refreshBundle(),
+        config.linear.enabled ? (event) => this.#linear?.handleEvent(event) : undefined);
     }
+  }
+
+  /** Aborted when this runtime stops, so in-flight tool requests and approval polls end with it. */
+  get signal(): AbortSignal {
+    return this.#signal;
+  }
+
+  get toolsEnabled(): boolean {
+    return this.#config.tools.enabled && !this.#signal.aborted;
   }
 
   async start(): Promise<void> {
     try { await this.audit?.start(); }
     catch { this.#host.logger.warn("Loggie action audit queue is unavailable"); }
     if (this.#signal.aborted) return;
+    if (this.#config.linear.enabled) {
+      const { client, config } = this;
+      this.#linear = createLinearRunner({
+        client: createLinearClient(client, config.linear), config: config.linear, profileId: client.profileId, logger: this.#host.logger,
+        dispatch: createLinearDispatcher({ client, config: config.linear, host: this.#host, runs: this.linearRuns }),
+      });
+    }
     this.#socketTask = this.#socket?.run(this.#signal).catch(() => {
       if (!this.#signal.aborted) this.#host.logger.warn("Loggie event monitor stopped unexpectedly");
     });
@@ -116,7 +144,7 @@ class LoggieRuntime {
     clearInterval(this.#poll);
     clearTimeout(this.#retry);
     // requestReload can itself call onConfigReload and stop this runtime.
-    await Promise.allSettled([this.#socketTask, this.#reloading ? undefined : this.#bundleSync?.current, this.#catalogSync?.current, this.audit?.stop()]);
+    await Promise.allSettled([this.#socketTask, this.#linear?.stop(), this.#reloading ? undefined : this.#bundleSync?.current, this.#catalogSync?.current, this.audit?.stop()]);
   }
 
   refreshCatalog(): void {
@@ -138,13 +166,14 @@ class LoggieRuntime {
   }
 }
 
-function register({ host, registerService, registerObservationSink }: OodaPluginApi): void {
+function register({ host, registerService, registerObservationSink, registerTool }: OodaPluginApi): void {
   let raw = host.pluginConfig;
   let runtime: LoggieRuntime | undefined;
   let disposeGuard: (() => void) | undefined;
   let sinkRegistered = false;
   let started = false;
   let tail = Promise.resolve();
+  for (const tool of createLoggieTools(() => runtime)) registerTool(tool);
   const serialize = (work: () => Promise<void>) => {
     const result = tail.then(work);
     tail = result.catch(() => {});
@@ -166,8 +195,8 @@ function register({ host, registerService, registerObservationSink }: OodaPlugin
 
   async function activate(config: LoggieConfig) {
     configureGuard(config.approvals.enabled);
-    if (!config.meetings.enabled && !config.controlBundle.enabled && !config.toolCatalog.enabled &&
-        !config.actionLogs.enabled && !config.approvals.enabled) return;
+    if (!config.meetings.enabled && !config.linear.enabled && !config.tools.enabled && !config.controlBundle.enabled &&
+        !config.toolCatalog.enabled && !config.actionLogs.enabled && !config.approvals.enabled) return;
     let client: LoggieClient;
     try { client = await resolveAuth(config); }
     catch (error) {
