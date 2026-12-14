@@ -2159,3 +2159,44 @@ test("a Pi subagent spawn splits an OpenClaw-style model ref and keeps a vendor 
   await waitForChild(f.subagents, spawn("anthropic/claude-opus-5-5", "openrouter").runId);
   assert.deepEqual([f.requests[2].provider, f.requests[2].model], ["openrouter", "anthropic/claude-opus-5-5"]);
 });
+
+test("report_progress steps reach the lifecycle bus and telemetry; legacy calls are unchanged; invalid steps are rejected", async (t) => {
+  const f = await fixture(t);
+  const milestones: Array<Extract<ChildLifecycleEvent, { type: "progress" }>> = [];
+  f.bus.on("child.lifecycle", (event) => { if (event.type === "progress" && event.activityKind === "milestone") milestones.push(event); });
+  const steps = [{ id: "a", title: " Scout ", status: "complete" }, { title: "Build", status: "in_progress", details: "tsc" }];
+  const rejected: string[] = [];
+  f.setResponse(async (req) => {
+    if (req.lane !== "subagent") return { text: "Acknowledged" };
+    const report = (args: Record<string, unknown>) => f.engine.executeTool("report_progress", { phase: "act", summary: "Building", ...args }, req);
+    assert.ok(!(await report({})).isError);
+    assert.ok(!(await report({ planTitle: "Ship it", steps })).isError);
+    assert.ok(!(await report({ steps: [{ title: "Verify", status: "complete" }] })).isError);
+    assert.ok(!(await report({})).isError); // legacy call preserves latest saved plan
+    for (const bad of [[{ title: "Build", status: "done" }], [{ title: "", status: "pending" }], [{ title: "   ", status: "pending" }], [{ status: "pending" }]]) {
+      const result = await report({ steps: bad });
+      assert.equal(result.isError, true, JSON.stringify(bad));
+      rejected.push(JSON.stringify(result.content));
+    }
+    return { text: "Done" };
+  });
+  const runId = spawnedId(await f.call("sessions_spawn", { task: "plan", wakeOnComplete: false }));
+  await waitForChild(f.subagents, runId);
+  const expected = [{ id: "a", title: "Scout", status: "complete" }, { title: "Build", status: "in_progress", details: "tsc" }];
+  const replaced = [{ title: "Verify", status: "complete" }];
+  assert.deepEqual(milestones.map(({ statusText, steps, planTitle }) => ({ statusText, steps, planTitle })), [
+    { statusText: "[act] Building", steps: undefined, planTitle: undefined },
+    { statusText: "[act] Building", steps: expected, planTitle: "Ship it" },
+    { statusText: "[act] Building", steps: replaced, planTitle: undefined },
+    { statusText: "[act] Building", steps: undefined, planTitle: undefined },
+  ]);
+  assert.ok(!("steps" in milestones[0]) && !("planTitle" in milestones[0]), "legacy progress carries no plan fields");
+  assert.equal(rejected.length, 4);
+  assert.match(rejected[2], /non-empty title/);
+  const child = f.db.getChildRun(runId);
+  assert.deepEqual([child?.telemetry?.steps, child?.telemetry?.planTitle], [replaced, undefined]);
+  const fullSummary = f.subagents.statusSummary(child!);
+  assert.deepEqual([fullSummary.steps, fullSummary.planTitle], [replaced, undefined]);
+  const preview = f.subagents.listStatus(f.parent.sessionId).children.find((item) => item.runId === runId);
+  assert.ok(preview && !("steps" in preview) && !("planTitle" in preview), "preview omits full plan steps");
+});

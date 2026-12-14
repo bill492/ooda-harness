@@ -45,9 +45,14 @@ const count = Type.Integer({ minimum: 0 });
 const status = Type.String(); // The SDK's child status is open.
 const childRef = { runId: text, childSessionId: text, status };
 const objectiveIdField = Type.Optional(text);
+const progressStep = Type.Object({
+  id: Type.Optional(text), title: text, details: Type.Optional(Type.String()),
+  status: literals(["pending", "in_progress", "complete", "error"]),
+});
+const planFields = { steps: Type.Optional(Type.Array(progressStep)), planTitle: Type.Optional(Type.String()) };
 const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
-  progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
+  progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText, ...planFields,
   parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()),
   parentAccountId: Type.Optional(nullableText),
   provider: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
@@ -70,7 +75,7 @@ const summaryFields = {
   resultText: nullableText, error: nullableText,
   depth: Type.Union([count, Type.Null()]), profile: nullableText, phase: nullableText,
   progressNote: nullableText, lastTool: nullableText, elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
-  unconsumedParentMessageCount: count,
+  unconsumedParentMessageCount: count, ...planFields,
   /** Active health alerts of a running worker (STALL / ERROR_LOOP badges, rabbit-hole monitor). */
   alerts: Type.Optional(Type.Array(Type.String())),
   /** A preview was clipped to `subagents.statusPreviewChars`; `status` returns the full text. */
@@ -271,11 +276,11 @@ export function createSubagentAndSessionTools(
       runId: text, resolution: Type.Optional(orchestratorResolutionSchema), note: Type.Optional(Type.String()),
     }), ({ runId, resolution, note }, ctx) => result(subagents.resolve(ctx.sessionId, runId, resolution ?? "dismissed", note, ctx)),
     Type.Object({ resolved: Type.Literal(true), runId: text, resolution: orchestratorResolutionSchema, note: nullableText }))),
-    { ...tool(names.progress, "Update live progress without waking your parent.", Type.Object({
-      phase: text, summary: text,
-    }), ({ phase, summary }, ctx) => {
+    { ...tool(names.progress, "Update live progress without waking your parent. For multi-step work, pass the full current plan as `steps` on every call.", Type.Object({
+      phase: text, summary: text, ...planFields,
+    }), ({ phase, summary, steps, planTitle }, ctx) => {
       if (ctx.lane !== "subagent") return fail("report_progress is only available in a subagent turn");
-      subagents.reportProgress(ctx.sessionId, phase, summary);
+      subagents.reportProgress(ctx.sessionId, phase, summary, steps && { steps, planTitle });
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })), isAvailable: ({ lane }) => lane === "subagent" },
     { ...tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({

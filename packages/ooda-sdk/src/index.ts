@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 10;
+export const OODA_PLUGIN_API_MINOR = 11;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -1105,6 +1105,15 @@ export interface ChildRunInfo {
   error: string | null;
 }
 
+export type ChildProgressStepStatus = "pending" | "in_progress" | "complete" | "error";
+/** One step of a child's self-reported plan (SDK 1.11). */
+export interface ChildProgressStep {
+  id?: string;
+  title: string;
+  status: ChildProgressStepStatus;
+  details?: string;
+}
+
 /** Open in SDK 1.x; tolerate unknown event types. */
 export type ChildLifecycleEvent =
   | { type: "spawned"; child: ChildRunInfo }
@@ -1121,6 +1130,9 @@ export type ChildLifecycleEvent =
       isError?: boolean;
       durationMs?: number;
       statusText?: string;
+      /** SDK 1.11: the full current plan, on `milestone` progress that reported steps. */
+      steps?: ChildProgressStep[];
+      planTitle?: string;
     };
 
 export interface ChildLifecycleEvents {

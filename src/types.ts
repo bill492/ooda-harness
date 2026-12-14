@@ -1,4 +1,4 @@
-import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane, WorkerAuditFlag, WorkerHarnessFacts } from "@unblocklabs/ooda-sdk";
+import type { ChildProgressStep, ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane, WorkerAuditFlag, WorkerHarnessFacts } from "@unblocklabs/ooda-sdk";
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
@@ -131,6 +131,9 @@ export interface ChildRunTelemetry {
   isOrchestrator: boolean;
   phase: string | null;
   progressNote: string | null;
+  /** The latest plan reported via report_progress `steps`. */
+  steps?: ChildProgressStep[];
+  planTitle?: string;
   lastActivityAt: number;
   lastTool: string | null;
   parentUserId?: string; // User on the spawning turn, not the conversation's peer.
