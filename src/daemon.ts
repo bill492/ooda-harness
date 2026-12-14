@@ -170,6 +170,7 @@ export class OodaDaemon {
   // Resilience workers: durable turn retry, the delivery outbox, and the MCP health tick.
   private workersRunning = false;
   private tickTimer?: ReturnType<typeof setInterval>;
+  private lastStoragePrunedAt = 0;
   private recoveryTimer?: { at: number; cancel: () => void };
   private deliveryTimer?: { at: number; cancel: () => void };
   private readonly workerTasks = new Set<Promise<unknown>>();
@@ -964,7 +965,7 @@ export class OodaDaemon {
       service: next.service, update: next.update, objectives: next.objectives,
       // Observe consumers (bus, watches, gate, sensors, situation) read the live config; sensors re-reconcile on wake.
       signals: next.signals, watches: next.watches, sensors: next.sensors, gate: next.gate, situation: next.situation,
-      completionGate: next.completionGate,
+      completionGate: next.completionGate, storage: next.storage,
       controlBundle: next.controlBundle, identities: next.identities, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
@@ -1257,8 +1258,25 @@ export class OodaDaemon {
   tick(now = Date.now()): void {
     this.observeMcpHealth(now);
     this.observe.prune(now);
+    this.pruneStorage(now);
     this.scheduleTurnRecovery();
     this.scheduleDeliveries();
+  }
+
+  private pruneStorage(now: number): void {
+    const intervalSec = this.cfg.storage.pruneIntervalSec;
+    if (intervalSec <= 0) return;
+    if (this.lastStoragePrunedAt > 0 && now - this.lastStoragePrunedAt < intervalSec * 1000) return;
+    this.lastStoragePrunedAt = now;
+    try {
+      const activeSessionIds = new Set(this.engine.listActiveTurns().map((turn) => turn.sessionId));
+      const result = this.db.pruneStorage(this.cfg.storage, { now, activeSessionIds });
+      if (result.prunedSessions > 0 || result.deletedCronRuns > 0) {
+        console.info("[storage] retention sweep completed:", result);
+      }
+    } catch (err) {
+      console.warn("[storage] retention sweep failed:", errorMessage(err));
+    }
   }
 
   private trackWorker<T>(task: Promise<T>): Promise<T> {

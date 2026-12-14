@@ -16,7 +16,7 @@ import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type {
   ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
-  OrchestratorResolution, RunnerTurnRequest,
+  OrchestratorResolution, RunnerTurnRequest, StorageConfig,
 } from "../types.ts";
 import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
@@ -435,6 +435,12 @@ export class StateDb {
     this.addMissingColumns("cron_jobs", [
       ["trigger_script", "TEXT"], ["trigger_on_error", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"],
     ]);
+    this.addMissingColumns("ingress_dedupe", [["session_id", "TEXT"]]);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_ingress_dedupe_event_id ON ingress_dedupe(event_id) WHERE event_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_ingress_dispatches_session ON ingress_dispatches(session_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_active_leaf ON sessions(active_leaf_event_id) WHERE active_leaf_event_id IS NOT NULL;
+    `);
     const childColumns = this.addMissingColumns("child_runs", Object.entries({ telemetry_json: "TEXT", ...childLedgerColumns }));
     const unresolvedScope = `resolution IS NULL AND ${ledger.LEDGER_SCOPE_SQL}`;
     const oldIndex = this.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_child_runs_unresolved'").get();
@@ -653,13 +659,25 @@ export class StateDb {
         .run(input.eventKey, now);
       if (!claim.changes) {
         const row = this.db.prepare(`SELECT s.session_id, s.conversation_id, e.event_id, e.seq
-          FROM ingress_dedupe d JOIN events e USING (event_id) JOIN sessions s USING (session_id)
+          FROM ingress_dedupe d JOIN events e ON e.event_id = d.event_id JOIN sessions s ON s.session_id = e.session_id
           WHERE d.event_key = ?`).get(input.eventKey);
-        if (!row) throw new Error("Ingress claim has no committed event");
-        return {
-          accepted: false, sessionId: String(row.session_id), conversationId: String(row.conversation_id),
-          eventId: String(row.event_id), seq: Number(row.seq),
-        };
+        if (row) {
+          return {
+            accepted: false, sessionId: String(row.session_id), conversationId: String(row.conversation_id),
+            eventId: String(row.event_id), seq: Number(row.seq),
+          };
+        }
+        const pruned = this.db.prepare(`SELECT d.session_id, s.conversation_id
+          FROM ingress_dedupe d LEFT JOIN sessions s ON s.session_id = d.session_id
+          WHERE d.event_key = ? AND d.event_id IS NULL`).get(input.eventKey);
+        if (pruned?.session_id) {
+          return {
+            accepted: false, sessionId: String(pruned.session_id),
+            conversationId: pruned.conversation_id ? String(pruned.conversation_id) : "",
+            eventId: "", seq: 0,
+          };
+        }
+        throw new Error("Ingress claim has no committed event");
       }
 
       const session = this.getOrCreateSession(input, parentSessionId);
@@ -1591,6 +1609,123 @@ export class StateDb {
     return this.write(() => signals.updateSignalDisposition(this.db, seq, disposition, meta));
   }
   pruneExpiredSignals(retentionDays: number, now = Date.now()) { return this.write(() => signals.pruneExpiredSignals(this.db, now, retentionDays)); }
+
+  /**
+   * Prune expired session payloads (`pi_entries`, `events`, `backend_handles`, `shadow_notebook_*`, terminal `ingress_dispatches`)
+   * and terminal `cron_runs` rows while preserving `sessions` rows, `ingress_dedupe` keys, and any active/referenced work.
+   */
+  pruneStorage(
+    cfg: StorageConfig,
+    opts: { now?: number; activeSessionIds?: ReadonlySet<string> } = {},
+  ): { prunedSessions: number; deletedPiEntries: number; deletedEvents: number; deletedCronRuns: number } {
+    const now = opts.now ?? Date.now();
+    const ephemeralCutoff = cfg.ephemeralSessionRetentionDays > 0 ? now - cfg.ephemeralSessionRetentionDays * 86_400_000 : -1;
+    const interactiveCutoff = cfg.sessionRetentionDays > 0 ? now - cfg.sessionRetentionDays * 86_400_000 : -1;
+    const cronCutoff = cfg.cronRunsRetentionDays > 0 ? now - cfg.cronRunsRetentionDays * 86_400_000 : -1;
+    if (ephemeralCutoff < 0 && interactiveCutoff < 0 && cronCutoff < 0) {
+      return { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0 };
+    }
+    const activeJson = JSON.stringify([...(opts.activeSessionIds ?? [])]);
+    const stats = this.write((_committed, onCommit) => {
+      let prunedSessions = 0;
+      let deletedPiEntries = 0;
+      let deletedEvents = 0;
+      let deletedCronRuns = 0;
+
+      if (ephemeralCutoff >= 0 || interactiveCutoff >= 0) {
+        const limitClause = cfg.maxSessionsPerSweep > 0 ? "LIMIT ?" : "";
+        const sql = `
+          SELECT s.session_id FROM sessions s
+          WHERE (
+            (? >= 0 AND s.lane IN ('subagent', 'cron', 'heartbeat') AND s.updated_at < ?)
+            OR (? >= 0 AND s.lane IN ('user', 'cli', 'api') AND s.updated_at < ?)
+          )
+          AND (
+            EXISTS (SELECT 1 FROM pi_entries pe WHERE pe.session_id = s.session_id)
+            OR EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.session_id)
+          )
+          AND s.session_id NOT IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS (
+            SELECT 1 FROM child_runs cr
+            WHERE (
+              (cr.child_session_id = s.session_id OR cr.parent_session_id = s.session_id)
+              AND cr.status = 'running'
+            ) OR (
+              cr.parent_session_id = s.session_id AND cr.status = 'completed' AND cr.resolution IS NULL
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM ingress_dispatches idisp
+            WHERE idisp.session_id = s.session_id AND idisp.status IN ('queued', 'dispatched')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM turn_recovery tr
+            WHERE tr.session_id = s.session_id AND tr.state IN ('pending', 'running', 'needs_review')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM pending_deliveries pd
+            WHERE pd.session_id = s.session_id AND pd.state IN ('pending', 'delivering', 'unknown')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM objectives o
+            WHERE o.origin_conversation_id = s.conversation_id AND o.status IN ('open', 'blocked')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM objective_conversations oc
+            JOIN objectives o ON o.objective_id = oc.objective_id
+            WHERE oc.conversation_id = s.conversation_id AND o.status IN ('open', 'blocked')
+          )
+          ORDER BY s.updated_at ASC
+          ${limitClause}
+        `;
+        const bindArgs = cfg.maxSessionsPerSweep > 0
+          ? [ephemeralCutoff, ephemeralCutoff, interactiveCutoff, interactiveCutoff, activeJson, cfg.maxSessionsPerSweep]
+          : [ephemeralCutoff, ephemeralCutoff, interactiveCutoff, interactiveCutoff, activeJson];
+        const rows = this.db.prepare(sql).all(...bindArgs) as Array<{ session_id: string }>;
+
+        const delPiMeta = this.db.prepare("DELETE FROM pi_session_meta WHERE session_id = ?");
+        const delPiEntries = this.db.prepare("DELETE FROM pi_entries WHERE session_id = ?");
+        const delHandles = this.db.prepare("DELETE FROM backend_handles WHERE session_id = ?");
+        const delNotebook = this.db.prepare("DELETE FROM shadow_notebook_meta WHERE session_id = ?");
+        const clearSessionLeaf = this.db.prepare("UPDATE sessions SET active_leaf_event_id = NULL, status = 'archived' WHERE session_id = ?");
+        const unlinkDedupe = this.db.prepare("UPDATE ingress_dedupe SET session_id = ?, event_id = NULL WHERE event_id IN (SELECT event_id FROM events WHERE session_id = ?)");
+        const delDispatches = this.db.prepare("DELETE FROM ingress_dispatches WHERE session_id = ?");
+        const delEvents = this.db.prepare("DELETE FROM events WHERE session_id = ?");
+
+        const prunedIds: string[] = [];
+        for (const { session_id: sid } of rows) {
+          delPiMeta.run(sid);
+          deletedPiEntries += Number(delPiEntries.run(sid).changes);
+          delHandles.run(sid);
+          delNotebook.run(sid);
+          clearSessionLeaf.run(sid);
+          unlinkDedupe.run(sid, sid);
+          delDispatches.run(sid);
+          deletedEvents += Number(delEvents.run(sid).changes);
+          prunedIds.push(sid);
+          prunedSessions += 1;
+        }
+        if (prunedIds.length) {
+          onCommit(() => {
+            for (const sid of prunedIds) this.knownPiMeta.delete(sid);
+          });
+        }
+      }
+
+      if (cronCutoff >= 0) {
+        deletedCronRuns = Number(
+          this.db.prepare("DELETE FROM cron_runs WHERE status <> 'running' AND COALESCE(ended_at, started_at) < ?")
+            .run(cronCutoff).changes,
+        );
+      }
+      return { prunedSessions, deletedPiEntries, deletedEvents, deletedCronRuns };
+    });
+
+    if (stats.deletedPiEntries > 0 || stats.deletedEvents > 0 || stats.deletedCronRuns > 0) {
+      try { this.db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best effort */ }
+    }
+    return stats;
+  }
   getSignalCursor(consumer: string) { return signals.getSignalCursor(this.db, consumer); }
   ackSignalCursor(consumer: string, seq: number, now = Date.now()) { this.write(() => signals.ackSignalCursor(this.db, consumer, seq, now)); }
   listSignalCursors() { return signals.listSignalCursors(this.db); }

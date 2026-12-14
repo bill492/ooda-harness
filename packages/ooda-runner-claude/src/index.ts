@@ -52,6 +52,10 @@ export function claudeApiFailure(details: string, stage: RunnerFailureStage, now
   if (type === "authentication_error" || type === "permission_error" || httpStatus === 401 || httpStatus === 403) {
     return typedFailure("auth_invalid", "credential", false, stage, extra);
   }
+  if (/^\s*(?:Error:\s*)?(?:Failed to authenticate\b|Not logged in\b|Invalid API key\b|OAuth (?:session|token) (?:expired|has expired)\b)/im.test(details)
+    || /OAuth session expired and could not be refreshed/i.test(details)) {
+    return typedFailure("auth_invalid", "credential", false, stage, { ...extra, code: extra.code ?? "cli_auth_error" });
+  }
   if (type === "billing_error" || httpStatus === 402 || /credit balance is too low/i.test(details)) {
     return typedFailure("billing", "credential", false, stage, extra);
   }

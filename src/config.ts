@@ -281,6 +281,13 @@ export function defaultConfig(): OodaConfig {
     situation: { enabled: true, maxItems: 0, maxChars: 4000, surpriseWindowSec: 86_400 },
     completionGate: { enabled: true, lanes: ["user", "cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65,
       maxBounces: 2, timeoutMs: 15_000 },
+    storage: {
+      ephemeralSessionRetentionDays: 14,
+      sessionRetentionDays: 0,
+      cronRunsRetentionDays: 30,
+      pruneIntervalSec: 3600,
+      maxSessionsPerSweep: 200,
+    },
   };
 }
 
@@ -644,6 +651,13 @@ const reloadableSchemas = {
   completionGate: Type.Object({ enabled: Type.Boolean(), lanes: Type.Array(turnLane), minToolCalls: nonnegativeInt,
     minConfidence: Type.Number({ minimum: 0, maximum: 1 }), maxBounces: nonnegativeInt,
     timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }) }),
+  storage: Type.Object({
+    ephemeralSessionRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+    sessionRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+    cronRunsRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+    pruneIntervalSec: seconds,
+    maxSessionsPerSweep: nonnegativeInt,
+  }),
 } satisfies Record<keyof OodaConfig, TSchema>;
 
 const configSchema = Type.Object(reloadableSchemas);

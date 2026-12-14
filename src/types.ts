@@ -600,6 +600,21 @@ export interface OodaConfig {
   gate: ObserveConfig["gate"];
   situation: ObserveConfig["situation"];
   completionGate: CompletionGateConfig;
+  storage: StorageConfig;
+}
+
+/** Configurable SQLite retention/pruning (0 = keep forever / off / unlimited). Pruned sessions are archived; freed SQLite pages are reused in-place. */
+export interface StorageConfig {
+  /** Days to retain `pi_entries` and `events` for completed ephemeral (`subagent`, `cron`, `heartbeat`) sessions before archiving; `0` = keep forever. */
+  ephemeralSessionRetentionDays: number;
+  /** Days to retain `pi_entries` and `events` for interactive (`user`, `cli`, `api`) sessions before archiving (next message opens a fresh session); `0` = keep forever. */
+  sessionRetentionDays: number;
+  /** Days to retain terminal `cron_runs` rows; `0` = keep forever. */
+  cronRunsRetentionDays: number;
+  /** Minimum seconds between automatic retention sweeps; `0` = disable automatic sweeping. */
+  pruneIntervalSec: number;
+  /** Maximum sessions pruned per sweep (`0` = unlimited). */
+  maxSessionsPerSweep: number;
 }
 
 /** Turn completion gate (`ooda.turnCompletionGate.v1`): one d1 check when a work turn wants to end. */
