@@ -234,7 +234,6 @@ export const resilienceAdditiveSchema = `
     updated_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_pending_deliveries_due ON pending_deliveries(next_at) WHERE state = 'pending';
-  CREATE INDEX IF NOT EXISTS idx_pending_deliveries_session ON pending_deliveries(session_id);
 
   CREATE TABLE IF NOT EXISTS builtin_schedules (
     id TEXT PRIMARY KEY NOT NULL,

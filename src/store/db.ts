@@ -416,6 +416,7 @@ export class StateDb {
     // Resilience (v0.0.22): installed in the same transaction so the group is never partial.
     this.db.exec(resilienceAdditiveSchema);
     for (const [table, columns] of Object.entries(resilienceAdditiveColumns)) this.addMissingColumns(table, columns);
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_deliveries_session ON pending_deliveries(session_id);");
     // Observe (v0.0.24): signals, cursors, watches, world state, sensors, and their objective triggers.
     this.db.exec(observeAdditiveSchema);
     this.db.exec(notebookSchema);
