@@ -146,7 +146,8 @@ export function createLoggieTools(getRuntime: () => LoggieToolRuntime | undefine
           if (input.connection) path += `/${input.connection as string}`;
           for (const key of ["search", "method", "limit", "offset"]) if (input[key] !== undefined) query.set(key, String(input[key]));
         }
-        return request(runtime, `${path}?${query}`, { signal });
+        const qs = query.toString();
+        return request(runtime, qs ? `${path}?${qs}` : path, { signal });
       },
     },
     {
@@ -168,7 +169,9 @@ export function createLoggieTools(getRuntime: () => LoggieToolRuntime | undefine
           });
         }
         if ((method === "GET" || method === "HEAD") && input.body !== undefined) throw new Error("GET and HEAD requests cannot include a body");
-        return request(runtime, `${proxyPath(connection, path)}?${new URLSearchParams(query)}`, { method, body: input.body, signal });
+        const qs = new URLSearchParams(query).toString();
+        const target = proxyPath(connection, path);
+        return request(runtime, qs ? `${target}?${qs}` : target, { method, body: input.body, signal });
       },
     },
   ];
