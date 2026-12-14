@@ -15,6 +15,9 @@ import Ajv from "ajv";
 import addFormats from "ajv-formats";
 import { defineOodaPlugin, errorMessage, isRecord, MAX_TIMER_MS, raceAbort, redactSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaService, OodaTool, SignalInput, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import { FileOAuthProvider, McpOAuthRequiredError, parseOAuthConfig, type McpOAuthConfig, type McpOAuthStatus } from "./oauth.ts";
+
+export { McpOAuthRequiredError } from "./oauth.ts";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_CALL_TIMEOUT_MS = 300_000;
@@ -185,6 +188,11 @@ function isDisabled(server: unknown): boolean {
   return isRecord(server) && server.enabled === false;
 }
 
+/** Log-safe error text: tokens, client secrets, and Authorization headers are redacted. */
+function safeErrorMessage(error: unknown): string {
+  return redactSecretText(errorMessage(error));
+}
+
 function formatClientError(namespace: string, error: unknown): { message: string; meta?: Record<string, unknown> } {
   const server = namespace || "unnamed";
   const prefix = tag(namespace);
@@ -247,7 +255,7 @@ function formatClientError(namespace: string, error: unknown): { message: string
   }
 
   const totalBytes = Buffer.byteLength(rawMessage, "utf8");
-  const redacted = rawMessage.replace(BASE64_RUN_RE, match => `[base64 omitted: ${Buffer.byteLength(match, "utf8")} bytes]`);
+  const redacted = redactSecretText(rawMessage).replace(BASE64_RUN_RE, match => `[base64 omitted: ${Buffer.byteLength(match, "utf8")} bytes]`);
   const redactedBytes = Buffer.byteLength(redacted, "utf8");
   if (redactedBytes > MAX_ERROR_MESSAGE_BYTES) {
     const preview = redacted.slice(0, ERROR_PREVIEW_CHARS).replace(/\s+/g, " ").trim();
@@ -405,14 +413,55 @@ class StdioTransport extends StdioClientTransport {
   }
 }
 
-function transportFor(server: Record<string, unknown>) {
-  const { command, args, url, transport = typeof command === "string" && command.trim() ? "stdio" : "http" } = server;
+/** `streamable-http` (OpenClaw's name) is an alias for `http`. */
+function transportKind(server: Record<string, unknown>): unknown {
+  const { command, transport = typeof command === "string" && command.trim() ? "stdio" : "http" } = server;
+  return transport === "streamable-http" ? "http" : transport;
+}
+
+/** Reload identity: transport aliases and `auth: "oauth"` (= an empty `oauth` object) compare by meaning. */
+function serverFingerprint(server: unknown): unknown {
+  if (!isRecord(server)) return server;
+  const { auth, ...rest } = server;
+  return { ...rest, transport: transportKind(server), ...(auth === "oauth" ? { oauth: rest.oauth ?? {} } : auth !== undefined && { auth }) };
+}
+
+/** Resolved OAuth settings; `key` changes whenever the URL or any OAuth setting does. Transport errors win over config errors. */
+function oauthSettings(namespace: string, server: Record<string, unknown>, stateDir: string | undefined):
+  { key: string; url: string; config: McpOAuthConfig } | undefined {
+  if (transportKind(server) === "stdio" && (server.auth !== undefined || server.oauth !== undefined)) {
+    throw new Error("MCP auth/oauth is only supported on http or streamable-http servers");
+  }
+  const config = parseOAuthConfig(server, namespace, stateDir);
+  if (!config || transportKind(server) !== "http" || typeof server.url !== "string") return undefined;
+  return { key: JSON.stringify([server.url, config]), url: server.url, config };
+}
+
+function transportFor(server: Record<string, unknown>, authProvider?: FileOAuthProvider) {
+  const { command, args, url } = server;
+  const transport = transportKind(server);
   if (transport === "stdio") {
     if (typeof command !== "string" || !command) throw new Error("stdio transport requires a command");
     return new StdioTransport({ command, args: stringArray(args, "command args"), env: stringMap(server.env) });
   }
   if (transport !== "http" || typeof url !== "string") throw new Error("http transport requires a URL");
-  return new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: stringMap(server.headers) } });
+  const serverUrl = new URL(url);
+  const headers = stringMap(server.headers);
+  if (authProvider) {
+    if (headers && Object.keys(headers).some((name) => name.toLowerCase() === "authorization")) {
+      throw new Error("MCP headers cannot specify Authorization when OAuth is enabled");
+    }
+    const mcpFetch = (input: string | URL, init?: RequestInit): Promise<Response> => {
+      if (!headers || !Object.keys(headers).length) return authProvider.fetch(input, init);
+      const targetUrl = input instanceof URL ? input : new URL(input);
+      if (targetUrl.origin !== serverUrl.origin) return authProvider.fetch(input, init);
+      const merged = new Headers(init?.headers);
+      for (const [k, v] of Object.entries(headers)) if (!merged.has(k)) merged.set(k, v);
+      return authProvider.fetch(input, { ...init, headers: merged });
+    };
+    return new StreamableHTTPClientTransport(serverUrl, { authProvider, fetch: mcpFetch });
+  }
+  return new StreamableHTTPClientTransport(serverUrl, { requestInit: { headers } });
 }
 
 type RemoteTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
@@ -567,7 +616,9 @@ function configuredServers(raw: unknown): Record<string, unknown> {
   return servers;
 }
 
-function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, name: string, remote: RemoteTool): OodaTool {
+function wrapTool(
+  ready: () => Promise<ReadyConnection>, generation: number, name: string, remote: RemoteTool, onAuthRequired: (error: Error) => void,
+): OodaTool {
   return {
     name,
     label: remote.title || name,
@@ -618,6 +669,10 @@ function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, nam
             CallToolResultSchema,
             requestOptions,
           );
+        }).catch((error: unknown) => {
+          // Mid-session revocation: the initialized connection can no longer authenticate.
+          if (error instanceof McpOAuthRequiredError) onAuthRequired(error);
+          throw error;
         });
         validateToolOutput(remote.name, result, outputValidator);
         return convertResult(result, Boolean(remote.outputSchema));
@@ -638,6 +693,10 @@ class McpManager {
   private readonly registrationErrors = new Map<string, string>();
   private readonly published = new Map<string, Map<string, string>>();
   private readonly connections = new Map<string, Connection>();
+  /** Keyed by the resolved OAuth settings, so a changed tokenFile/import/redirect gets a fresh provider. */
+  private readonly oauth = new Map<string, { key: string; provider: FileOAuthProvider }>();
+  /** Namespaces with an mcp.oauth.complete in flight. */
+  private readonly completing = new Set<string>();
   private generation = 0;
   private readonly closing = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
@@ -701,7 +760,7 @@ class McpManager {
     // The host has no unregister/replace operation; retain the boot contract until restart.
     const resetEmpty: string[] = [];
     for (const [namespace, tools] of this.published) {
-      if (!Object.hasOwn(servers, namespace) || !isDeepStrictEqual(servers[namespace], this.servers[namespace]) ||
+      if (!Object.hasOwn(servers, namespace) || !isDeepStrictEqual(serverFingerprint(servers[namespace]), serverFingerprint(this.servers[namespace])) ||
           !isDeepStrictEqual(timings, this.timings)) {
         if (tools.size) throw new Error(`MCP namespace ${namespace} has published tools; restart required to change its server settings`);
         resetEmpty.push(namespace);
@@ -717,6 +776,10 @@ class McpManager {
     this.servers = servers;
     this.timings = timings;
     this.rediscovery = rediscovery;
+    // A pending authorization survives only an unchanged URL + OAuth config; anything else starts from the new settings.
+    for (const [namespace, { key }] of this.oauth) {
+      if (this.currentOAuthKey(namespace) !== key) this.oauth.delete(namespace);
+    }
     for (const namespace of this.registrationErrors.keys()) {
       if (!this.published.has(namespace)) this.registrationErrors.delete(namespace);
     }
@@ -735,7 +798,7 @@ class McpManager {
 
   private markDegraded(namespace: string, error: unknown): void {
     if (this.shutdown.signal.aborted) return;
-    this.degraded.set(namespace, errorMessage(error));
+    this.degraded.set(namespace, safeErrorMessage(error));
     this.warn(namespace, error);
   }
 
@@ -745,6 +808,9 @@ class McpManager {
     this.rediscovering.set(namespace, signal);
     try {
       for (; !signal.aborted; attempt++) {
+        // Waiting on the operator: retrying would only mint a new authorization URL. mcp.oauth.complete restarts this.
+        const cached = this.oauth.get(namespace);
+        if (cached?.provider.pendingAuthorizationUrl && cached.key === this.currentOAuthKey(namespace)) return;
         try {
           const wait = attempt === 0 ? 0 : rediscoveryDelayMs(this.rediscovery, attempt);
           if (wait === null) return;
@@ -821,7 +887,7 @@ class McpManager {
             const ready = await this.connect(namespace);
             if (this.registrationErrors.has(namespace)) throw new Error(`MCP namespace ${namespace} failed registration`);
             return ready;
-          }, generation, name, remote), { mcpServer: namespace });
+          }, generation, name, remote, error => this.markDegraded(namespace, error)), { mcpServer: namespace });
           published.set(remote.name, name);
           this.published.set(namespace, published);
         }
@@ -836,7 +902,7 @@ class McpManager {
 
   private warn(namespace: string, error: unknown): void {
     if (!this.shutdown.signal.aborted) {
-      this.api.host.logger.warn(`${tag(namespace)} ${errorMessage(error)}`);
+      this.api.host.logger.warn(`${tag(namespace)} ${safeErrorMessage(error)}`);
     }
   }
 
@@ -947,7 +1013,7 @@ class McpManager {
         { jsonSchemaValidator: createLazyToolSchemaValidator() },
       );
       const server = configObject(this.servers[namespace]);
-      const transport = transportFor(server);
+      const transport = transportFor(server, this.oauthProvider(namespace, server));
       const created = {
         client,
         filter: parseToolFilter(server.toolFilter),
@@ -1020,6 +1086,62 @@ class McpManager {
     }
   }
 
+  /** The OAuth key of an enabled, configured namespace; undefined when it has no (valid) OAuth settings. */
+  private currentOAuthKey(namespace: string): string | undefined {
+    const server = this.servers[namespace];
+    if (!Object.hasOwn(this.servers, namespace) || isDisabled(server)) return undefined;
+    try { return oauthSettings(namespace, configObject(server), this.api.host.stateDir)?.key; } catch { return undefined; }
+  }
+
+  /** `cache: false` (status) never replaces the cached provider. */
+  private oauthProvider(namespace: string, server: Record<string, unknown>, cache = true): FileOAuthProvider | undefined {
+    const settings = oauthSettings(namespace, server, this.api.host.stateDir);
+    if (!settings) return undefined;
+    const { key, url, config } = settings;
+    const cached = this.oauth.get(namespace);
+    if (cached?.key === key) return cached.provider;
+    const provider = new FileOAuthProvider(namespace, url, config, message => this.api.host.logger.warn(`${tag(namespace)} ${message}`));
+    if (cache) this.oauth.set(namespace, { key, provider });
+    return provider;
+  }
+
+  /** Read-only: never imports, writes, or replaces a cached provider. */
+  oauthStatus(): McpOAuthStatus[] {
+    return Object.entries(this.servers).flatMap(([namespace, server]): McpOAuthStatus[] => {
+      if (isDisabled(server)) return [];
+      try {
+        const provider = this.oauthProvider(namespace, configObject(server), false);
+        return provider ? [provider.status()] : [];
+      } catch (error) {
+        return [{ namespace, tokenFile: "", error: safeErrorMessage(error) }];
+      }
+    });
+  }
+
+  /** Exchange the operator's authorization code, then reconnect the namespace in the background. */
+  async completeOAuth(params: unknown): Promise<{ namespace: string; authorized: true }> {
+    const { server: namespace, code } = isRecord(params) ? params : {};
+    if (typeof namespace !== "string" || typeof code !== "string" || !code) throw new Error("mcp.oauth.complete requires { server, code }");
+    if (!Object.hasOwn(this.servers, namespace) || isDisabled(this.servers[namespace])) throw new Error(`MCP server ${namespace} is not configured`);
+    const server = configObject(this.servers[namespace]);
+    const provider = this.oauthProvider(namespace, server);
+    const transport = provider && transportFor(server, provider);
+    if (!(transport instanceof StreamableHTTPClientTransport)) throw new Error(`MCP server ${namespace} is not configured for OAuth`);
+    // One exchange per pending authorization: a duplicate must not reuse the verifier or touch the saved tokens.
+    if (this.completing.has(namespace)) throw new Error(`MCP server ${namespace} already has an mcp.oauth.complete in progress`);
+    if (!provider!.pendingAuthorizationUrl) throw new Error(`MCP server ${namespace} has no pending OAuth authorization`);
+    this.completing.add(namespace);
+    try { await transport.finishAuth(code); }
+    catch (error) {
+      if (!provider!.pendingAuthorizationUrl && this.service.kind === "running") void this.rediscover(namespace, 0);
+      throw new Error(`${tag(namespace)} OAuth authorization failed: ${safeErrorMessage(error)}`);
+    }
+    finally { this.completing.delete(namespace); }
+    provider!.authorized();
+    if (this.service.kind === "running") void this.rediscover(namespace, 0);
+    return { namespace, authorized: true };
+  }
+
   stop(): Promise<void> {
     if (this.service.kind === "stopping") return this.service.drain;
     if (this.service.kind === "stopped") return Promise.resolve();
@@ -1055,6 +1177,8 @@ export default defineOodaPlugin({
     const manager = new McpManager(api);
     const health: McpHealth = { degradedNamespaces: () => manager.degradedNamespaces(), namespaceStatuses: () => manager.namespaceStatuses() };
     api.host.registerCapability?.(MCP_HEALTH_CAPABILITY, health);
+    api.host.registerRpc?.("mcp.oauth.status", () => manager.oauthStatus());
+    api.host.registerRpc?.("mcp.oauth.complete", params => manager.completeOAuth(params));
     const service: OodaService & McpHealth = {
       id: "ooda-mcp", start: () => manager.start(), stop: () => manager.stop(),
       onConfigReload: cfg => manager.onConfigReload(cfg), ...health,

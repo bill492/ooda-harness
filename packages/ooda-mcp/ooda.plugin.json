@@ -1,7 +1,7 @@
 {
   "id": "ooda-mcp",
   "name": "OODA MCP",
-  "version": "0.0.47",
+  "version": "0.0.48",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js",
   "configSchema": {
@@ -54,7 +54,8 @@
               "type": "string",
               "enum": [
                 "stdio",
-                "http"
+                "http",
+                "streamable-http"
               ]
             },
             "command": {
@@ -79,6 +80,41 @@
               "type": "object",
               "additionalProperties": {
                 "type": "string"
+              }
+            },
+            "auth": {
+              "type": "string",
+              "enum": [
+                "oauth"
+              ],
+              "description": "Enable MCP OAuth 2.0 (http/streamable-http only) with default oauth settings."
+            },
+            "oauth": {
+              "type": "object",
+              "description": "MCP OAuth 2.0 settings (http/streamable-http only); all fields optional.",
+              "additionalProperties": false,
+              "properties": {
+                "tokenFile": {
+                  "type": "string",
+                  "description": "0600 token file (~/ expanded). Default: <stateDir>/mcp-oauth/<namespace>.json."
+                },
+                "importOpenClawSqlite": {
+                  "type": "string",
+                  "description": "One-time read-only import from OpenClaw's mcp_oauth_stores when tokenFile does not exist yet."
+                },
+                "storeKey": {
+                  "type": "string",
+                  "description": "Explicit mcp_oauth_stores.store_key to import."
+                },
+                "redirectUrl": {
+                  "type": "string"
+                },
+                "clientName": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
               }
             },
             "toolFilter": {
