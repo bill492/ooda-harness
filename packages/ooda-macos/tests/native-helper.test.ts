@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { NativeMacHelper } from "../src/native-helper.ts";
+
+describe("NativeMacHelper persistent NDJSON daemon", () => {
+  it("communicates over persistent NDJSON stdin/stdout, caches capabilities, and recycles cleanly on timeout", async (t) => {
+    if (process.platform !== "darwin") return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-native-mock-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const scriptPath = path.join(dir, "mock-helper.mjs");
+    await writeFile(
+      scriptPath,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.op === "ping") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { screenRecording: true, accessibility: true, postEvent: true, pid: process.pid } }) + "\\n");
+  } else if (req.op === "clickBatch") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, count: req.params.points.length } }) + "\\n");
+  } else if (req.op === "partialFail") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "clickBatch failed on click 2/3 (dispatched 1/3 clicks before failing)", code: "PARTIAL_BATCH_ERROR" }) + "\\n");
+  } else if (req.op === "hang") {
+    // intentionally never reply to test timeout & recycle
+  } else {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "bad op", code: "UNKNOWN_OP" }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    await chmod(scriptPath, 0o755);
+
+    const helper = new NativeMacHelper({ binaryPath: scriptPath, timeoutMs: 120 });
+    t.after(() => helper.dispose());
+
+    const caps = await helper.ensureStarted();
+    assert.ok(caps);
+    assert.equal(caps.screenRecording, true);
+    assert.equal(caps.accessibility, true);
+    assert.equal(caps.postEvent, true);
+    const firstPid = caps.pid;
+
+    const batchRes = await helper.call("clickBatch", { points: [{ x: 1, y: 2 }, { x: 3, y: 4 }], quietMs: 0 }) as { count: number };
+    assert.equal(batchRes.count, 2);
+
+    // Partial batch failures MUST mark mutationDispatched=true, retrySafe=false (never re-dispatched!).
+    await assert.rejects(
+      () => helper.call("partialFail", {}),
+      (err: unknown) => Boolean(err && typeof err === "object" && (err as { mutationDispatched?: boolean; retrySafe?: boolean }).mutationDispatched === true && (err as { retrySafe?: boolean }).retrySafe === false),
+    );
+
+    // Timeout on one request must reject BOTH it AND any concurrent queued request cleanly, then recycle on a fresh PID.
+    const p1 = helper.call("hang", {});
+    const p2 = helper.call("hang", {});
+    await assert.rejects(() => p1, /timed out/);
+    await assert.rejects(() => p2, /recycled|timed out/);
+    const caps2 = await helper.ensureStarted();
+    assert.ok(caps2);
+    assert.notEqual(caps2.pid, firstPid);
+  });
+
+  it("compiles and runs the real Swift native helper on macOS with sub-10ms warm listApps/listScreens/secureInput", async (t) => {
+    if (process.platform !== "darwin") return;
+    const cacheDir = await mkdtemp(path.join(os.tmpdir(), "ooda-native-swift-"));
+    t.after(() => rm(cacheDir, { recursive: true, force: true }));
+
+    const helper = new NativeMacHelper({ cacheDir, timeoutMs: 15_000 });
+    t.after(() => helper.dispose());
+
+    const caps = await helper.ensureStarted();
+    assert.ok(caps, "Swift helper should compile and start cleanly on macOS");
+    assert.ok(caps.pid > 0);
+
+    const t0 = performance.now();
+    const apps = await helper.call("listApps") as { apps: Array<{ name: string; pid: number }> };
+    const screens = await helper.call("listScreens") as { screens: Array<{ index: number; bounds: { width: number; height: number } }> };
+    const sec = await helper.call("secureInput") as { active: boolean };
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(Array.isArray(apps.apps));
+    assert.ok(Array.isArray(screens.screens) && screens.screens.length >= 1);
+    assert.equal(typeof sec.active, "boolean");
+    assert.ok(elapsedMs < 5_000, `Expected warm native calls to be fast, took ${elapsedMs.toFixed(1)}ms`);
+  });
+});

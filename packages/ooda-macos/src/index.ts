@@ -4,10 +4,11 @@ import { resolveMacosConfig } from "./config.ts";
 import { DesktopLease } from "./desktop-lease.ts";
 import { PeekabooDriver, SessionFrameRegistry } from "./driver.ts";
 import { MacosExecRuntime, createMacosExecTool } from "./exec.ts";
+import { createMacosLiveTool } from "./live.ts";
 import { createMacosTools } from "./tools.ts";
 
-export { resolveMacosConfig, resolveVncConfig } from "./config.ts";
-export type { MacosConfig, MacosVncConfig } from "./config.ts";
+export { resolveLiveConfig, resolveMacosConfig, resolveVncConfig } from "./config.ts";
+export type { LiveProvider, LiveThinkingLevel, MacosConfig, MacosLiveConfig, MacosVncConfig } from "./config.ts";
 export { inspectDesktop } from "./desktop.ts";
 export { DesktopLease } from "./desktop-lease.ts";
 export {
@@ -32,6 +33,12 @@ export type {
 } from "./driver.ts";
 export { diffUiReadout, resolveUiElement } from "./shared.ts";
 export type { UiDiffReadout, UiDiffUpdate, UiElementTarget } from "./shared.ts";
+export { AdaptiveFramePump } from "./live-capture.ts";
+export type { AdaptiveFramePumpOptions, AdaptivePumpStats, LiveFrameEvent } from "./live-capture.ts";
+export { createMacosLiveTool, resolveLiveEndpoint, runLivePilot } from "./live.ts";
+export type { LiveActionReceipt, LivePilotRequest, LivePilotResult } from "./live.ts";
+export { NativeMacHelper } from "./native-helper.ts";
+export type { NativeHelperCapabilities, NativeHelperOptions } from "./native-helper.ts";
 export { VncClient } from "./vnc.ts";
 export type { VncClientOptions } from "./vnc.ts";
 export { MacosExecRuntime, createMacosExecTool } from "./exec.ts";
@@ -71,6 +78,7 @@ export default defineOodaPlugin({
               if (ev.type === "ended") return onSessionEnd(ev.child.childSessionId);
             });
         lease = active;
+        driver.warmUp();
       },
       async stop() {
         // Always drop the Screen Sharing session; it reconnects lazily if the service starts again.
@@ -107,5 +115,6 @@ export default defineOodaPlugin({
       : allStructuredTools;
     for (const tool of structuredTools) registerTool(tool);
     if (config.toolMode !== "tools") registerTool(execTool);
+    if (config.live.enabled) registerTool(createMacosLiveTool(deps));
   },
 });

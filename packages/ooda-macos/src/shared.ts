@@ -18,10 +18,14 @@ export function checkAppPolicy(config: MacosConfig, app?: string): void {
   if (!app) return;
   const lower = app.trim().toLowerCase();
   if (config.deniedApps.some((d) => d.toLowerCase() === lower)) {
-    throw new Error(`Application "${app}" is blocked by deniedApps policy`);
+    throw new PeekabooError(`Application "${app}" is blocked by deniedApps policy`, {
+      code: "APP_POLICY_DENIED", retrySafe: false, mutationDispatched: false,
+    });
   }
   if (config.allowedApps.length > 0 && !config.allowedApps.some((a) => a.toLowerCase() === lower)) {
-    throw new Error(`Application "${app}" is not in allowedApps policy`);
+    throw new PeekabooError(`Application "${app}" is not in allowedApps policy`, {
+      code: "APP_POLICY_DENIED", retrySafe: false, mutationDispatched: false,
+    });
   }
 }
 
@@ -167,7 +171,9 @@ export async function quitWithIdentity(
   checkAppPolicy(config, target.app);
   let expectedProcessStartIdentity: string | undefined;
   if (target.pid !== undefined) {
-    const rawApps = await driver.listApps(signal);
+    const rawApps = driver.listAppsWithIdentity
+      ? await driver.listAppsWithIdentity(signal)
+      : await driver.listApps(signal);
     const { pidMap } = parseRunningApps(rawApps, config.protectedAuthApps);
     const proc = pidMap.get(target.pid);
     if (!proc) {

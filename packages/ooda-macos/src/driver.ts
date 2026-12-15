@@ -9,6 +9,7 @@ import { sleep, startDeadline } from "./deadline.ts";
 import type { FrontmostInfo } from "./desktop.ts";
 import { PeekabooError, vncDisabledError } from "./errors.ts";
 import { isLogicalBounds, type LogicalBounds } from "./geometry.ts";
+import { NativeMacHelper } from "./native-helper.ts";
 import { bool, num, str } from "./values.ts";
 import { VncClient, type VncDisplayInfo, type VncProcessedImage } from "./vnc.ts";
 
@@ -148,6 +149,8 @@ export interface AppQuitOptions {
 export interface MacDriver {
   captureFrame(opts: CaptureOptions, signal?: AbortSignal): Promise<CapturedScreen>;
   clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown>;
+  /** Optional fast batch-click path executing all global clicks in a single native RPC. */
+  clickBatchGlobal?(points: ClickOptions[], quietMs: number, signal?: AbortSignal): Promise<unknown>;
   dragGlobal(opts: DragOptions, signal?: AbortSignal): Promise<unknown>;
   scrollGlobal(opts: ScrollOptions, signal?: AbortSignal): Promise<unknown>;
   pressKeys(keys: string[], opts?: KeyOptions, signal?: AbortSignal): Promise<unknown>;
@@ -162,6 +165,8 @@ export interface MacDriver {
   appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }, signal?: AbortSignal): Promise<unknown>;
   appQuit(opts: AppQuitOptions, signal?: AbortSignal): Promise<unknown>;
   listApps(signal?: AbortSignal): Promise<unknown>;
+  /** Optional authoritative app inventory including `process_start_identity` for PID-reuse-safe `appQuit`. */
+  listAppsWithIdentity?(signal?: AbortSignal): Promise<unknown>;
   listWindows(target: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown>;
   listDialog(signal?: AbortSignal): Promise<unknown>;
   listScreens?(signal?: AbortSignal): Promise<DisplayInfo[]>;
@@ -570,10 +575,53 @@ export class PeekabooDriver implements MacDriver {
   private resolvingRemote?: Promise<boolean>;
   private appSwitchSupportsForeground = true;
   private vncClient?: VncClient;
+  private nativeHelper?: NativeMacHelper;
 
   constructor(config: MacosConfig) {
     this.config = config;
     this.vncClient = this.createVncClient();
+    this.nativeHelper = this.createNativeHelper();
+  }
+
+  private createNativeHelper(): NativeMacHelper | undefined {
+    if (!this.config.nativeHelper || process.platform !== "darwin" || this.config.remoteMode === "bridge") {
+      return undefined;
+    }
+    return new NativeMacHelper({
+      cacheDir: this.config.nativeHelperCacheDir,
+      timeoutMs: this.config.commandTimeoutMs,
+    });
+  }
+
+  private async nativeFor(
+    cap?: "screenRecording" | "accessibility" | "postEvent",
+    signal?: AbortSignal,
+  ): Promise<NativeMacHelper | undefined> {
+    if (!this.nativeHelper?.isAvailable) return undefined;
+    if (!(await this.useNoRemote(signal))) return undefined;
+    // Never block an active action on cold Swift compilation or helper startup: kick off in background and fall back until ready.
+    if (!this.nativeHelper.isReady) {
+      this.nativeHelper.kickStart();
+      return undefined;
+    }
+    const caps = this.nativeHelper.capabilities;
+    if (!caps) return undefined;
+    if (cap && !caps[cap]) return undefined;
+    return this.nativeHelper;
+  }
+
+  private isPreDispatchNativeFallback(err: unknown, signal?: AbortSignal): boolean {
+    if (isAbortLike(err, signal)) return false;
+    if (!(err instanceof PeekabooError)) return false;
+    // Strictly errors proven to occur BEFORE any OS input event was dispatched.
+    return err.code === "NATIVE_UNAVAILABLE"
+      || err.code === "NATIVE_WRITE_ERROR"
+      || err.code === "INVALID_PARAMS"
+      || err.code === "UNSUPPORTED_KEY"
+      || err.code === "EVENT_SOURCE_ERROR"
+      || err.code === "NO_SCREEN_RECORDING"
+      || err.code === "NO_ACCESSIBILITY"
+      || err.code === "MULTI_DISPLAY_SPAN";
   }
 
   /** Opt-in authenticated localhost Screen Sharing transport (only when vnc.enabled && vnc.mode !== "off"). */
@@ -591,16 +639,28 @@ export class PeekabooDriver implements MacDriver {
     });
   }
 
+  /** Pre-compile and start the persistent native macOS helper in the background (best-effort, non-blocking). */
+  warmUp(): void {
+    if (!this.nativeHelper?.isAvailable) return;
+    void this.useNoRemote().then((local) => {
+      if (local) this.nativeHelper?.kickStart();
+    }).catch(() => undefined);
+  }
+
   /**
    * Close the Screen Sharing session, if any. The disposed client rejects anything still queued on it (no reconnect
    * after disposal); a fresh client takes its place so the transport works again if the service restarts.
    * Safe to call repeatedly.
    */
   async dispose(): Promise<void> {
-    const old = this.vncClient;
-    if (!old) return;
-    this.vncClient = this.createVncClient();
-    await old.dispose();
+    const oldVnc = this.vncClient;
+    const oldNative = this.nativeHelper;
+    this.vncClient = oldVnc ? this.createVncClient() : undefined;
+    this.nativeHelper = oldNative ? this.createNativeHelper() : undefined;
+    await Promise.all([
+      oldVnc?.dispose(),
+      oldNative?.dispose(),
+    ]);
   }
 
   /** Decide whether an operation goes over Screen Sharing. Throws when VNC is explicitly requested but disabled. */
@@ -831,11 +891,59 @@ export class PeekabooDriver implements MacDriver {
     if (screenFallback) mode = "screen";
     if (screenFallback && vncHandoff) return "vnc";
 
-    // Prefer WindowServer composited capture (`screencapture -R`) when local permissions are available:
-    // ~125ms AND preserves modals, Save/Open sheets, dropdowns, and OS alerts floating over the window.
+    // Prefer WindowServer composited capture:
+    // 1) Persistent ScreenCaptureKit native helper (~15-25ms, GPU downscale, in-memory JPEG/PNG, zero disk I/O)
+    // 2) Fallback to `screencapture -R` (~125ms)
     if (local) {
       const target = screenFallback ? await resolveTarget("screen") : requestedTarget;
       if (target && target !== "screen") {
+        const native = await this.nativeFor("screenRecording", signal).catch(() => undefined);
+        if (native) {
+          try {
+            const rawShot = asRecord(await native.call("capture", {
+              bounds: target.logicalBounds,
+              format,
+              maxDim: this.config.screenshotMaxDim,
+              includeCursor: this.config.includeCursor,
+            }, signal));
+            const b64 = str(rawShot?.base64);
+            const width = num(rawShot?.width);
+            const height = num(rawShot?.height);
+            if (b64 && width && height) {
+              const rawBytes = Buffer.from(b64, "base64");
+              const bytes = opts.output
+                ? (await captureBytes(async (filePath) => {
+                  await writeFile(filePath, rawBytes, { mode: 0o600 });
+                  return target;
+                }, signal, opts.output, ext)).bytes
+                : rawBytes;
+              return {
+                frame: {
+                  frameId: "",
+                  mode,
+                  ...(target.app ? { app: target.app } : {}),
+                  ...(target.bundleId ? { bundleId: target.bundleId } : {}),
+                  ...(target.pid !== undefined ? { pid: target.pid } : {}),
+                  ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
+                  ...(target.windowTitle ? { windowTitle: target.windowTitle } : {}),
+                  ...(target.screenIndex !== undefined ? { screenIndex: target.screenIndex } : {}),
+                  ...(target.scaleFactor !== undefined ? { scaleFactor: target.scaleFactor } : {}),
+                  logicalBounds: target.logicalBounds,
+                  imageWidth: width,
+                  imageHeight: height,
+                  capturedAt: Date.now(),
+                  composited: true,
+                  source: "peekaboo",
+                },
+                bytes,
+                mimeType,
+              };
+            }
+          } catch (err) {
+            if (isAbortLike(err, signal) || isCapturePublicationError(err)) throw err;
+            // Fall through cleanly to screencapture (e.g. multi-display spanning rect).
+          }
+        }
         try {
           const { bytes } = await captureBytes(
             async (filePath) => {
@@ -961,6 +1069,20 @@ export class PeekabooDriver implements MacDriver {
   async clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown> {
     const vnc = this.routeVnc(opts.via);
     if (vnc) return vnc.click(opts.x, opts.y, { button: opts.button, count: opts.count, modifiers: opts.modifiers }, signal);
+    const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("click", {
+          x: Math.round(opts.x),
+          y: Math.round(opts.y),
+          ...(opts.button ? { button: opts.button } : {}),
+          ...(opts.count ? { count: opts.count } : {}),
+          ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}),
+        }, signal);
+      } catch (err) {
+        if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+      }
+    }
     const args = [
       "click",
       ...flagOpt("--at", pointArg(opts.x, opts.y)),
@@ -976,9 +1098,67 @@ export class PeekabooDriver implements MacDriver {
     return this.run(args, signal);
   }
 
+  async clickBatchGlobal(points: ClickOptions[], quietMs: number, signal?: AbortSignal): Promise<unknown> {
+    if (points.length === 0) return { ok: true, count: 0 };
+    const firstVia = points[0]?.via;
+    const uniformVia = points.every((p) => p.via === firstVia);
+    if (uniformVia && !this.routeVnc(firstVia)) {
+      const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+      if (native) {
+        try {
+          return await native.call("clickBatch", {
+            points: points.map((p) => ({
+              x: Math.round(p.x),
+              y: Math.round(p.y),
+              ...(p.button ? { button: p.button } : {}),
+              ...(p.count ? { count: p.count } : {}),
+              ...(p.modifiers?.length ? { modifiers: p.modifiers } : {}),
+            })),
+            quietMs: Math.max(0, Math.round(quietMs)),
+          }, signal);
+        } catch (err) {
+          if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+        }
+      }
+    }
+    let dispatched = 0;
+    for (let i = 0; i < points.length; i += 1) {
+      try {
+        await this.clickGlobal(points[i]!, signal);
+        dispatched += 1;
+      } catch (err) {
+        if (dispatched > 0) {
+          const code = err instanceof PeekabooError ? err.code : undefined;
+          throw new PeekabooError(
+            `clickBatch failed on click ${i + 1}/${points.length} (dispatched ${dispatched}/${points.length} clicks before failing): ${errorMessage(err)}`,
+            { code, retrySafe: false, mutationDispatched: true },
+          );
+        }
+        throw err;
+      }
+      if (quietMs > 0 && i + 1 < points.length) await sleep(quietMs, signal);
+    }
+    return { ok: true, count: points.length };
+  }
+
   async dragGlobal(opts: DragOptions, signal?: AbortSignal): Promise<unknown> {
     const vnc = this.routeVnc(opts.via);
     if (vnc) return vnc.drag(opts.fromX, opts.fromY, opts.toX, opts.toY, { durationMs: opts.durationMs, modifiers: opts.modifiers }, signal);
+    const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("drag", {
+          fromX: Math.round(opts.fromX),
+          fromY: Math.round(opts.fromY),
+          toX: Math.round(opts.toX),
+          toY: Math.round(opts.toY),
+          ...(opts.durationMs !== undefined ? { durationMs: Math.round(opts.durationMs) } : {}),
+          ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}),
+        }, signal);
+      } catch (err) {
+        if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+      }
+    }
     const args = [
       "drag",
       ...flagOpt("--from", pointArg(opts.fromX, opts.fromY)),
@@ -994,6 +1174,19 @@ export class PeekabooDriver implements MacDriver {
   async scrollGlobal(opts: ScrollOptions, signal?: AbortSignal): Promise<unknown> {
     const vnc = this.routeVnc(opts.via);
     if (vnc) return vnc.scroll(opts.x, opts.y, opts.direction, opts.amount ?? this.config.defaultScrollAmount, signal);
+    const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("scroll", {
+          direction: opts.direction,
+          amount: Math.max(1, Math.round(opts.amount ?? this.config.defaultScrollAmount)),
+          ...(opts.x !== undefined ? { x: Math.round(opts.x) } : {}),
+          ...(opts.y !== undefined ? { y: Math.round(opts.y) } : {}),
+        }, signal);
+      } catch (err) {
+        if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+      }
+    }
     if (opts.x !== undefined && opts.y !== undefined) {
       await this.run([
         "move",
@@ -1015,6 +1208,18 @@ export class PeekabooDriver implements MacDriver {
   async pressKeys(keys: string[], opts: KeyOptions = {}, signal?: AbortSignal): Promise<unknown> {
     const vnc = this.routeVnc(opts.via);
     if (vnc) return vnc.key(keys, { delayMs: opts.delayMs, holdMs: opts.holdMs }, signal);
+    const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("pressKeys", {
+          keys,
+          ...(opts.delayMs !== undefined ? { delayMs: Math.round(opts.delayMs) } : {}),
+          ...(opts.holdMs !== undefined ? { holdMs: Math.round(opts.holdMs) } : {}),
+        }, signal);
+      } catch (err) {
+        if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+      }
+    }
     const args = ["press", "--foreground", "--input-strategy", "synthOnly"];
     if (opts.delayMs !== undefined) args.push("--delay", String(Math.round(opts.delayMs)));
     if (opts.holdMs !== undefined) args.push("--hold", String(Math.round(opts.holdMs)));
@@ -1025,6 +1230,14 @@ export class PeekabooDriver implements MacDriver {
   async typeText(text: string, signal?: AbortSignal, opts: { via?: Transport } = {}): Promise<unknown> {
     const vnc = this.routeVnc(opts.via);
     if (vnc) return vnc.type(text, signal);
+    const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("typeText", { text }, signal);
+      } catch (err) {
+        if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+      }
+    }
     return this.run([
       "type",
       ...flagOpt("--text", text),
@@ -1045,6 +1258,20 @@ export class PeekabooDriver implements MacDriver {
     if (process.platform !== "darwin") {
       throw new PeekabooError("Clipboard paste requires macOS", { code: "UNSUPPORTED_PLATFORM", retrySafe: false, mutationDispatched: false });
     }
+    if (!vnc) {
+      const native = await this.nativeFor("postEvent", signal).catch(() => undefined);
+      if (native) {
+        try {
+          return await native.call("pasteText", {
+            text,
+            restoreClipboard: this.config.restoreClipboard,
+            pasteSettleMs: this.config.restoreClipboard ? this.config.pasteSettleMs : Math.min(this.config.pasteSettleMs, 60),
+          }, signal);
+        } catch (err) {
+          if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+        }
+      }
+    }
     const prior = this.config.restoreClipboard ? await readClipboardText(this.config, signal) : undefined;
     await writeClipboardText(text, this.config, signal);
     try {
@@ -1061,6 +1288,17 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async appFocus(app: string, signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("focusApp", { app }, signal);
+      } catch (err) {
+        if (isAbortLike(err, signal)) throw err;
+        if (err instanceof PeekabooError && err.code === "APP_NOT_FOUND") {
+          return this.appLaunch({ app }, signal);
+        }
+      }
+    }
     const args = ["app", "switch", ...flagOpt("--to", app)];
     try {
       if (this.appSwitchSupportsForeground) {
@@ -1090,6 +1328,20 @@ export class PeekabooDriver implements MacDriver {
     if (opts.windowId === undefined && opts.pid === undefined && !opts.app) {
       throw new Error("windowFocus requires windowId, pid, or app");
     }
+    if (opts.windowId !== undefined && !opts.spaceSwitch && !opts.bringToCurrentSpace) {
+      const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+      if (native) {
+        try {
+          return await native.call("focusWindow", {
+            windowId: opts.windowId,
+            ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+            ...(opts.app ? { app: opts.app } : {}),
+          }, signal);
+        } catch (err) {
+          if (isAbortLike(err, signal)) throw err;
+        }
+      }
+    }
     const args = ["window", "focus"];
     if (opts.windowId !== undefined) {
       args.push(...flagOpt("--window-id", opts.windowId));
@@ -1107,6 +1359,11 @@ export class PeekabooDriver implements MacDriver {
   async probeSecureInput(signal?: AbortSignal): Promise<SecureInputInfo> {
     if (process.platform !== "darwin" || this.config.remoteMode === "bridge") {
       return { active: false };
+    }
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    if (native) {
+      const fast = asRecord(await native.call("secureInput", {}, signal).catch(() => undefined));
+      if (fast && fast.active === false) return { active: false };
     }
     const stdout = await auxiliaryOutput("/usr/sbin/ioreg", ["-l", "-w", "0", "-d", "2"], this.config, signal).catch(() => "");
     return parseSecureInputIoreg(stdout);
@@ -1135,13 +1392,37 @@ export class PeekabooDriver implements MacDriver {
     return this.run(args, signal);
   }
 
-  listApps(signal?: AbortSignal): Promise<unknown> {
+  async listApps(signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("listApps", {}, signal);
+      } catch (err) {
+        if (isAbortLike(err, signal)) throw err;
+      }
+    }
     return this.run(["app", "list"], signal);
   }
 
-  listWindows(target: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown> {
+  listAppsWithIdentity(signal?: AbortSignal): Promise<unknown> {
+    return this.run(["app", "list"], signal);
+  }
+
+  async listWindows(target: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown> {
     const flags = targetFlags(target);
     if (!flags.length) throw new Error("listWindows requires app or pid");
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("listWindows", {
+          ...(target.pid !== undefined ? { pid: target.pid } : {}),
+          ...(target.app ? { app: target.app } : {}),
+        }, signal);
+      } catch (err) {
+        if (isAbortLike(err, signal)) throw err;
+        if (err instanceof PeekabooError && err.code === "APP_NOT_FOUND") throw err;
+      }
+    }
     return this.run(["window", "list", ...flags], signal);
   }
 
@@ -1150,7 +1431,12 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async listScreens(signal?: AbortSignal): Promise<DisplayInfo[]> {
-    const raw = await this.run(["screen", "list"], signal);
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    let raw: unknown;
+    if (native) {
+      raw = await native.call("listScreens", {}, signal).catch(() => undefined);
+    }
+    raw ??= await this.run(["screen", "list"], signal);
     const screens = Array.isArray(asRecord(raw)?.screens) ? (asRecord(raw)!.screens as unknown[]) : [];
     const out: DisplayInfo[] = [];
     for (let i = 0; i < screens.length; i += 1) {
@@ -1169,6 +1455,21 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async readUi(opts: { app?: string; pid?: number; windowId?: number }, signal?: AbortSignal): Promise<UiReadout> {
+    const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+    if (native) {
+      try {
+        const rawNative = await native.call("readUi", {
+          ...(opts.app ? { app: opts.app } : {}),
+          ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+          ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+        }, signal);
+        const parsed = parseUiReadout(rawNative);
+        if (parsed.elements.length > 0) return parsed;
+      } catch (err) {
+        if (isAbortLike(err, signal)) throw err;
+        if (err instanceof PeekabooError && err.code === "APP_NOT_FOUND") throw err;
+      }
+    }
     const target = targetFlags(opts);
     const raw = await this.run(["see", "--no-screenshot", "--tree", "--mode", ...(target.length ? ["window", ...target] : ["frontmost"])], signal);
     return parseUiReadout(raw);

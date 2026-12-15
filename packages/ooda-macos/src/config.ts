@@ -15,6 +15,46 @@ interface FileDialogDelaysMs {
 
 export type VncMode = "fallback" | "always" | "off";
 export type VncAuth = "auto" | "ard" | "vnc";
+export type LiveProvider = "auto" | "gemini-live" | "openai-responses";
+export type LiveThinkingLevel = "minimal" | "low" | "medium" | "high";
+
+/** Opt-in Track 3 continuous-video / streaming live desktop pilot ("OODA Skydive Mode"). */
+export interface MacosLiveConfig {
+  /** Default false (opt-in). When enabled, registers the `macos_live` tool. */
+  enabled: boolean;
+  /** "auto" picks gemini-live when GEMINI_API_KEY is available, else openai-responses when CODEX_LB_API_KEY/OPENAI_API_KEY is available. */
+  provider: LiveProvider;
+  /** Model override. Defaults to "gemini-4-live" for gemini-live, "gpt-6.1-terra" for openai-responses. */
+  model?: string;
+  /** Endpoint override (ws/wss URL for gemini-live; HTTP base URL for openai-responses). */
+  baseUrl?: string;
+  /** Literal API key (prefer apiKeyEnv). */
+  apiKey?: string;
+  /** Environment variable holding the API key. Defaults per provider. */
+  apiKeyEnv?: string;
+  /** Reasoning effort / thinking level: "minimal" | "low" | "medium" | "high". Default "minimal" (gemini-live) / "low" (openai-responses). */
+  thinkingLevel: LiveThinkingLevel;
+  /** Max wall-clock duration for one live pilot run in ms. Default 120000. 0 = unlimited. */
+  maxDurationMs: number;
+  /** Max tool actions in one live pilot run. Default 0 = unlimited. */
+  maxActions: number;
+  /** Max video/image frames sent to the VLM per live run. Default 0 = unlimited. */
+  maxFramesSent: number;
+  /** Active background frame interval (ms) while pixels are changing in continuous-stream mode. Default 450. 0 = action-burst only. */
+  activeIntervalMs: number;
+  /** Idle background frame interval (ms) after pixels stabilize. Default 1500. 0 = pause polling while idle. */
+  idleIntervalMs: number;
+  /** Delay after a mutating action before capturing a confirmation frame (ms). Default 60. 0 = immediate. */
+  postActionFrameDelayMs: number;
+  /** Time without pixel changes before backing off to idleIntervalMs (ms). Default 2000. */
+  idleAfterMs: number;
+  /** Max prior screenshots kept as images in openai-responses sliding history (compacted with 2x hysteresis for prompt-cache hits). Default 6. 0 = keep all. */
+  maxContextImages: number;
+  /** Include compact actionable AX elements on the initial observation (default true). */
+  includeInitialUi: boolean;
+  /** Keepalive cadence (ms) before Gemini Live's 120s inactivity timeout. Default 60000. 0 = off. */
+  keepaliveMs: number;
+}
 /**
  * Modifier keysym convention. "apple" (default) matches Apple's built-in Screen Sharing server (screensharingd),
  * where XK_Alt_L (0xffe9) is Command and XK_Meta_L (0xffe7) is Option. "x11" uses the standard X11 convention
@@ -62,6 +102,10 @@ export interface MacosVncConfig {
 
 export interface MacosConfig {
   peekabooPath: string;
+  /** Use the persistent warm Swift native macOS helper daemon (ScreenCaptureKit + CGEventPost + AXUIElement) when local TCC grants exist. Defaults to true when using the default peekaboo binary. */
+  nativeHelper: boolean;
+  /** Optional cache directory for the compiled native macOS helper binary. */
+  nativeHelperCacheDir?: string;
   remoteMode: RemoteMode;
   captureEngine: CaptureEngine;
   screenshotFormat: ScreenshotFormat;
@@ -126,6 +170,8 @@ export interface MacosConfig {
   protectedAuthApps: string[];
   /** Opt-in authenticated localhost Screen Sharing (RFB 3.8) transport. */
   vnc: MacosVncConfig;
+  /** Opt-in Track 3 live continuous-video / streaming desktop pilot ("OODA Skydive Mode"). */
+  live: MacosLiveConfig;
 }
 
 const DEFAULT_PROTECTED_AUTH_APPS = [
@@ -192,6 +238,36 @@ export function resolveVncConfig(raw: unknown): MacosVncConfig {
   };
 }
 
+export function resolveLiveConfig(raw: unknown): MacosLiveConfig {
+  const cfg = isRecord(raw) ? raw : {};
+  const enabled = cfg.enabled === true;
+  const provider = oneOf<LiveProvider>(cfg.provider, ["auto", "gemini-live", "openai-responses"], "auto");
+  const model = trimmedOr(cfg.model, "") || undefined;
+  const baseUrl = trimmedOr(cfg.baseUrl, "") || undefined;
+  const apiKey = str(cfg.apiKey);
+  const apiKeyEnv = trimmedOr(cfg.apiKeyEnv, "") || undefined;
+  const thinkingLevel = oneOf<LiveThinkingLevel>(cfg.thinkingLevel, ["minimal", "low", "medium", "high"], "minimal");
+  return {
+    enabled,
+    provider,
+    ...(model ? { model } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    thinkingLevel,
+    maxDurationMs: nonNegInt(cfg.maxDurationMs, 120_000),
+    maxActions: nonNegInt(cfg.maxActions, 0),
+    maxFramesSent: nonNegInt(cfg.maxFramesSent, 0),
+    activeIntervalMs: nonNegInt(cfg.activeIntervalMs, 450),
+    idleIntervalMs: nonNegInt(cfg.idleIntervalMs, 1_500),
+    postActionFrameDelayMs: nonNegInt(cfg.postActionFrameDelayMs, 60),
+    idleAfterMs: nonNegInt(cfg.idleAfterMs, 2_000),
+    maxContextImages: nonNegInt(cfg.maxContextImages, 6),
+    includeInitialUi: cfg.includeInitialUi !== false,
+    keepaliveMs: nonNegInt(cfg.keepaliveMs, 60_000),
+  };
+}
+
 /** True when the operator explicitly enabled the Screen Sharing transport. */
 export function vncActive(config: Pick<MacosConfig, "vnc">): boolean {
   return config.vnc.enabled && config.vnc.mode !== "off";
@@ -215,8 +291,13 @@ export function resolveMacosConfig(raw: unknown): MacosConfig {
     afterSubmit: nonNegInt(rawDialogDelays?.afterSubmit, 300),
   };
 
+  const nativeHelper = cfg.nativeHelper !== undefined ? cfg.nativeHelper === true : peekabooPath === "peekaboo";
+  const nativeHelperCacheDir = trimmedOr(cfg.nativeHelperCacheDir, "") || undefined;
+
   return {
     peekabooPath,
+    nativeHelper,
+    ...(nativeHelperCacheDir ? { nativeHelperCacheDir } : {}),
     remoteMode,
     captureEngine,
     screenshotFormat,
@@ -254,5 +335,6 @@ export function resolveMacosConfig(raw: unknown): MacosConfig {
       ? strList(cfg.protectedAuthApps)
       : [...DEFAULT_PROTECTED_AUTH_APPS],
     vnc: resolveVncConfig(cfg.vnc),
+    live: resolveLiveConfig(cfg.live),
   };
 }

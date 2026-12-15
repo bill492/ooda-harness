@@ -777,36 +777,68 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
 
               const hits: Array<Record<string, unknown>> = [];
               let lastStepVia: Transport | undefined;
-              for (let i = 0; i < planned.length; i += 1) {
-                const step = planned[i];
-                const stepVia = verifyEach ? await verifyStep(step) : step.via;
-                lastStepVia = stepVia;
-                try {
-                  await dispatchOnce(() => deps.driver.clickGlobal({
+              const firstVia = planned[0]?.via;
+              const canNativeBatch = !verifyEach
+                && planned.length > 1
+                && Boolean(deps.driver.clickBatchGlobal)
+                && firstVia !== "vnc"
+                && planned.every((s) => s.via === firstVia);
+              if (canNativeBatch) {
+                lastStepVia = firstVia;
+                await dispatchOnce(() => deps.driver.clickBatchGlobal!(
+                  planned.map((step) => ({
                     x: step.globalX,
                     y: step.globalY,
                     button: step.button,
                     count: step.count,
                     modifiers: step.modifiers,
-                    ...viaOpt(stepVia),
-                  }, execSignal));
-                } catch (err) {
-                  if (hits.length > 0) {
-                    const code = err instanceof PeekabooError ? err.code : undefined;
-                    throw new PeekabooError(
-                      `clickBatch failed on click ${i + 1}/${planned.length} (dispatched ${hits.length}/${planned.length} clicks before failing): ${errorMessage(err)}`,
-                      { code, retrySafe: false, mutationDispatched: true },
-                    );
-                  }
-                  throw err;
+                    ...viaOpt(step.via),
+                  })),
+                  quietMs,
+                  execSignal,
+                ));
+                actionCount += planned.length - 1;
+                unobservedMutations += planned.length - 1;
+                for (const step of planned) {
+                  hits.push({
+                    globalXY: [step.globalX, step.globalY],
+                    ...(step.imageXY ? { imageXY: step.imageXY } : {}),
+                    ...(step.elementLabel ? { element: step.elementLabel } : {}),
+                    ...viaDetail(step.via),
+                  });
                 }
-                hits.push({
-                  globalXY: [step.globalX, step.globalY],
-                  ...(step.imageXY ? { imageXY: step.imageXY } : {}),
-                  ...(step.elementLabel ? { element: step.elementLabel } : {}),
-                  ...viaDetail(stepVia),
-                });
-                if (quietMs > 0 && i + 1 < planned.length) await sleep(quietMs, execSignal);
+              } else {
+                for (let i = 0; i < planned.length; i += 1) {
+                  const step = planned[i];
+                  const stepVia = verifyEach ? await verifyStep(step) : step.via;
+                  lastStepVia = stepVia;
+                  try {
+                    await dispatchOnce(() => deps.driver.clickGlobal({
+                      x: step.globalX,
+                      y: step.globalY,
+                      button: step.button,
+                      count: step.count,
+                      modifiers: step.modifiers,
+                      ...viaOpt(stepVia),
+                    }, execSignal));
+                  } catch (err) {
+                    if (hits.length > 0) {
+                      const code = err instanceof PeekabooError ? err.code : undefined;
+                      throw new PeekabooError(
+                        `clickBatch failed on click ${i + 1}/${planned.length} (dispatched ${hits.length}/${planned.length} clicks before failing): ${errorMessage(err)}`,
+                        { code, retrySafe: false, mutationDispatched: true },
+                      );
+                    }
+                    throw err;
+                  }
+                  hits.push({
+                    globalXY: [step.globalX, step.globalY],
+                    ...(step.imageXY ? { imageXY: step.imageXY } : {}),
+                    ...(step.elementLabel ? { element: step.elementLabel } : {}),
+                    ...viaDetail(stepVia),
+                  });
+                  if (quietMs > 0 && i + 1 < planned.length) await sleep(quietMs, execSignal);
+                }
               }
               return {
                 count: hits.length,
