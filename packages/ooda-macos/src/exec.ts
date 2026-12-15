@@ -5,10 +5,11 @@ import { sleep, startDeadline } from "./deadline.ts";
 import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame, parseRunningApps, probeFrontmostState, type FrontmostInfo } from "./desktop.ts";
 import { vncDisabledError, WindowFrameError } from "./errors.ts";
 import type { ExecResult, ExecWorkerData, RpcReply, ScriptError, WorkerMessage } from "./exec-worker.ts";
-import { PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOptions, type ClickOptions, type Transport } from "./driver.ts";
+import { PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOptions, type ClickOptions, type SecureInputInfo, type Transport, type UiElement, type UiReadout, type WindowFocusOptions } from "./driver.ts";
 import {
   captureAndRecord,
   checkAppPolicy,
+  diffUiReadout,
   explicitVia,
   filterUiReadout,
   framesToolResult,
@@ -17,23 +18,66 @@ import {
   pasteTypesOverVnc,
   pasteWithTransport,
   quitWithIdentity,
+  resolveUiElement,
   runFileDialog,
   splitKeys,
   typeWithTransport,
   viaDetail,
   viaOpt,
   type MacosToolDeps,
+  type UiElementTarget,
 } from "./shared.ts";
 import { VNC_TOOL_NOTE } from "./tools.ts";
-import { bool, num, str } from "./values.ts";
+import { bool, nonNegInt, num, posInt, str } from "./values.ts";
 
 type ViaOpt = { via?: Transport };
 type PointerOpts = { frameId?: string } & ViaOpt;
 type ClickOpts = PointerOpts & Omit<ClickOptions, "x" | "y">;
+type DisplayOpts = Omit<CaptureOptions, "output" | "observedFrontmost"> & {
+  savePath?: string;
+  ui?: boolean;
+  uiQuery?: string;
+  actionableOnly?: boolean;
+  uiDiff?: boolean;
+  maxElements?: number;
+};
 type CaptureOpts = Omit<CaptureOptions, "output" | "observedFrontmost"> & { savePath?: string };
+type ReadUiOpts = { app?: string; pid?: number; windowId?: number; query?: string; actionableOnly?: boolean; diff?: boolean; maxElements?: number };
+type ClickElementOpts = {
+  app?: string;
+  pid?: number;
+  windowId?: number;
+  button?: ClickOptions["button"];
+  count?: ClickOptions["count"];
+  modifiers?: string[];
+  refresh?: boolean;
+} & ViaOpt;
+type BatchClickItem =
+  | [number, number]
+  | ({ x: number; y: number; frameId?: string; button?: ClickOptions["button"]; count?: ClickOptions["count"]; modifiers?: string[] })
+  | string
+  | (UiElementTarget & { button?: ClickOptions["button"]; count?: ClickOptions["count"]; modifiers?: string[] });
+type ClickBatchOpts = {
+  frameId?: string;
+  quietMs?: number;
+  verifyEach?: boolean;
+  app?: string;
+  pid?: number;
+  windowId?: number;
+  refresh?: boolean;
+} & ViaOpt;
 
 interface SessionState {
   state: string;
+  /** Persistent snapshots for readUi({ diff: true }) across turns (bounded by config.maxFrames when > 0). */
+  lastDiffUi: Map<string, UiReadout>;
+}
+
+function uiTargetKey(opts: { app?: string; pid?: number; windowId?: number }): string {
+  if (opts.windowId !== undefined) return `win:${opts.windowId}`;
+  if (opts.pid !== undefined) return `pid:${opts.pid}`;
+  if (opts.app) return `app:${opts.app.trim().toLowerCase()}`;
+  return "__frontmost__";
 }
 
 function scriptError(err: unknown): ScriptError {
@@ -106,7 +150,7 @@ export class MacosExecRuntime {
   getSession(sessionId: string): SessionState {
     let s = this.sessions.get(sessionId);
     if (!s) {
-      s = { state: "{}" };
+      s = { state: "{}", lastDiffUi: new Map() };
       this.sessions.set(sessionId, s);
     }
     return s;
@@ -131,9 +175,9 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
       "Execute async JavaScript directly against this Mac with a persistent per-session `state` object and automatic desktop lock (OpenAI code-CUA pattern). " +
       "Combine multiple actions, loops, polling (`waitFor`), and conditional recovery in ONE turn, calling `await display()` whenever you want to inspect pixels.\n" +
       "Available async globals:\n" +
-      "- Observation: `display(opts?)` ({ mode?: 'frontmost'|'screen'|'window'|'region', app?, windowId?, screenIndex?, region?: {x,y,width,height}, savePath? }) -> returns frame `{ frameId, app, windowId, windowTitle, imageWidth, imageHeight, logicalBounds }` and attaches the screenshot; `desktop()` (apps, duplicate PIDs, displays, dialogs, OS popups); `apps()`; `windows(appOrPid)`; `displays()`; `readUi(opts?)` ({ app?, windowId?, query?, maxElements? }); `log(...args)`.\n" +
-      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `click(x, y, opts?)`, `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?, opts?)` (Cmd+Shift+G + paste + Return; or `fileDialog(path, { submit?, via? })`), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
-      "- Speed tip: prefer `waitFor(() => ...)` checking window title / dialog / UI text over long blind `sleep(3000+)` calls.\n" +
+      "- Observation: `display(opts?)` ({ mode?: 'frontmost'|'screen'|'window'|'region', app?, windowId?, screenIndex?, region?: {x,y,width,height}, savePath?, ui?: boolean, uiQuery?, actionableOnly?, uiDiff?, maxElements? }) -> returns frame `{ frameId, app, windowId, windowTitle, imageWidth, imageHeight, logicalBounds, ui? }` (with live cursor composited; pass `ui: true` to fetch pixels + clickable AX bounds in parallel) and attaches the screenshot; `desktop()` (apps, duplicate PIDs, displays, dialogs, OS popups, `secureInput`); `secureInput()`; `apps()`; `windows(appOrPid)`; `displays()`; `readUi(opts?)` ({ app?, windowId?, query?, actionableOnly?, diff?: boolean, maxElements? } -> elements include exact `bounds` & `center` when reported; `diff: true` returns compact changes vs last read); `log(...args)`.\n" +
+      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `focusWindow(windowIdOrOpts)` (focus an exact `windowId` or `{ windowId?, app?, pid?, title?, spaceSwitch?, bringToCurrentSpace? }` directly without Cmd+` cycling), `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `click(x, y, opts?)`, `clickElement(idOrQueryOrSpec, opts?)` (click a UI control by `id` or label query using exact AX bounds, no pixel guessing), `clickBatch(targets, opts?)` (fast burst of pixel `[x,y]` points OR element queries/IDs with one up-front frame fence and optional `quietMs`/`verifyEach`), `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?, opts?)` (Cmd+Shift+G + paste + Return; or `fileDialog(path, { submit?, via? })`), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
+      "- Speed tip: prefer `display({ ui: true, actionableOnly: true })` + `clickElement()` / `clickBatch()` for native buttons/menus, `focusWindow(windowId)` for multi-window switching, and `waitFor(() => ...)` over long blind `sleep(3000+)` calls.\n" +
       "- Persistence: store JSON-serializable values on `state` across turns. If you mutate without calling `display()` afterwards (or on error), one final screenshot is attached automatically." +
       (vnc
         ? "\n- Screen Sharing: `display`, `click`, `doubleClick`, `rightClick`, `drag`, `scroll`, `key`, `type`, `paste`, and `fileDialog` accept `via: 'auto'|'peekaboo'|'vnc'` " +
@@ -166,6 +210,8 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
 
           const session = runtime.getSession(ctx.sessionId);
           const frames = deps.getFrames(ctx.sessionId);
+          /** Invocation-local unmutated UI snapshots for element clicking; never survives across turns or mutations. */
+          const clickUi = new Map<string, UiReadout>();
           const logs: string[] = [];
           const displayed: Array<{ captured: CapturedScreen; protectedAuth: boolean }> = [];
           let unobservedMutations = 0;
@@ -246,9 +292,22 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
             );
           };
           const preparePointer = async (requested: unknown, what: string, frame?: CaptureFrame, routingFrame = frame) => {
+            const shouldPrefetchWin = Boolean(
+              frame && isWindowFrame(frame) && frame.pid !== undefined && !desktopProtectedAuth && routingFrame?.source !== "vnc",
+            );
+            const prefetchedWin = shouldPrefetchWin
+              ? deps.driver.listWindows({ pid: frame!.pid! }, execSignal).catch(() => undefined)
+              : undefined;
             const { via, front } = await resolveActionVia(requested, what, routingFrame);
             if (frame && isWindowFrame(frame)) {
-              await assertWindowFrameCurrent(deps.driver, frame, front === undefined ? await probeFront(execSignal) : front, execSignal);
+              const rawWin = prefetchedWin ? await prefetchedWin : undefined;
+              await assertWindowFrameCurrent(
+                deps.driver,
+                frame,
+                front === undefined ? await probeFront(execSignal) : front,
+                execSignal,
+                rawWin,
+              );
             }
             execSignal.throwIfAborted();
             return via;
@@ -272,10 +331,11 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
             return captured.frame;
           };
 
-          /** Counts one input action; the returned one-shot undo() retracts exactly this count. */
+          /** Counts one input action and invalidates cached element coordinates; undo() retracts the count. */
           const markMutated = () => {
             actionCount += 1;
             unobservedMutations += 1;
+            clickUi.clear();
             let undone = false;
             return () => {
               if (undone) return;
@@ -307,16 +367,203 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
             return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
           };
 
+          const setDiffSnapshot = (k: string, readout: UiReadout) => {
+            session.lastDiffUi.delete(k);
+            session.lastDiffUi.set(k, readout);
+            const cap = deps.config.maxFrames;
+            while (cap > 0 && session.lastDiffUi.size > cap) {
+              const oldest = session.lastDiffUi.keys().next().value;
+              if (oldest === undefined) break;
+              session.lastDiffUi.delete(oldest);
+            }
+          };
+
+          const storeClickSnapshot = (key: string, scope: { app?: string; pid?: number; windowId?: number }, readout: UiReadout) => {
+            clickUi.set(key, readout);
+            if (readout.windowId !== undefined) clickUi.set(`win:${readout.windowId}`, readout);
+            if (scope.windowId === undefined && readout.app) {
+              clickUi.set(`app:${readout.app.trim().toLowerCase()}`, readout);
+            }
+          };
+
+          const storeObservedUiSnapshot = (key: string, scope: { app?: string; pid?: number; windowId?: number }, readout: UiReadout) => {
+            setDiffSnapshot(key, readout);
+            if (readout.windowId !== undefined) setDiffSnapshot(`win:${readout.windowId}`, readout);
+            // Only populate app-level cache when the read was not scoped to a single windowId.
+            if (scope.windowId === undefined && readout.app) {
+              setDiffSnapshot(`app:${readout.app.trim().toLowerCase()}`, readout);
+            }
+            storeClickSnapshot(key, scope, readout);
+          };
+
+          const readUiInternal = async (opts: ReadUiOpts = {}) => {
+            const key = uiTargetKey(opts);
+            const prev = session.lastDiffUi.get(key);
+            const readout = await deps.driver.readUi({ app: opts.app, pid: opts.pid, windowId: opts.windowId }, execSignal);
+            storeObservedUiSnapshot(key, opts, readout);
+            const sameTarget = prev !== undefined
+              && (!prev.app || !readout.app || prev.app.toLowerCase() === readout.app.toLowerCase())
+              && (prev.windowId === undefined || readout.windowId === undefined || prev.windowId === readout.windowId);
+            if (opts.diff === true && prev && sameTarget) {
+              return diffUiReadout(prev, readout, deps.config, {
+                query: opts.query,
+                actionableOnly: opts.actionableOnly,
+                maxElements: opts.maxElements,
+              });
+            }
+            return filterUiReadout(readout, deps.config, {
+              query: opts.query,
+              actionableOnly: opts.actionableOnly,
+              maxElements: opts.maxElements,
+            });
+          };
+
+          const cachedUiMatchesFront = (cached: UiReadout | undefined, front: FrontmostInfo | null | undefined, explicitApp?: string): boolean => {
+            if (!cached) return false;
+            if (explicitApp) {
+              return !cached.app || cached.app.toLowerCase() === explicitApp.trim().toLowerCase();
+            }
+            if (front?.app && cached.app && cached.app.toLowerCase() !== front.app.toLowerCase()) {
+              return false;
+            }
+            return true;
+          };
+
+          const resolveElementWithRefresh = async (
+            target: string | UiElementTarget,
+            scope: { app?: string; pid?: number; windowId?: number; refresh?: boolean },
+            front: FrontmostInfo | null | undefined,
+          ): Promise<{ element: UiElement; readout: UiReadout }> => {
+            const explicitId = typeof target === "object" && target !== null && Boolean(target.id?.trim());
+            const key = uiTargetKey(scope);
+            const rawCached = !scope.refresh ? clickUi.get(key) : undefined;
+            const cached = cachedUiMatchesFront(rawCached, front, scope.app) ? rawCached : undefined;
+            if (cached) {
+              try {
+                return { element: resolveUiElement(cached, target, { allowIdMatch: true }), readout: cached };
+              } catch (err) {
+                if (explicitId) throw err;
+                if (!(err instanceof PeekabooError) || err.code !== "ELEMENT_NOT_FOUND") throw err;
+              }
+            }
+            // Opaque positional element IDs (e.g. elem_12) renumber across snapshots; refuse to re-read and guess.
+            if (explicitId) {
+              throw new PeekabooError(
+                `UI element id "${(target as UiElementTarget).id}" requires a fresh unmutated readUi() snapshot in this call; call readUi() again or use a semantic query.`,
+                { code: "STALE_UI_SNAPSHOT", retrySafe: true, mutationDispatched: false },
+              );
+            }
+            const fresh = await deps.driver.readUi({ app: scope.app, pid: scope.pid, windowId: scope.windowId }, execSignal);
+            storeClickSnapshot(key, scope, fresh);
+            // Never match opaque IDs on an internal fresh read (model never saw the renumbered IDs).
+            return { element: resolveUiElement(fresh, target, { allowIdMatch: false }), readout: fresh };
+          };
+
+          const verifyElementTargetCurrent = async (readout: UiReadout, front: FrontmostInfo | null | undefined): Promise<void> => {
+            const activeFront = front === undefined ? await probeFront(execSignal) : front;
+            if (readout.app && activeFront?.app && readout.app.toLowerCase() !== activeFront.app.toLowerCase()) {
+              throw new PeekabooError(
+                `UI readout target "${readout.app}" is no longer frontmost (active: "${activeFront.app}"); re-read UI or focus the app first.`,
+                { code: "WINDOW_CHANGED", retrySafe: true, mutationDispatched: false },
+              );
+            }
+            if (readout.windowId !== undefined && activeFront) {
+              const latestFrame = frames.latest();
+              if (latestFrame && isWindowFrame(latestFrame) && latestFrame.windowId === readout.windowId) {
+                await assertWindowFrameCurrent(deps.driver, latestFrame, activeFront, execSignal);
+              }
+            }
+          };
+
+          const enforceWindowFocusPolicy = async (opts: WindowFocusOptions): Promise<void> => {
+            if (opts.app) checkAppPolicy(deps.config, opts.app);
+            const hasPolicy = deps.config.deniedApps.length > 0 || deps.config.allowedApps.length > 0;
+            if (opts.pid === undefined && opts.windowId === undefined) return;
+            if (!hasPolicy && !opts.app) return;
+
+            const rawApps = await deps.driver.listApps(execSignal);
+            const { apps, pidMap } = parseRunningApps(rawApps, deps.config.protectedAuthApps);
+            if (opts.pid !== undefined) {
+              const proc = pidMap.get(opts.pid);
+              if (!proc) throw new Error(`No running application found with pid ${opts.pid}`);
+              checkAppPolicy(deps.config, proc.name);
+              if (opts.app && proc.name.toLowerCase() !== opts.app.trim().toLowerCase()) {
+                throw new Error(`PID ${opts.pid} belongs to "${proc.name}", not "${opts.app}"`);
+              }
+            }
+            if (opts.windowId !== undefined) {
+              const results = await Promise.all(
+                apps.map(async (app) => {
+                  const rawWin = await deps.driver.listWindows({ app: app.name }, execSignal).catch(() => undefined);
+                  const list = Array.isArray(isRecord(rawWin) ? rawWin.windows : undefined) ? (rawWin as { windows: unknown[] }).windows : [];
+                  return list.some((w) => isRecord(w) && num(w.window_id ?? w.windowId) === opts.windowId) ? app.name : undefined;
+                }),
+              );
+              const owner = results.find((name): name is string => name !== undefined);
+              if (!owner) {
+                if (hasPolicy) {
+                  throw new PeekabooError(
+                    `Cannot verify owning application for windowId ${opts.windowId} under allowedApps/deniedApps policy.`,
+                    { code: "POLICY_UNVERIFIABLE", retrySafe: false, mutationDispatched: false },
+                  );
+                }
+                return;
+              }
+              checkAppPolicy(deps.config, owner);
+              if (opts.app && owner.toLowerCase() !== opts.app.trim().toLowerCase()) {
+                throw new Error(`windowId ${opts.windowId} belongs to "${owner}", not "${opts.app}"`);
+              }
+            }
+          };
+
+          const elementCenter = (el: UiElement): [number, number] => {
+            if (el.center) return el.center;
+            if (el.bounds) return [Math.round(el.bounds.x + el.bounds.width / 2), Math.round(el.bounds.y + el.bounds.height / 2)];
+            throw new PeekabooError(
+              `UI element ${el.id ?? el.label ?? el.role} has no screen bounds; recapture with display() and click coordinates instead.`,
+              { code: "ELEMENT_NO_BOUNDS", retrySafe: true, mutationDispatched: false },
+            );
+          };
+
           const actions = {
-            display: async (opts: CaptureOpts = {}) => {
-              const { via, protectedAuth, observedFrontmost } = await resolveCaptureVia(opts.via, { app: opts.app });
-              const { via: _requested, ...rest } = opts;
-              return captureOne({ ...rest, ...viaOpt(via) }, execSignal, protectedAuth, observedFrontmost);
+            display: async (opts: DisplayOpts = {}) => {
+              const { ui, uiQuery, actionableOnly, uiDiff, maxElements, via: requestedVia, ...captureRest } = opts;
+              const { via, protectedAuth, observedFrontmost } = await resolveCaptureVia(requestedVia, { app: captureRest.app });
+              if (ui === true) {
+                const [frame, uiRes] = await Promise.all([
+                  captureOne({ ...captureRest, ...viaOpt(via) }, execSignal, protectedAuth, observedFrontmost),
+                  readUiInternal({
+                    app: captureRest.app,
+                    pid: captureRest.pid,
+                    windowId: captureRest.windowId,
+                    query: uiQuery,
+                    actionableOnly,
+                    diff: uiDiff,
+                    maxElements,
+                  }).catch((err: unknown) => {
+                    if (execSignal.aborted) throw err;
+                    return { uiError: errorMessage(err) };
+                  }),
+                ]);
+                return "uiError" in uiRes ? { ...frame, uiError: uiRes.uiError } : { ...frame, ui: uiRes };
+              }
+              return captureOne({ ...captureRest, ...viaOpt(via) }, execSignal, protectedAuth, observedFrontmost);
             },
             desktop: async () => {
               const snapshot = await inspectDesktop(deps.driver, deps.config, execSignal);
               desktopProtectedAuth = snapshot.protectedAuth;
               return snapshot;
+            },
+            secureInput: async (): Promise<SecureInputInfo> => {
+              const info = deps.driver.probeSecureInput
+                ? await deps.driver.probeSecureInput(execSignal)
+                : { active: false };
+              if (info.active && info.pid !== undefined && !info.app) {
+                const rawApps = await deps.driver.listApps(execSignal).catch(() => undefined);
+                const appName = rawApps ? parseRunningApps(rawApps, deps.config.protectedAuthApps).pidMap.get(info.pid)?.name : undefined;
+                if (appName) return { ...info, app: appName };
+              }
+              return info;
             },
             apps: async () => {
               const raw = await deps.driver.listApps(execSignal);
@@ -342,13 +589,27 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               });
             },
             displays: async () => deps.driver.listScreens ? deps.driver.listScreens(execSignal) : [],
-            readUi: async (opts: { app?: string; pid?: number; windowId?: number; query?: string; maxElements?: number } = {}) => {
-              const readout = await deps.driver.readUi({ app: opts.app, pid: opts.pid, windowId: opts.windowId }, execSignal);
-              return filterUiReadout(readout, deps.config, opts);
-            },
+            readUi: async (opts: ReadUiOpts = {}) => readUiInternal(opts),
             focus: async (app: string) => {
               checkAppPolicy(deps.config, app);
               await dispatchOnce(() => deps.driver.appFocus(app, execSignal));
+              return frontmost(execSignal);
+            },
+            focusWindow: async (target: number | WindowFocusOptions) => {
+              const opts: WindowFocusOptions = typeof target === "number" ? { windowId: target } : { ...target };
+              if (opts.windowId !== undefined) {
+                const wid = posInt(opts.windowId);
+                if (wid === undefined) throw new Error("focusWindow windowId must be a positive integer");
+                opts.windowId = wid;
+              }
+              await enforceWindowFocusPolicy(opts);
+              await dispatchOnce(() => {
+                if (deps.driver.windowFocus) return deps.driver.windowFocus(opts, execSignal);
+                if (opts.app) return deps.driver.appFocus(opts.app, execSignal);
+                throw new PeekabooError("windowFocus is not supported by the current macOS driver", {
+                  code: "UNSUPPORTED_OPERATION", retrySafe: false, mutationDispatched: false,
+                });
+              });
               return frontmost(execSignal);
             },
             launch: async (app: string, opts: { openPaths?: string[]; newInstance?: boolean } = {}) => {
@@ -361,6 +622,199 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               return dispatchOnce(() => quitWithIdentity(deps.driver, deps.config, opts, execSignal));
             },
             click: (x: number, y: number, opts: ClickOpts = {}) => guardedClick(x, y, "click", opts),
+            clickElement: async (target: string | UiElementTarget, opts: ClickElementOpts = {}) => {
+              const { via, front } = await resolveActionVia(opts.via, "clickElement", frames.latest());
+              const { element, readout } = await resolveElementWithRefresh(target, opts, front);
+              const [gx, gy] = elementCenter(element);
+              await verifyElementTargetCurrent(readout, front);
+              await dispatchOnce(() => deps.driver.clickGlobal({
+                x: gx,
+                y: gy,
+                button: opts.button ?? "left",
+                count: opts.count ?? 1,
+                modifiers: opts.modifiers,
+                ...viaOpt(via),
+              }, execSignal));
+              return {
+                element: {
+                  ...(element.id ? { id: element.id } : {}),
+                  role: element.role,
+                  ...(element.label ? { label: element.label } : {}),
+                  bounds: element.bounds,
+                },
+                globalXY: [gx, gy],
+                ...noteVia(via),
+              };
+            },
+            clickBatch: async (targets: BatchClickItem[], opts: ClickBatchOpts = {}) => {
+              if (!Array.isArray(targets) || targets.length === 0) {
+                throw new PeekabooError("clickBatch requires a non-empty array of targets", {
+                  code: "INVALID_TARGET", retrySafe: false, mutationDispatched: false,
+                });
+              }
+              const quietMs = nonNegInt(opts.quietMs) ?? deps.config.clickQuietPeriodMs;
+              const verifyEach = opts.verifyEach === true;
+
+              const isPixelItem = (item: BatchClickItem): item is [number, number] | { x: number; y: number; frameId?: string; button?: ClickOptions["button"]; count?: ClickOptions["count"]; modifiers?: string[] } =>
+                Array.isArray(item) || (isRecord(item) && typeof item.x === "number" && typeof item.y === "number");
+
+              const hasElements = targets.some((t) => !isPixelItem(t));
+              let batchReadout: UiReadout | undefined;
+              let elementFront: FrontmostInfo | null | undefined;
+              let elementVia: Transport | undefined;
+              let usedCachedBatchUi = false;
+              if (hasElements) {
+                const resolvedAuth = await resolveActionVia(opts.via, "clickBatch", frames.latest());
+                elementVia = resolvedAuth.via;
+                elementFront = resolvedAuth.front;
+                const scope = { app: opts.app, pid: opts.pid, windowId: opts.windowId };
+                const key = uiTargetKey(scope);
+                const rawCached = !opts.refresh ? clickUi.get(key) : undefined;
+                const cached = cachedUiMatchesFront(rawCached, elementFront, scope.app) ? rawCached : undefined;
+                const hasExplicitId = targets.some((t) => isRecord(t) && !isPixelItem(t) && Boolean(str((t as UiElementTarget).id)));
+                if (cached) {
+                  batchReadout = cached;
+                  usedCachedBatchUi = true;
+                } else if (hasExplicitId) {
+                  throw new PeekabooError(
+                    "clickBatch element id targets require a fresh unmutated readUi() snapshot in this call; call readUi() again or use semantic queries.",
+                    { code: "STALE_UI_SNAPSHOT", retrySafe: true, mutationDispatched: false },
+                  );
+                } else {
+                  batchReadout = await deps.driver.readUi(scope, execSignal);
+                  storeClickSnapshot(key, scope, batchReadout);
+                }
+              }
+
+              // Validate and resolve every target BEFORE dispatching any input.
+              type PlannedClick = {
+                globalX: number;
+                globalY: number;
+                button: ClickOptions["button"];
+                count: ClickOptions["count"];
+                modifiers?: string[];
+                frame?: CaptureFrame;
+                imageXY?: [number, number];
+                elementLabel?: string;
+                via?: Transport;
+              };
+              const resolveAll = (readout: UiReadout | undefined, allowIdMatch: boolean): PlannedClick[] => targets.map((item) => {
+                if (Array.isArray(item)) {
+                  const [x, y] = item;
+                  const resolved = frames.resolvePoint(x, y, opts.frameId);
+                  return { globalX: resolved.globalX, globalY: resolved.globalY, button: "left", count: 1, frame: resolved.frame, imageXY: [x, y] };
+                }
+                if (isPixelItem(item)) {
+                  const resolved = frames.resolvePoint(item.x, item.y, item.frameId ?? opts.frameId);
+                  return {
+                    globalX: resolved.globalX,
+                    globalY: resolved.globalY,
+                    button: item.button ?? "left",
+                    count: item.count ?? 1,
+                    modifiers: item.modifiers,
+                    frame: resolved.frame,
+                    imageXY: [item.x, item.y],
+                  };
+                }
+                const spec: UiElementTarget & { button?: ClickOptions["button"]; count?: ClickOptions["count"]; modifiers?: string[] } =
+                  typeof item === "string" ? { query: item } : item;
+                const el = resolveUiElement(readout!, spec, { allowIdMatch });
+                const [gx, gy] = elementCenter(el);
+                return {
+                  globalX: gx,
+                  globalY: gy,
+                  button: spec.button ?? "left",
+                  count: spec.count ?? 1,
+                  modifiers: spec.modifiers,
+                  elementLabel: el.label ?? el.id ?? el.role,
+                  via: elementVia,
+                };
+              });
+
+              let planned: PlannedClick[];
+              try {
+                planned = resolveAll(batchReadout, usedCachedBatchUi);
+              } catch (err) {
+                const hasExplicitId = targets.some((t) => isRecord(t) && !isPixelItem(t) && Boolean(str((t as UiElementTarget).id)));
+                if (hasElements && usedCachedBatchUi && !opts.refresh && !hasExplicitId && err instanceof PeekabooError && err.code === "ELEMENT_NOT_FOUND") {
+                  const scope = { app: opts.app, pid: opts.pid, windowId: opts.windowId };
+                  const key = uiTargetKey(scope);
+                  batchReadout = await deps.driver.readUi(scope, execSignal);
+                  storeClickSnapshot(key, scope, batchReadout);
+                  usedCachedBatchUi = false;
+                  planned = resolveAll(batchReadout, false);
+                } else {
+                  throw err;
+                }
+              }
+
+              if (hasElements && batchReadout) {
+                await verifyElementTargetCurrent(batchReadout, elementFront);
+              }
+
+              // Fence once per distinct referenced frame up front, storing resolved transport per step so mixed
+              // Screen Sharing + Peekaboo batches never overwrite each other's transport.
+              const frameViaMap = new Map<string, Transport | undefined>();
+              const verifyStep = async (step: PlannedClick): Promise<Transport | undefined> => {
+                if (step.frame) {
+                  return preparePointer(opts.via, "clickBatch", step.frame);
+                }
+                const { via, front } = await resolveActionVia(opts.via, "clickBatch", frames.latest());
+                if (batchReadout) await verifyElementTargetCurrent(batchReadout, front);
+                return via;
+              };
+
+              if (!verifyEach) {
+                for (const step of planned) {
+                  if (step.frame) {
+                    if (!frameViaMap.has(step.frame.frameId)) {
+                      frameViaMap.set(step.frame.frameId, await verifyStep(step));
+                    }
+                    step.via = frameViaMap.get(step.frame.frameId);
+                  }
+                }
+              }
+
+              const hits: Array<Record<string, unknown>> = [];
+              let lastStepVia: Transport | undefined;
+              for (let i = 0; i < planned.length; i += 1) {
+                const step = planned[i];
+                const stepVia = verifyEach ? await verifyStep(step) : step.via;
+                lastStepVia = stepVia;
+                try {
+                  await dispatchOnce(() => deps.driver.clickGlobal({
+                    x: step.globalX,
+                    y: step.globalY,
+                    button: step.button,
+                    count: step.count,
+                    modifiers: step.modifiers,
+                    ...viaOpt(stepVia),
+                  }, execSignal));
+                } catch (err) {
+                  if (hits.length > 0) {
+                    const code = err instanceof PeekabooError ? err.code : undefined;
+                    throw new PeekabooError(
+                      `clickBatch failed on click ${i + 1}/${planned.length} (dispatched ${hits.length}/${planned.length} clicks before failing): ${errorMessage(err)}`,
+                      { code, retrySafe: false, mutationDispatched: true },
+                    );
+                  }
+                  throw err;
+                }
+                hits.push({
+                  globalXY: [step.globalX, step.globalY],
+                  ...(step.imageXY ? { imageXY: step.imageXY } : {}),
+                  ...(step.elementLabel ? { element: step.elementLabel } : {}),
+                  ...viaDetail(stepVia),
+                });
+                if (quietMs > 0 && i + 1 < planned.length) await sleep(quietMs, execSignal);
+              }
+              return {
+                count: hits.length,
+                ...(planned[0]?.frame ? { frameId: planned[0].frame.frameId } : {}),
+                hits,
+                ...noteVia(lastStepVia),
+              };
+            },
             doubleClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "doubleClick", opts),
             rightClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "rightClick", opts),
             drag: async (fromX: number, fromY: number, toX: number, toY: number, opts: { frameId?: string; durationMs?: number; modifiers?: string[] } & ViaOpt = {}) => {

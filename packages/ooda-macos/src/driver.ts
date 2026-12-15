@@ -50,6 +50,11 @@ export interface UiElement {
   value?: string;
   enabled?: boolean;
   focused?: boolean;
+  actionable?: boolean;
+  /** Global logical screen bounds when reported by the accessibility provider. */
+  bounds?: LogicalBounds;
+  /** Rounded global logical center [x, y] derived from bounds for direct clicking. */
+  center?: [number, number];
 }
 
 export interface UiReadout {
@@ -57,9 +62,26 @@ export interface UiReadout {
   bundleId?: string;
   windowId?: number;
   windowTitle?: string;
+  snapshotId?: string;
   focusedElement?: UiElement;
   elements: UiElement[];
   totalElements: number;
+}
+
+export interface WindowFocusOptions {
+  windowId?: number;
+  app?: string;
+  pid?: number;
+  title?: string;
+  windowIndex?: number;
+  spaceSwitch?: boolean;
+  bringToCurrentSpace?: boolean;
+}
+
+export interface SecureInputInfo {
+  active: boolean;
+  pid?: number;
+  app?: string;
 }
 
 export interface DisplayInfo {
@@ -136,12 +158,14 @@ export interface MacDriver {
    */
   pasteText(text: string, signal?: AbortSignal, opts?: { via?: Transport; typeOverVnc?: boolean }): Promise<unknown>;
   appFocus(app: string, signal?: AbortSignal): Promise<unknown>;
+  windowFocus?(opts: WindowFocusOptions, signal?: AbortSignal): Promise<unknown>;
   appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }, signal?: AbortSignal): Promise<unknown>;
   appQuit(opts: AppQuitOptions, signal?: AbortSignal): Promise<unknown>;
   listApps(signal?: AbortSignal): Promise<unknown>;
   listWindows(target: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown>;
   listDialog(signal?: AbortSignal): Promise<unknown>;
   listScreens?(signal?: AbortSignal): Promise<DisplayInfo[]>;
+  probeSecureInput?(signal?: AbortSignal): Promise<SecureInputInfo>;
   readUi(opts: { app?: string; pid?: number; windowId?: number }, signal?: AbortSignal): Promise<UiReadout>;
   /** Release transport resources (e.g. the Screen Sharing session). Optional for mock drivers. */
   dispose?(): Promise<void> | void;
@@ -316,7 +340,8 @@ async function compositedCapture(
   config: MacosConfig,
   signal?: AbortSignal,
 ): Promise<void> {
-  await auxiliaryOutput("/usr/sbin/screencapture", ["-x", "-t", format, "-R", rectArg(bounds), filePath], config, signal);
+  const args = ["-x", ...(config.includeCursor ? ["-C"] : []), "-t", format, "-R", rectArg(bounds), filePath];
+  await auxiliaryOutput("/usr/sbin/screencapture", args, config, signal);
 }
 
 async function downscaleFile(filePath: string, config: MacosConfig, signal?: AbortSignal): Promise<void> {
@@ -484,6 +509,11 @@ export function parseUiReadout(raw: unknown): UiReadout {
     const label = str(el.label) ?? str(el.title) ?? str(el.description);
     const value = typeof el.value === "string" ? el.value : num(el.value) !== undefined ? String(el.value) : undefined;
     const focused = bool(el.is_focused ?? el.focused);
+    const actionable = bool(el.is_actionable ?? el.actionable);
+    const bounds = parseLogicalBounds(el.bounds ?? el.frame);
+    const center: [number, number] | undefined = bounds
+      ? [Math.round(bounds.x + bounds.width / 2), Math.round(bounds.y + bounds.height / 2)]
+      : undefined;
     const parsed: UiElement = {
       ...(str(el.id) ? { id: str(el.id) } : {}),
       ...(str(el.identifier) ? { identifier: str(el.identifier) } : {}),
@@ -492,6 +522,8 @@ export function parseUiReadout(raw: unknown): UiReadout {
       ...(value !== undefined ? { value } : {}),
       ...(bool(el.is_enabled ?? el.enabled) !== undefined ? { enabled: bool(el.is_enabled ?? el.enabled) } : {}),
       ...(focused !== undefined ? { focused } : {}),
+      ...(actionable !== undefined ? { actionable } : {}),
+      ...(bounds ? { bounds, center } : {}),
     };
     if (parsed.focused && !focusedElement) focusedElement = parsed;
     elements.push(parsed);
@@ -502,10 +534,19 @@ export function parseUiReadout(raw: unknown): UiReadout {
     ...(str(data.bundle_id ?? data.bundleId) ? { bundleId: str(data.bundle_id ?? data.bundleId) } : {}),
     ...(num(data.window_id ?? data.windowId) !== undefined ? { windowId: num(data.window_id ?? data.windowId) } : {}),
     ...(str(data.window_title ?? data.windowTitle) ? { windowTitle: str(data.window_title ?? data.windowTitle) } : {}),
+    ...(str(data.snapshot_id ?? data.snapshotId) ? { snapshotId: str(data.snapshot_id ?? data.snapshotId) } : {}),
     ...(focusedElement ? { focusedElement } : {}),
     elements,
     totalElements: elements.length,
   };
+}
+
+/** Parse `ioreg -l -w 0 -d 2` output for active macOS Secure Keyboard Entry (`kCGSSessionSecureInputPID`). */
+export function parseSecureInputIoreg(stdout: string): SecureInputInfo {
+  const m = /\b(?:k?CGSSessionSecureInputPID)"?\s*=\s*(\d+)/u.exec(stdout);
+  if (!m) return { active: false };
+  const pid = Number(m[1]);
+  return Number.isSafeInteger(pid) && pid > 0 ? { active: true, pid } : { active: false };
 }
 
 /** Bounding box (global logical points) of every display, with the largest known backing scale factor. */
@@ -1043,6 +1084,32 @@ export class PeekabooDriver implements MacDriver {
       }
       throw err;
     }
+  }
+
+  async windowFocus(opts: WindowFocusOptions, signal?: AbortSignal): Promise<unknown> {
+    if (opts.windowId === undefined && opts.pid === undefined && !opts.app) {
+      throw new Error("windowFocus requires windowId, pid, or app");
+    }
+    const args = ["window", "focus"];
+    if (opts.windowId !== undefined) {
+      args.push(...flagOpt("--window-id", opts.windowId));
+    } else {
+      if (opts.pid !== undefined) args.push(...flagOpt("--pid", opts.pid));
+      else if (opts.app) args.push(...flagOpt("--app", opts.app));
+      if (opts.title) args.push(...flagOpt("--window-title", opts.title));
+      else if (opts.windowIndex !== undefined) args.push(...flagOpt("--window-index", opts.windowIndex));
+    }
+    if (opts.spaceSwitch) args.push("--space-switch");
+    if (opts.bringToCurrentSpace) args.push("--bring-to-current-space");
+    return this.run(args, signal);
+  }
+
+  async probeSecureInput(signal?: AbortSignal): Promise<SecureInputInfo> {
+    if (process.platform !== "darwin" || this.config.remoteMode === "bridge") {
+      return { active: false };
+    }
+    const stdout = await auxiliaryOutput("/usr/sbin/ioreg", ["-l", "-w", "0", "-d", "2"], this.config, signal).catch(() => "");
+    return parseSecureInputIoreg(stdout);
   }
 
   appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }, signal?: AbortSignal): Promise<unknown> {

@@ -17,6 +17,8 @@ import {
   PeekabooError,
   SessionFrameRegistry,
   imageDimensions,
+  parseSecureInputIoreg,
+  parseUiReadout,
   type AppQuitOptions,
   type CaptureOptions,
   type CapturedScreen,
@@ -25,8 +27,10 @@ import {
   type LogicalBounds,
   type MacDriver,
   type ScrollOptions,
+  type SecureInputInfo,
   type Transport,
   type UiReadout,
+  type WindowFocusOptions,
 } from "../src/driver.ts";
 import plugin, { MacosExecRuntime, createMacosExecTool } from "../src/index.ts";
 import { createMacosTools } from "../src/tools.ts";
@@ -181,6 +185,9 @@ class FakeDriver implements MacDriver {
     if (this.dialogError) throw this.dialogError;
     return this.dialogData;
   }
+  secureInputData: SecureInputInfo = { active: false };
+  async windowFocus(opts: WindowFocusOptions) { this.calls.push({ method: "windowFocus", args: opts }); this.maybeFail("windowFocus"); return { ok: true }; }
+  async probeSecureInput() { this.calls.push({ method: "probeSecureInput", args: null }); return this.secureInputData; }
   async readUi(opts: { app?: string; pid?: number; windowId?: number }) {
     this.calls.push({ method: "readUi", args: opts });
     return this.uiReadout;
@@ -1692,5 +1699,195 @@ describe("macos_exec persistent code-CUA REPL", () => {
     const parsed = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}");
     assert.equal(parsed.returnedElements, 2);
     await lease.dispose();
+  });
+
+  it("preserves AX element bounds/actionable, computes UI diffs, and supports display({ ui: true })", async (t) => {
+    const raw = parseUiReadout({
+      application_name: "Calculator",
+      window_id: 77,
+      window_title: "Calculator",
+      snapshot_id: "snap-1",
+      ui_elements: [
+        { id: "b4", role: "button", label: "4", is_actionable: true, bounds: { x: 100, y: 200, width: 40, height: 30 } },
+        { id: "disp", role: "AXStaticText", label: "Display", value: "0", is_actionable: false, bounds: { x: 100, y: 120, width: 200, height: 40 } },
+      ],
+    });
+    assert.equal(raw.snapshotId, "snap-1");
+    assert.deepEqual(raw.elements[0]?.center, [120, 215]);
+    assert.equal(raw.elements[0]?.actionable, true);
+    assert.equal(raw.elements[1]?.actionable, false);
+
+    const { driver, lease, tool } = setupExec();
+    t.after(() => lease.dispose());
+    driver.uiReadout = raw;
+    const ctx = makeCtx("/tmp", "sess-ui-diff");
+
+    // display({ ui: true, actionableOnly: true }) captures pixels and filtered AX bounds in one turn.
+    const first = parseToolPayload(await tool.execute({
+      code: `return await display({ ui: true, actionableOnly: true });`,
+    }, ctx));
+    assert.equal(first.payload.ok, true);
+    assert.equal(first.image?.type, "image");
+    assert.equal(first.payload.result.ui.returnedElements, 1);
+    assert.deepEqual(first.payload.result.ui.elements[0].center, [120, 215]);
+
+    // Second readUi with diff:true reports unchanged when tree didn't change, then exact value delta when updated.
+    const same = parseToolPayload(await tool.execute({ code: `return await readUi({ diff: true });` }, ctx));
+    assert.equal(same.payload.result.diff, true);
+    assert.equal(same.payload.result.changed, false);
+
+    driver.uiReadout = {
+      ...raw,
+      snapshotId: "snap-2",
+      elements: [
+        { id: "elem_1", role: "button", label: "Clear", actionable: true, bounds: { x: 150, y: 200, width: 40, height: 30 }, center: [170, 215] },
+        { ...raw.elements[0]!, id: "elem_2" }, // Positional ID shifted from b4 -> elem_2; must NOT produce bogus update!
+        { ...raw.elements[1]!, id: "elem_3", value: "700" },
+      ],
+      totalElements: 3,
+    };
+    const delta = parseToolPayload(await tool.execute({ code: `return await readUi({ diff: true });` }, ctx));
+    assert.equal(delta.payload.result.changed, true);
+    assert.equal(delta.payload.result.added.length, 1);
+    assert.equal(delta.payload.result.added[0].label, "Clear");
+    assert.equal(delta.payload.result.updated.length, 1);
+    assert.equal(delta.payload.result.updated[0].after.value, "700");
+    assert.deepEqual(delta.payload.result.removed, []);
+  });
+
+  it("clickElement and clickBatch click exact AX centers, invalidate cache on mutation, ignore elem_N substrings, and preserve per-frame VNC transport", async (t) => {
+    const { driver, lease, tool } = setupExec({ vnc: resolveVncConfig({ enabled: true }), deniedApps: ["Google Chrome"] });
+    t.after(() => lease.dispose());
+    driver.uiReadout = {
+      app: "Microsoft Excel",
+      windowId: 500,
+      elements: [
+        { id: "elem_12", role: "button", label: "4", actionable: true, bounds: { x: 100, y: 200, width: 40, height: 30 }, center: [120, 215] },
+        { id: "elem_2", role: "button", label: "7", actionable: true, bounds: { x: 150, y: 200, width: 40, height: 30 }, center: [170, 215] },
+        { id: "nobounds", role: "button", label: "Ghost", actionable: true },
+      ],
+      totalElements: 3,
+    };
+    const ctx = makeCtx("/tmp", "sess-click-batch");
+
+    // Query "2" must NOT substring-match elem_12 or elem_2!
+    const noSub = parseToolPayload(await tool.execute({ code: `await clickElement("2");` }, ctx));
+    assert.equal(noSub.payload.ok, false);
+    assert.equal(noSub.payload.code, "ELEMENT_NOT_FOUND");
+    assert.equal(noSub.payload.mutationDispatched, false);
+
+    // clickElement auto-fetches UI when cache is empty and clicks exact global center.
+    const elHit = parseToolPayload(await tool.execute({ code: `return await clickElement("4");` }, ctx));
+    assert.equal(elHit.payload.ok, true, JSON.stringify(elHit.payload));
+    assert.deepEqual(elHit.payload.result.globalXY, [120, 215]);
+    assert.equal(elHit.payload.result.element.id, "elem_12");
+
+    // Because the prior click mutated the desktop, an explicit opaque ID must refuse with STALE_UI_SNAPSHOT,
+    // and a bare-string positional ID ("elem_2") must NOT match after an internal fresh read.
+    const staleId = parseToolPayload(await tool.execute({ code: `await clickElement({ id: "elem_2" });` }, ctx));
+    assert.equal(staleId.payload.ok, false);
+    assert.equal(staleId.payload.code, "STALE_UI_SNAPSHOT");
+    assert.equal(staleId.payload.mutationDispatched, false);
+
+    const staleBareId = parseToolPayload(await tool.execute({ code: `await clickElement("elem_2");` }, ctx));
+    assert.equal(staleBareId.payload.ok, false);
+    assert.equal(staleBareId.payload.code, "ELEMENT_NOT_FOUND");
+    assert.equal(staleBareId.payload.mutationDispatched, false);
+
+    // Same-invocation unmutated readUi() followed by explicit ID works and does not clobber later diffs.
+    const sameTurnId = parseToolPayload(await tool.execute({
+      code: `await readUi(); return await clickElement({ id: "elem_2" });`,
+    }, ctx));
+    assert.equal(sameTurnId.payload.ok, true, JSON.stringify(sameTurnId.payload));
+    assert.deepEqual(sameTurnId.payload.result.globalXY, [170, 215]);
+
+    // Missing bounds fails before dispatch.
+    driver.calls = [];
+    const noBounds = parseToolPayload(await tool.execute({ code: `await clickElement("Ghost");` }, ctx));
+    assert.equal(noBounds.payload.ok, false);
+    assert.equal(noBounds.payload.code, "ELEMENT_NO_BOUNDS");
+    assert.equal(noBounds.payload.mutationDispatched, false);
+    assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, 0);
+
+    // Element clickBatch validates all targets up front: 1 bad target dispatches 0 clicks.
+    driver.calls = [];
+    const badBatch = parseToolPayload(await tool.execute({ code: `await clickBatch(["4", "NO_SUCH_BTN"]);` }, ctx));
+    assert.equal(badBatch.payload.ok, false);
+    assert.equal(badBatch.payload.code, "ELEMENT_NOT_FOUND");
+    assert.equal(badBatch.payload.mutationDispatched, false);
+    assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, 0);
+
+    // Pixel clickBatch fences ONCE for 4 clicks on the same frameId, and verifyEach fences every click.
+    const cap = parseToolPayload(await tool.execute({ code: `return await display();` }, ctx));
+    const fid = cap.payload.result.frameId as string;
+    const vncCap = parseToolPayload(await tool.execute({ code: `return await display({ via: "vnc" });` }, ctx));
+    const vncFid = vncCap.payload.result.frameId as string;
+    driver.calls = [];
+    const burst = parseToolPayload(await tool.execute({
+      code: `return await clickBatch([[100, 100], [200, 100], [300, 100], [400, 100]], { frameId: ${JSON.stringify(fid)} });`,
+    }, ctx));
+    assert.equal(burst.payload.ok, true, JSON.stringify(burst.payload));
+    assert.equal(burst.payload.result.count, 4);
+    assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, 4);
+    assert.equal(driver.calls.filter((c) => c.method === "listWindows").length, 1);
+
+    // Mixed VNC + Peekaboo batch preserves each frame's own transport.
+    driver.calls = [];
+    const mixed = parseToolPayload(await tool.execute({
+      code: `return await clickBatch([{ x: 100, y: 100, frameId: ${JSON.stringify(vncFid)} }, { x: 100, y: 100, frameId: ${JSON.stringify(fid)} }]);`,
+    }, ctx));
+    assert.equal(mixed.payload.ok, true, JSON.stringify(mixed.payload));
+    assert.deepEqual(
+      driver.calls.filter((c) => c.method === "clickGlobal").map((c) => (c.args as ClickOptions).via),
+      ["vnc", undefined],
+    );
+
+    // focusWindow enforces deniedApps even when given only pid, only windowId, or mismatched { pid/windowId, app }!
+    driver.windowsByApp.set("Google Chrome", {
+      target_application_info: { name: "Google Chrome", pid: 202 },
+      windows: [{ window_id: 600, is_key: false, bounds: { x: 0, y: 0, width: 800, height: 600 } }],
+    });
+    const deniedByPid = parseToolPayload(await tool.execute({ code: `await focusWindow({ pid: 202 });` }, ctx));
+    assert.equal(deniedByPid.payload.ok, false);
+    assert.match(deniedByPid.payload.error, /deniedApps/);
+    const deniedByWid = parseToolPayload(await tool.execute({ code: `await focusWindow(600);` }, ctx));
+    assert.equal(deniedByWid.payload.ok, false);
+    assert.match(deniedByWid.payload.error, /deniedApps/);
+    const spoofedApp = parseToolPayload(await tool.execute({ code: `await focusWindow({ windowId: 600, app: "Microsoft Excel" });` }, ctx));
+    assert.equal(spoofedApp.payload.ok, false);
+    assert.match(spoofedApp.payload.error, /deniedApps/);
+
+    // Allowed windowId focuses cleanly.
+    driver.calls = [];
+    const wf = parseToolPayload(await tool.execute({ code: `return await focusWindow(500);` }, ctx));
+    assert.equal(wf.payload.ok, true, JSON.stringify(wf.payload));
+    assert.deepEqual(driver.calls.find((c) => c.method === "windowFocus")?.args, { windowId: 500 });
+  });
+
+  it("parses macOS SecureInput from ioreg and escalates only when frontmost + opted in", async () => {
+    assert.deepEqual(parseSecureInputIoreg(`"kCGSSessionSecureInputPID" = 4321`), { active: true, pid: 4321 });
+    assert.deepEqual(parseSecureInputIoreg(`"CGSSessionSecureInputPID"=0`), { active: false });
+    assert.deepEqual(parseSecureInputIoreg("nothing here"), { active: false });
+
+    const driver = new FakeDriver();
+    // Background app (Google Chrome pid 202, not frontmost) holding SecureInput must NOT block Excel!
+    driver.secureInputData = { active: true, pid: 202 };
+    const bgSnap = await inspectDesktop(driver, resolveMacosConfig({ secureInputEnablesVnc: true }));
+    assert.deepEqual(bgSnap.secureInput, { active: true, pid: 202, app: "Google Chrome" });
+    assert.equal(bgSnap.protectedAuth, false);
+    assert.equal(bgSnap.hasBlockers, false);
+
+    // Frontmost app (Microsoft Excel pid 101) holding SecureInput escalates when secureInputEnablesVnc is enabled.
+    driver.secureInputData = { active: true, pid: 101 };
+    const snap = await inspectDesktop(driver, resolveMacosConfig({ secureInputEnablesVnc: true }));
+    assert.deepEqual(snap.secureInput, { active: true, pid: 101, app: "Microsoft Excel" });
+    assert.equal(snap.protectedAuth, true);
+    assert.equal(snap.hasBlockers, true);
+
+    // Default (secureInputEnablesVnc: false) still reports secureInput without locking out normal actions.
+    const defaultCfg = await inspectDesktop(driver, resolveMacosConfig(undefined));
+    assert.equal(defaultCfg.secureInput.active, true);
+    assert.equal(defaultCfg.protectedAuth, false);
+    assert.equal(defaultCfg.hasBlockers, false);
   });
 });

@@ -4,7 +4,8 @@ import type { MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
 import { isProtectedOwner, parseRunningApps } from "./desktop.ts";
 import type { DesktopLease } from "./desktop-lease.ts";
-import { effectiveCaptureMode, type CaptureFrame, type CapturedScreen, type CaptureOptions, type FrameStore, type MacDriver, type Transport, type UiReadout } from "./driver.ts";
+import { effectiveCaptureMode, type CaptureFrame, type CapturedScreen, type CaptureOptions, type FrameStore, type MacDriver, type Transport, type UiElement, type UiReadout } from "./driver.ts";
+import { PeekabooError } from "./errors.ts";
 
 export interface MacosToolDeps {
   driver: MacDriver;
@@ -236,17 +237,60 @@ export async function captureAndRecord(
   };
 }
 
+export interface UiElementTarget {
+  id?: string;
+  query?: string;
+  role?: string;
+  index?: number;
+}
+
+export interface UiDiffUpdate {
+  key: string;
+  id?: string;
+  role: string;
+  label?: string;
+  before: Partial<UiElement>;
+  after: Partial<UiElement>;
+}
+
+export interface UiDiffReadout {
+  diff: true;
+  changed: boolean;
+  app?: string;
+  bundleId?: string;
+  windowId?: number;
+  windowTitle?: string;
+  snapshotId?: string;
+  focusedElement?: UiElement;
+  totalElements: number;
+  truncated: boolean;
+  added: UiElement[];
+  updated: UiDiffUpdate[];
+  removed: Array<{ id?: string; role: string; label?: string; identifier?: string }>;
+}
+
+function matchesUiQuery(el: UiElement, query: string): boolean {
+  return [el.role, el.label, el.value, el.identifier].some((v) => v?.toLowerCase().includes(query));
+}
+
+function applyUiFilters(
+  elements: readonly UiElement[],
+  opts: { query?: string; actionableOnly?: boolean } = {},
+): UiElement[] {
+  const query = opts.query?.trim().toLowerCase();
+  return elements.filter((el) => {
+    if (opts.actionableOnly === true && el.actionable !== true) return false;
+    if (query && !matchesUiQuery(el, query)) return false;
+    return true;
+  });
+}
+
 export function filterUiReadout(
   readout: UiReadout,
   config: MacosConfig,
-  opts: { query?: string; maxElements?: number } = {},
+  opts: { query?: string; maxElements?: number; actionableOnly?: boolean } = {},
 ) {
-  const query = opts.query?.trim().toLowerCase();
-  let filtered = query
-    ? readout.elements.filter((el) =>
-        [el.role, el.label, el.value, el.identifier].some((v) => v?.toLowerCase().includes(query)),
-      )
-    : readout.elements;
+  let filtered = applyUiFilters(readout.elements, opts);
 
   let cap = config.maxUiElements;
   if (typeof opts.maxElements === "number" && Number.isFinite(opts.maxElements)) {
@@ -262,10 +306,189 @@ export function filterUiReadout(
     bundleId: readout.bundleId,
     windowId: readout.windowId,
     windowTitle: readout.windowTitle,
+    ...(readout.snapshotId ? { snapshotId: readout.snapshotId } : {}),
     focusedElement: readout.focusedElement,
     totalElements: readout.totalElements,
     returnedElements: filtered.length,
     truncated,
     elements: filtered,
   };
+}
+
+function elementKeyMap(elements: readonly UiElement[]): Map<string, UiElement> {
+  // Key by semantic identity (role|identifier|label + occurrence index), NOT Peekaboo's positional elem_N IDs
+  // which renumber whenever an earlier element is added or removed.
+  const map = new Map<string, UiElement>();
+  const seen = new Map<string, number>();
+  for (const el of elements) {
+    const base = `${el.role}|${el.identifier ?? ""}|${el.label ?? ""}`;
+    const n = (seen.get(base) ?? 0) + 1;
+    seen.set(base, n);
+    map.set(n === 1 ? base : `${base}#${n}`, el);
+  }
+  return map;
+}
+
+function boundsEqual(a?: UiElement["bounds"], b?: UiElement["bounds"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+/** Compact AX tree delta between two snapshots of the same target (`@oai/sky` diff pattern). */
+export function diffUiReadout(
+  prev: UiReadout,
+  next: UiReadout,
+  config?: Pick<MacosConfig, "maxUiElements">,
+  opts: { query?: string; actionableOnly?: boolean; maxElements?: number } = {},
+): UiDiffReadout {
+  const prevMap = elementKeyMap(applyUiFilters(prev.elements, opts));
+  const nextMap = elementKeyMap(applyUiFilters(next.elements, opts));
+  let added: UiElement[] = [];
+  let updated: UiDiffUpdate[] = [];
+  let removed: Array<{ id?: string; role: string; label?: string; identifier?: string }> = [];
+
+  for (const [key, cur] of nextMap) {
+    const old = prevMap.get(key);
+    if (!old) {
+      added.push(cur);
+      continue;
+    }
+    const before: Partial<UiElement> = {};
+    const after: Partial<UiElement> = {};
+    if (old.value !== cur.value) { before.value = old.value; after.value = cur.value; }
+    if (old.enabled !== cur.enabled) { before.enabled = old.enabled; after.enabled = cur.enabled; }
+    if (old.focused !== cur.focused) { before.focused = old.focused; after.focused = cur.focused; }
+    if (old.actionable !== cur.actionable) { before.actionable = old.actionable; after.actionable = cur.actionable; }
+    if (!boundsEqual(old.bounds, cur.bounds)) { before.bounds = old.bounds; after.bounds = cur.bounds; }
+    if (Object.keys(after).length > 0) {
+      updated.push({
+        key,
+        ...(cur.id ? { id: cur.id } : {}),
+        role: cur.role,
+        ...(cur.label ? { label: cur.label } : {}),
+        before,
+        after,
+      });
+    }
+  }
+  for (const [key, old] of prevMap) {
+    if (!nextMap.has(key)) {
+      removed.push({
+        ...(old.id ? { id: old.id } : {}),
+        role: old.role,
+        ...(old.label ? { label: old.label } : {}),
+        ...(old.identifier ? { identifier: old.identifier } : {}),
+      });
+    }
+  }
+  const focusChanged = prev.focusedElement?.role !== next.focusedElement?.role
+    || prev.focusedElement?.label !== next.focusedElement?.label
+    || prev.focusedElement?.value !== next.focusedElement?.value;
+  const changed = added.length > 0 || updated.length > 0 || removed.length > 0 || focusChanged || prev.windowTitle !== next.windowTitle;
+
+  let cap = config?.maxUiElements ?? 0;
+  if (typeof opts.maxElements === "number" && Number.isFinite(opts.maxElements)) {
+    if (opts.maxElements === 0) cap = 0;
+    else if (opts.maxElements >= 1) cap = Math.trunc(opts.maxElements);
+  }
+  let truncated = false;
+  if (cap > 0) {
+    let remaining = cap;
+    if (added.length > remaining) { added = added.slice(0, remaining); truncated = true; }
+    remaining = Math.max(0, remaining - added.length);
+    if (updated.length > remaining) { updated = updated.slice(0, remaining); truncated = true; }
+    remaining = Math.max(0, remaining - updated.length);
+    if (removed.length > remaining) { removed = removed.slice(0, remaining); truncated = true; }
+  }
+
+  return {
+    diff: true,
+    changed,
+    app: next.app,
+    bundleId: next.bundleId,
+    windowId: next.windowId,
+    windowTitle: next.windowTitle,
+    ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+    focusedElement: next.focusedElement,
+    totalElements: next.totalElements,
+    truncated,
+    added,
+    updated,
+    removed,
+  };
+}
+
+function roleMatches(actual: string, wanted: string): boolean {
+  const a = actual.toLowerCase();
+  const w = wanted.toLowerCase();
+  return a === w || a === `ax${w}` || `ax${a}` === w;
+}
+
+/** Resolve one UI element by exact ID or label/value/identifier query, preferring actionable elements with bounds. */
+export function resolveUiElement(
+  readout: UiReadout,
+  target: string | UiElementTarget,
+  opts: { allowIdMatch?: boolean } = {},
+): UiElement {
+  const allowIdMatch = opts.allowIdMatch !== false;
+  const spec: UiElementTarget = typeof target === "string" ? { query: target } : target;
+  const id = spec.id?.trim();
+  const query = spec.query?.trim();
+  const role = spec.role?.trim();
+  const idx = typeof spec.index === "number" && Number.isInteger(spec.index) && spec.index >= 0 ? spec.index : 0;
+
+  if (!id && !query && !role) {
+    throw new PeekabooError("clickElement target requires an id, query, or role", {
+      code: "INVALID_TARGET", retrySafe: false, mutationDispatched: false,
+    });
+  }
+
+  // Exact ID match (only permitted against an unmutated snapshot observed in this invocation).
+  const directId = id ?? (allowIdMatch && query && !role ? query : undefined);
+  if (directId) {
+    const byId = readout.elements.find((el) => el.id === directId);
+    if (byId) return byId;
+    if (id) {
+      throw new PeekabooError(`UI element with id "${id}" not found in ${readout.app ?? "frontmost window"}`, {
+        code: "ELEMENT_NOT_FOUND", retrySafe: true, mutationDispatched: false,
+      });
+    }
+  }
+
+  const qLower = query?.toLowerCase();
+  const candidates = readout.elements.filter((el) => {
+    if (role && !roleMatches(el.role, role)) return false;
+    if (!qLower) return true;
+    // Never substring-match Peekaboo's positional elem_N IDs (e.g. query "2" matching elem_12); exact ID match ran above.
+    return [el.label, el.value, el.identifier].some((v) => v?.toLowerCase().includes(qLower));
+  });
+
+  if (candidates.length === 0) {
+    const desc = [query && `query="${query}"`, role && `role="${role}"`].filter(Boolean).join(", ");
+    throw new PeekabooError(`No UI element matched ${desc} in ${readout.app ?? "frontmost window"}`, {
+      code: "ELEMENT_NOT_FOUND", retrySafe: true, mutationDispatched: false,
+    });
+  }
+
+  const score = (el: UiElement): number => {
+    let s = 0;
+    if (el.bounds) s += 4;
+    if (el.actionable === true) s += 2;
+    else if (el.actionable === false) s -= 2;
+    if (qLower) {
+      if (el.label?.toLowerCase() === qLower || el.identifier?.toLowerCase() === qLower) s += 8;
+      else if (el.value?.toLowerCase() === qLower) s += 6;
+      else if (el.label?.toLowerCase().startsWith(qLower)) s += 3;
+    }
+    return s;
+  };
+  const ranked = [...candidates].sort((a, b) => score(b) - score(a));
+  const chosen = ranked[idx];
+  if (!chosen) {
+    throw new PeekabooError(`UI element index ${idx} out of range (matched ${ranked.length} elements)`, {
+      code: "ELEMENT_NOT_FOUND", retrySafe: true, mutationDispatched: false,
+    });
+  }
+  return chosen;
 }

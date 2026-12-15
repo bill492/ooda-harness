@@ -11,6 +11,7 @@ import {
   type DisplayInfo,
   type CaptureFrame,
   type MacDriver,
+  type SecureInputInfo,
 } from "./driver.ts";
 import { WindowFrameError } from "./errors.ts";
 import { bool, num, str } from "./values.ts";
@@ -81,6 +82,7 @@ export interface DesktopSnapshot {
   apps: DesktopAppGroup[];
   frontmostDialog: DesktopDialog | null;
   osPopups: DesktopPopup[];
+  secureInput: SecureInputInfo;
   protectedAuth: boolean;
   hasBlockers: boolean;
   /** False when any dialog/window probe failed or returned incomplete discovery. */
@@ -274,6 +276,7 @@ export async function assertWindowFrameCurrent(
   frame: CaptureFrame,
   front: FrontmostInfo | null,
   signal: AbortSignal,
+  prefetchedWindows?: unknown,
 ): Promise<void> {
   const { windowId } = frame;
   const previous = { app: frame.app, pid: frame.pid, windowId: windowId ?? null, bounds: frame.logicalBounds };
@@ -281,8 +284,14 @@ export async function assertWindowFrameCurrent(
   if (windowId === undefined || !Number.isInteger(windowId) || windowId <= 0) {
     throw new WindowFrameError(frame.frameId, "WINDOW_UNVERIFIABLE", previous, unverified);
   }
-  const raw = front ? await driver.listWindows(front.pid !== undefined ? { pid: front.pid } : { app: front.app }, signal)
-    .catch(() => undefined) : undefined;
+  const canUsePrefetch = prefetchedWindows !== undefined
+    && front !== null
+    && frame.pid !== undefined
+    && front.pid === frame.pid;
+  const raw = canUsePrefetch
+    ? prefetchedWindows
+    : front ? await driver.listWindows(front.pid !== undefined ? { pid: front.pid } : { app: front.app }, signal)
+      .catch(() => undefined) : undefined;
   signal.throwIfAborted();
   const data = asRecord(raw);
   const incomplete = (data?.inventory_completeness !== undefined && data.inventory_completeness !== "complete")
@@ -331,7 +340,7 @@ export async function inspectDesktop(
 
   const probeErrors: string[] = [];
 
-  const [rawApps, rawDialog, displays, ...rawOwnerWindows] = await Promise.all([
+  const [rawApps, rawDialog, displays, rawSecureInput, ...rawOwnerWindows] = await Promise.all([
     driver.listApps(signal),
     driver.listDialog(signal).catch((err: unknown) => {
       if (!isBenignNoDialogError(err)) {
@@ -345,6 +354,12 @@ export async function inspectDesktop(
           return [] as DisplayInfo[];
         })
       : Promise.resolve([] as DisplayInfo[]),
+    driver.probeSecureInput
+      ? driver.probeSecureInput(signal).catch((err: unknown) => {
+          if (signal?.aborted) throw err;
+          return { active: false } as SecureInputInfo;
+        })
+      : Promise.resolve({ active: false } as SecureInputInfo),
     ...ownersToProbe.map((app) =>
       driver.listWindows({ app }, signal).catch((err: unknown) => {
         if (!isBenignMissingAppError(err)) {
@@ -362,7 +377,18 @@ export async function inspectDesktop(
     probeErrors.push("dialog: Peekaboo reported discovery.isComplete=false");
   }
 
-  const { apps, totalInstances, frontmost } = parseRunningApps(rawApps, config.protectedAuthApps);
+  const { apps, totalInstances, frontmost, pidMap } = parseRunningApps(rawApps, config.protectedAuthApps);
+  const secureInput: SecureInputInfo = rawSecureInput.active
+    ? {
+        active: true,
+        ...(rawSecureInput.pid !== undefined ? { pid: rawSecureInput.pid } : {}),
+        ...(rawSecureInput.app
+          ? { app: rawSecureInput.app }
+          : rawSecureInput.pid !== undefined && pidMap.get(rawSecureInput.pid)?.name
+            ? { app: pidMap.get(rawSecureInput.pid)!.name }
+            : {}),
+      }
+    : { active: false };
   const frontmostDialog = parseDialog(rawDialog);
   const osPopups: DesktopPopup[] = [];
   // A protected owner may be present even when window discovery misses its floating prompt.
@@ -379,7 +405,17 @@ export async function inspectDesktop(
   const dialogAuth = frontmostDialog
     ? AUTH_TEXT_RE.test([frontmostDialog.title ?? "", ...frontmostDialog.textElements].join(" "))
     : false;
-  const protectedAuth = frontmost?.protectedAuth === true || protectedOwnerPresent || dialogAuth;
+  // Background apps (e.g. Terminal with Secure Keyboard Entry enabled) can hold CGSSessionSecureInputPID
+  // indefinitely. Only escalate when secure input belongs to the frontmost app or a protected auth owner.
+  const secureInputBlocking = secureInput.active && (
+    (secureInput.pid !== undefined && frontmost?.pid === secureInput.pid)
+    || (secureInput.pid === undefined && frontmost !== null)
+    || isProtectedOwner(config.protectedAuthApps, secureInput.app)
+  );
+  const protectedAuth = frontmost?.protectedAuth === true
+    || protectedOwnerPresent
+    || dialogAuth
+    || (secureInputBlocking && config.secureInputEnablesVnc);
   const complete = probeErrors.length === 0;
 
   return {
@@ -390,8 +426,9 @@ export async function inspectDesktop(
     apps,
     frontmostDialog,
     osPopups,
+    secureInput,
     protectedAuth,
-    hasBlockers: Boolean(frontmost?.protectedAuth || frontmostDialog || osPopups.length > 0),
+    hasBlockers: Boolean(frontmost?.protectedAuth || frontmostDialog || osPopups.length > 0 || (secureInputBlocking && config.secureInputEnablesVnc)),
     complete,
     probeErrors,
   };

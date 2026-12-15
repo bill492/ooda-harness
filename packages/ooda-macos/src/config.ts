@@ -71,6 +71,12 @@ export interface MacosConfig {
   defaultCaptureMode: "frontmost" | "screen";
   /** Max pixel width/height sent to the model. 0 = original resolution. Defaults to 1440 (below Pi's 2000px auto-resize). */
   screenshotMaxDim: number;
+  /** Composite the live macOS pointer cursor into WindowServer screenshots (`screencapture -C`). Default true. */
+  includeCursor: boolean;
+  /** Delay between consecutive clicks inside `clickBatch()` (ms). 0 = no artificial pause. */
+  clickQuietPeriodMs: number;
+  /** When macOS Secure Keyboard Entry (`CGSSessionSecureInputPID`) is held by the frontmost app, escalate to protectedAuth/VNC. Default false (opt-in; secureInput is always reported). */
+  secureInputEnablesVnc: boolean;
   /** Delay after mutating actions before taking the post-action screenshot. 0 = immediate. */
   postActionSettleMs: number;
   /** Delay after Cmd+V paste before continuing/restoring clipboard. 0 = immediate. */
@@ -217,6 +223,9 @@ export function resolveMacosConfig(raw: unknown): MacosConfig {
     toolMode,
     defaultCaptureMode,
     screenshotMaxDim: nonNegInt(cfg.screenshotMaxDim, 1440),
+    includeCursor: cfg.includeCursor !== false,
+    clickQuietPeriodMs: nonNegInt(cfg.clickQuietPeriodMs, 0),
+    secureInputEnablesVnc: cfg.secureInputEnablesVnc === true,
     postActionSettleMs: nonNegInt(cfg.postActionSettleMs, 250),
     pasteSettleMs: nonNegInt(cfg.pasteSettleMs, 150),
     restoreClipboard: cfg.restoreClipboard === true,

@@ -16,9 +16,22 @@ export {
   PeekabooError,
   SessionFrameRegistry,
   imageDimensions,
+  parseSecureInputIoreg,
   parseUiReadout,
 } from "./driver.ts";
-export type { CaptureFrame, CapturedScreen, DisplayInfo, MacDriver, Transport, UiElement, UiReadout } from "./driver.ts";
+export type {
+  CaptureFrame,
+  CapturedScreen,
+  DisplayInfo,
+  MacDriver,
+  SecureInputInfo,
+  Transport,
+  UiElement,
+  UiReadout,
+  WindowFocusOptions,
+} from "./driver.ts";
+export { diffUiReadout, resolveUiElement } from "./shared.ts";
+export type { UiDiffReadout, UiDiffUpdate, UiElementTarget } from "./shared.ts";
 export { VncClient } from "./vnc.ts";
 export type { VncClientOptions } from "./vnc.ts";
 export { MacosExecRuntime, createMacosExecTool } from "./exec.ts";
