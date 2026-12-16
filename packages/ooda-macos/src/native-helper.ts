@@ -296,8 +296,15 @@ export class NativeMacHelper {
         || code === "NO_ACCESSIBILITY"
         || code === "MULTI_DISPLAY_SPAN"
         || code === "APP_NOT_FOUND"
+        || code === "APP_BUNDLE_NOT_FOUND"
         || code === "WINDOW_NOT_FOUND"
         || code === "NO_WINDOW"
+        || code === "ELEMENT_NOT_FOUND"
+        || code === "AX_ACTION_UNSUPPORTED"
+        || code === "AX_VALUE_NOT_SETTABLE"
+        || code === "MENU_ITEM_NOT_FOUND"
+        || code === "FILE_DIALOG_NOT_FOUND"
+        || code === "FILE_DIALOG_DIR_NOT_FOUND"
         || code === "UNKNOWN_OP";
       req.reject(new PeekabooError(msg, {
         code,

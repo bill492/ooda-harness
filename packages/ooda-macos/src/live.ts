@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { errorMessage, isRecord, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import { vncActive, type LiveProvider, type LiveThinkingLevel, type MacosConfig, type MacosLiveConfig } from "./config.ts";
+import { vncActive, type LivePilotMode, type LiveProvider, type LiveThinkingLevel, type MacosConfig, type MacosLiveConfig } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
 import { assertWindowFrameCurrent, isWindowFrame, parseRunningApps, probeFrontmostState, type FrontmostInfo } from "./desktop.ts";
 import { FrameStore, PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOptions, type MacDriver, type Transport, type UiReadout } from "./driver.ts";
 import { vncDisabledError } from "./errors.ts";
+import { executeMacosScript, MacosExecRuntime } from "./exec.ts";
 import { AdaptiveFramePump, type AdaptivePumpStats, type LiveFrameEvent } from "./live-capture.ts";
 import {
   checkAppPolicy,
@@ -19,6 +20,7 @@ import {
   pasteWithTransport,
   resolveUiElement,
   runFileDialog,
+  settleAfterAction,
   splitKeys,
   typeWithTransport,
   viaOpt,
@@ -29,6 +31,7 @@ import { nonNegInt, num, posInt, str } from "./values.ts";
 const DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live";
 const DEFAULT_GEMINI_LIVE_WS_BASE = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const DEFAULT_OPENAI_RESPONSES_MODEL = "gpt-6.1-terra";
+const DEFAULT_OPENAI_CODE_MODEL = "gpt-6.3-astra";
 const DEFAULT_CODEX_LB_BASE = "https://codex.unblocklabs.ai/backend-api/codex";
 const DEFAULT_OPENAI_PUBLIC_BASE = "https://api.openai.com/v1";
 
@@ -36,12 +39,14 @@ export interface LivePilotRequest {
   goal: string;
   app?: string;
   mode?: "frontmost" | "window" | "screen";
+  pilotMode?: LivePilotMode;
   provider?: Exclude<LiveProvider, "auto">;
   model?: string;
   thinkingLevel?: LiveThinkingLevel;
   maxDurationMs?: number;
   maxActions?: number;
   via?: Transport;
+  workspace?: string;
 }
 
 export interface LiveActionReceipt {
@@ -91,7 +96,7 @@ function envVal(name?: string): string | undefined {
  */
 export function resolveLiveEndpoint(
   live: MacosLiveConfig,
-  override: { provider?: Exclude<LiveProvider, "auto">; model?: string; thinkingLevel?: LiveThinkingLevel } = {},
+  override: { provider?: Exclude<LiveProvider, "auto">; pilotMode?: LivePilotMode; model?: string; thinkingLevel?: LiveThinkingLevel } = {},
 ): ResolvedLiveEndpoint {
   const configuredProvider = live.provider;
   const requested = override.provider ?? configuredProvider;
@@ -132,11 +137,15 @@ export function resolveLiveEndpoint(
   const publicOpenAiKey = envVal("OPENAI_API_KEY");
   const openaiKey = openaiConfigKey ?? codexLbKey ?? publicOpenAiKey;
 
+  const requestedPilotMode = override.pilotMode ?? live.pilotMode;
   let provider: Exclude<LiveProvider, "auto">;
   if (requested === "gemini-live" || requested === "openai-responses") {
     provider = requested;
   } else if (inferredLiteralOwner) {
     provider = inferredLiteralOwner;
+  } else if (requestedPilotMode === "code" && openaiKey) {
+    // Code-mode mini harness uses OpenAI Responses SSE; prefer openai-responses when both keys are present.
+    provider = "openai-responses";
   } else if (geminiKey) {
     provider = "gemini-live";
   } else if (openaiKey) {
@@ -168,9 +177,13 @@ export function resolveLiveEndpoint(
   );
   const configuredModelMatches = Boolean(live.model && matchesConfigured && !override.provider);
 
+  const effectivePilotMode: LivePilotMode = provider === "gemini-live"
+    ? "visual"
+    : (override.pilotMode ?? live.pilotMode ?? "code");
+  const defaultOpenAiModel = effectivePilotMode === "code" ? DEFAULT_OPENAI_CODE_MODEL : DEFAULT_OPENAI_RESPONSES_MODEL;
   const model = override.model?.trim()
     || (configuredModelMatches ? live.model! : undefined)
-    || (provider === "gemini-live" ? DEFAULT_GEMINI_LIVE_MODEL : DEFAULT_OPENAI_RESPONSES_MODEL);
+    || (provider === "gemini-live" ? DEFAULT_GEMINI_LIVE_MODEL : defaultOpenAiModel);
 
   const usingCodexLbKey = provider === "openai-responses" && (
     live.apiKeyEnv === "CODEX_LB_API_KEY"
@@ -211,7 +224,7 @@ function buildLiveSystemPrompt(goal: string, targetApp?: string, coordSpace: Liv
     "You are a fast, precise macOS desktop operator piloting a live Mac via real-time visual frames and native desktop tools.",
     "RULES:",
     coordRule,
-    "2. Prefer fast batched actions when clicking a known keypad/toolbar (`click_batch`), semantic native controls (`click_element`), atomic `paste` for text/formulas, `focus_window` for multi-window switching, and `file_dialog` for Save/Open sheets.",
+    "2. Prefer instant native AX tools when working in standard macOS apps (`ax_press_batch` for multi-button keypads/toolbars, `ax_set_value` for direct text fields/areas, `ax_menu` for menu bar items), `click_batch` for pixel bursts, `click_element` for single labeled controls, atomic `paste` for formulas/TSV, `focus_window` for multi-window switching, and `file_dialog` for Save/Open sheets.",
     "3. Never guess that an action succeeded—verify the visible result on the updated frame or via `read_ui` before calling `done`.",
     "4. If a protected macOS auth/Keychain prompt appears, wait for the Screen Sharing (`source=vnc`) frame before acting on it.",
     "5. As soon as the goal is completely achieved and verified, immediately call `done` with a concise summary and `verified_result`. If blocked unrecoverably, call `fail`.",
@@ -277,6 +290,43 @@ const LIVE_TOOLS: readonly LiveToolDef[] = [
       properties: {
         query: { type: "string", description: "Visible button/control label or text." },
         role: { type: "string", description: "Optional role filter (e.g. button, textfield)." },
+        app: { type: "string", description: "Optional target app name." },
+      },
+    },
+  },
+  {
+    name: "ax_press_batch",
+    description: "Press a sequence of native macOS UI controls by label in ONE ~20ms Accessibility call (ideal for Calculator keypads, dialogs, toolbars).",
+    parameters: {
+      type: "object",
+      required: ["targets"],
+      properties: {
+        targets: { type: "array", items: { type: "string" }, description: "Ordered list of button/control labels to press." },
+        app: { type: "string", description: "Optional target app name." },
+      },
+    },
+  },
+  {
+    name: "ax_set_value",
+    description: "Instantly replace the full text value of the focused or named native macOS text area/field via Accessibility (~2ms, no clipboard mutation).",
+    parameters: {
+      type: "object",
+      required: ["value"],
+      properties: {
+        value: { type: "string", description: "Exact text to set." },
+        target: { type: "string", description: "Optional label/query of the text field." },
+        app: { type: "string", description: "Optional target app name." },
+      },
+    },
+  },
+  {
+    name: "ax_menu",
+    description: "Directly invoke a macOS menu bar item by path (e.g. ['File', 'Save'] or ['Format', 'Make Plain Text']).",
+    parameters: {
+      type: "object",
+      required: ["path"],
+      properties: {
+        path: { type: "array", items: { type: "string" }, description: "Menu path from top-level menu title to leaf item." },
         app: { type: "string", description: "Optional target app name." },
       },
     },
@@ -536,7 +586,8 @@ function projectUiPayloadForCoordSpace(payload: unknown, frame: CaptureFrame | u
 }
 
 const MUTATING_LIVE_TOOLS = new Set([
-  "click", "click_batch", "click_element", "drag", "scroll", "key", "type", "paste",
+  "click", "click_batch", "click_element", "ax_press_batch", "ax_set_value", "ax_menu",
+  "drag", "scroll", "key", "type", "paste",
   "focus", "focus_window", "launch", "file_dialog",
 ]);
 
@@ -831,6 +882,68 @@ class LiveActionController {
         }
         await this.driver.clickGlobal({ x: center[0], y: center[1], button: "left", count: 1, ...viaOpt(via) }, this.signal);
         return { mutated: true, response: { ok: true, element: el.label ?? el.role, globalXY: center } };
+      }
+      case "ax_press_batch": {
+        const rawTargets = Array.isArray(args.targets) ? args.targets.map((t) => String(t).trim()).filter(Boolean) : [];
+        if (rawTargets.length === 0) throw new Error("ax_press_batch requires a non-empty targets array");
+        const app = str(args.app);
+        if (app) checkAppPolicy(this.config, app);
+        const { via, front } = await this.resolveActionVia("ax_press_batch", pinnedOrLatest());
+        if (!app && (this.config.deniedApps.length > 0 || this.config.allowedApps.length > 0)) {
+          const active = front === undefined ? await probeFrontmostState(this.driver, this.config, this.signal) : front;
+          if (active?.app) checkAppPolicy(this.config, active.app);
+          if (active?.bundleId) checkAppPolicy(this.config, active.bundleId);
+        }
+        if (via !== "vnc" && this.driver.axPressBatch) {
+          try {
+            const res = await this.driver.axPressBatch(rawTargets, { ...(app ? { app } : {}), quietMs: 0 }, this.signal);
+            return { mutated: true, response: { ok: true, ...(isRecord(res) ? res : { count: rawTargets.length }) } };
+          } catch (err) {
+            if (!(err instanceof PeekabooError && err.code === "NATIVE_UNAVAILABLE")) throw err;
+          }
+        }
+        for (const q of rawTargets) {
+          await this.dispatch("click_element", { query: q, ...(app ? { app } : {}) });
+        }
+        return { mutated: true, response: { ok: true, count: rawTargets.length } };
+      }
+      case "ax_set_value": {
+        const value = typeof args.value === "string" ? args.value : "";
+        const target = str(args.target);
+        const app = str(args.app);
+        if (app) checkAppPolicy(this.config, app);
+        const { via, front } = await this.resolveActionVia("ax_set_value", pinnedOrLatest());
+        if (!app && (this.config.deniedApps.length > 0 || this.config.allowedApps.length > 0)) {
+          const active = front === undefined ? await probeFrontmostState(this.driver, this.config, this.signal) : front;
+          if (active?.app) checkAppPolicy(this.config, active.app);
+          if (active?.bundleId) checkAppPolicy(this.config, active.bundleId);
+        }
+        if (via === "vnc" || !this.driver.axSetValue) {
+          throw new PeekabooError("ax_set_value requires local native Accessibility helper (may still be warming up); use paste or type instead.", {
+            code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+          });
+        }
+        const res = await this.driver.axSetValue(value, { ...(target ? { target } : {}), ...(app ? { app } : {}) }, this.signal);
+        return { mutated: true, response: { ok: true, ...(isRecord(res) ? res : { chars: value.length }) } };
+      }
+      case "ax_menu": {
+        const rawPath = Array.isArray(args.path) ? args.path.map((p) => String(p).trim()).filter(Boolean) : [];
+        if (rawPath.length < 2) throw new Error("ax_menu requires path with at least 2 menu titles");
+        const app = str(args.app);
+        if (app) checkAppPolicy(this.config, app);
+        const { via, front } = await this.resolveActionVia("ax_menu", pinnedOrLatest());
+        if (!app && (this.config.deniedApps.length > 0 || this.config.allowedApps.length > 0)) {
+          const active = front === undefined ? await probeFrontmostState(this.driver, this.config, this.signal) : front;
+          if (active?.app) checkAppPolicy(this.config, active.app);
+          if (active?.bundleId) checkAppPolicy(this.config, active.bundleId);
+        }
+        if (via === "vnc" || !this.driver.axMenu) {
+          throw new PeekabooError("ax_menu requires local native Accessibility helper (may still be warming up); use key shortcuts instead.", {
+            code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+          });
+        }
+        const res = await this.driver.axMenu(rawPath, { ...(app ? { app } : {}) }, this.signal);
+        return { mutated: true, response: { ok: true, ...(isRecord(res) ? res : { path: rawPath }) } };
       }
       case "drag": {
         const fx = num(args.from_x);
@@ -1194,12 +1307,16 @@ async function runGeminiLivePilot(
               pump.pauseBackground();
               const responses: Array<{ id: string; name: string; response: Record<string, unknown> }> = [];
               let anyMutated = false;
+              let preSeq: number | undefined;
               for (const rawCall of tc) {
                 if (terminal) break;
                 if (!isRecord(rawCall)) continue;
                 const id = str(rawCall.id) ?? randomUUID();
                 const name = str(rawCall.name) ?? "";
                 const callArgs = isRecord(rawCall.args) ? rawCall.args : {};
+                if (MUTATING_LIVE_TOOLS.has(name) && deps.driver.getFrameSeq) {
+                  preSeq = await deps.driver.getFrameSeq(signal).catch(() => undefined);
+                }
                 const outcome = await controller.execute(name, callArgs, { mutatedInTurn: anyMutated });
                 anyMutated ||= outcome.mutated;
                 responses.push({ id, name, response: outcome.response });
@@ -1211,7 +1328,7 @@ async function runGeminiLivePilot(
               if (terminal) {
                 sendJson({ toolResponse: { functionResponses: responses } });
                 if (anyMutated && deps.config.live.postActionFrameDelayMs > 0) {
-                  await sleep(deps.config.live.postActionFrameDelayMs, signal).catch(() => undefined);
+                  await settleAfterAction(deps.driver, deps.config.live.postActionFrameDelayMs, signal, { via: req.via, sinceSeq: preSeq }).catch(() => undefined);
                 }
                 await pump.captureNow({ force: true, bypassCap: true }).catch(() => undefined);
                 finish();
@@ -1219,7 +1336,7 @@ async function runGeminiLivePilot(
               }
               if (anyMutated) {
                 if (deps.config.live.postActionFrameDelayMs > 0) {
-                  await sleep(deps.config.live.postActionFrameDelayMs, signal);
+                  await settleAfterAction(deps.driver, deps.config.live.postActionFrameDelayMs, signal, { via: req.via, sinceSeq: preSeq });
                 }
                 await pump.captureNow({ force: true }).catch(() => undefined);
               }
@@ -1330,12 +1447,14 @@ async function streamOpenAiResponsesTurn(
   const fetchAc = new AbortController();
   const fetchSignal = AbortSignal.any([outerSignal, fetchAc.signal]);
   const url = `${endpoint.baseUrl.replace(/\/+$/u, "")}/responses`;
+  const sessionId = str(body.prompt_cache_key);
   const resp = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
       Authorization: `Bearer ${endpoint.apiKey}`,
+      ...(sessionId ? { session_id: sessionId } : {}),
     },
     body: JSON.stringify(body),
     signal: fetchSignal,
@@ -1522,7 +1641,10 @@ async function runOpenAiResponsesLivePilot(
   }));
 
   const cacheKey = `ooda-live-${randomUUID().slice(0, 12)}`;
-  const input: Array<Record<string, unknown>> = [];
+  // Keep the system prompt in a leading developer item (not top-level instructions) to match pi-ai (#12273) and preserve prompt prefix caching.
+  const input: Array<Record<string, unknown>> = [
+    { role: "developer", content: buildLiveSystemPrompt(req.goal, req.app) },
+  ];
   const transcripts: string[] = [];
   let textOnlyRetries = 0;
 
@@ -1557,12 +1679,12 @@ async function runOpenAiResponsesLivePilot(
       controller.promoteDeliveredFramesForNextTurn();
       pruneContextImages(input, deps.config.live.maxContextImages);
       let turnMutated = false;
+      let preSeq: number | undefined;
 
       const turn = await streamOpenAiResponsesTurn(
         endpoint,
         {
           model: endpoint.model,
-          instructions: buildLiveSystemPrompt(req.goal, req.app),
           input,
           tools,
           stream: true,
@@ -1574,6 +1696,9 @@ async function runOpenAiResponsesLivePilot(
         signal,
         async (call) => {
           if (terminal) return undefined;
+          if (MUTATING_LIVE_TOOLS.has(call.name) && deps.driver.getFrameSeq) {
+            preSeq = await deps.driver.getFrameSeq(signal).catch(() => undefined);
+          }
           const outcome = await controller.execute(call.name, call.args, { mutatedInTurn: turnMutated });
           turnMutated ||= outcome.mutated;
           if (outcome.terminal) terminal = outcome.terminal;
@@ -1586,7 +1711,7 @@ async function runOpenAiResponsesLivePilot(
 
       if (terminal) {
         if (turnMutated && deps.config.live.postActionFrameDelayMs > 0) {
-          await sleep(deps.config.live.postActionFrameDelayMs, signal).catch(() => undefined);
+          await settleAfterAction(deps.driver, deps.config.live.postActionFrameDelayMs, signal, { via: req.via, sinceSeq: preSeq }).catch(() => undefined);
         }
         await pump.captureNow({ force: true, bypassCap: true }).catch(() => undefined);
         break;
@@ -1612,7 +1737,7 @@ async function runOpenAiResponsesLivePilot(
       textOnlyRetries = 0;
 
       if (turnMutated && deps.config.live.postActionFrameDelayMs > 0) {
-        await sleep(deps.config.live.postActionFrameDelayMs, signal);
+        await settleAfterAction(deps.driver, deps.config.live.postActionFrameDelayMs, signal, { via: req.via, sinceSeq: preSeq });
       }
       const nextEv = await pump.captureNow({ force: false });
       if (terminal) {
@@ -1660,7 +1785,268 @@ async function runOpenAiResponsesLivePilot(
   };
 }
 
-/** Run one Track 3 live visual desktop pilot session under an acquired DesktopLease. */
+const CODE_HARNESS_TOOLS: readonly LiveToolDef[] = [
+  {
+    name: "exec",
+    description:
+      "Execute async JavaScript directly against this Mac with persistent `state`. " +
+      "Globals: `launch(app, opts?)`, `focus(app)`, `focusWindow(windowIdOrOpts)`, `quit(target)`, `apps()`, `windows(appOrPid)`, `desktop()`, `displays()`, " +
+      "`readUi({ app?, windowId?, query?, actionableOnly?, diff? })`, `display({ mode?, app?, windowId?, region?, ui?, actionableOnly? })`, " +
+      "`axPress(target, opts?)`, `axPressBatch(targets, opts?)`, `axSetValue(text, targetOrOpts?)`, `axMenu(path, opts?)`, " +
+      "`click(x, y, opts?)`, `clickElement(target, opts?)`, `clickBatch(targets, opts?)`, `doubleClick(x, y)`, `rightClick(x, y)`, `drag(fx, fy, tx, ty)`, `scroll(dir, amt?)`, " +
+      "`key(chords)`, `type(text)`, `paste(text)`, `fileDialog(path, submit?)`, `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`, `log(...)`. " +
+      "An auto-screenshot is attached after mutations if you didn't call `display()`.",
+    parameters: {
+      type: "object",
+      required: ["code"],
+      properties: {
+        code: { type: "string", description: "Async JavaScript body to run (top-level `await` and `return` supported)." },
+      },
+    },
+  },
+  {
+    name: "done",
+    description: "Finish immediately once the goal is completely achieved and verified.",
+    parameters: {
+      type: "object",
+      required: ["summary"],
+      properties: {
+        summary: { type: "string", description: "Concise summary of what was completed and verified." },
+        verified_result: { type: "string", description: "Exact verified value/output requested by the goal." },
+      },
+    },
+  },
+  {
+    name: "fail",
+    description: "Stop if the goal is genuinely blocked or impossible.",
+    parameters: {
+      type: "object",
+      required: ["reason"],
+      properties: {
+        reason: { type: "string" },
+      },
+    },
+  },
+];
+
+function buildCodeHarnessSystemPrompt(goal: string, targetApp?: string): string {
+  return [
+    "You are an ultra-fast, bare-metal macOS code-mode computer-use worker.",
+    "RULES:",
+    "1. Batch the ENTIRE native macOS workflow into ONE `exec(code)` JS call whenever possible: `await launch(app)` -> inspect labels with `readUi({ actionableOnly: true })` if unsure -> act with `axPressBatch` / `axSetValue` / `axMenu` / `paste` / `fileDialog` / `focusWindow` -> verify the final value inside the SAME script with `readUi()` and `return` it.",
+    "2. Only call `display()` first when you genuinely need raw pixels (custom graphics, visual layout, or non-AX apps). After mutations, one final screenshot is attached automatically.",
+    "3. TextEdit plain-text tip: after `key('cmd+n')`, check `readUi()` — if Rich Text toolbar/font controls exist, run `key('cmd+shift+t')` (Make Plain Text) before writing/saving. Always save via `key('cmd+s')` + `fileDialog('/path/file.txt', true)`.",
+    "4. Numbers tip: `launch('Numbers')`, create a blank sheet (`cmd+n` -> press 'Create' or `Return` if template chooser appears), click/focus the table cell, `paste('A\\tB\\n10\\t20')` (tabs/newlines populate cells atomically), enter formulas and verify via `readUi()` or `cmd+c`.",
+    "5. `state` only persists JSON-serializable data across `exec` calls (never store functions on `state`). As soon as `exec` returns a verified result (or the attached screenshot confirms completion), IMMEDIATELY call `done(summary, verified_result)` on your next turn. Never call `done` in the same turn as `exec`.",
+    targetApp ? `Target application hint: ${targetApp}` : "",
+    `GOAL: ${goal}`,
+  ].filter(Boolean).join("\n");
+}
+
+interface SharedCodeHarnessState {
+  actions: number;
+  receipts: LiveActionReceipt[];
+  framesCaptured: number;
+  framesSent: number;
+  finalScreen?: CapturedScreen;
+  finalProtectedAuth: boolean;
+}
+
+/**
+ * Bare-metal Code-Mode Mini Harness ("OODA Mini-CUA"):
+ * Ultra-lean (~700-token) prompt, zero outer orchestrator middleware (no SOUL/memory/whisperer/completionGate),
+ * 99%+ prefix-cached via leading `role: "developer"` + `session_id`, executing multi-step `macos_exec` JS scripts.
+ */
+async function runCodeModeMiniHarness(
+  endpoint: ResolvedLiveEndpoint,
+  req: LivePilotRequest,
+  deps: { driver: MacDriver; config: MacosConfig; frames: FrameStore },
+  state: SharedCodeHarnessState,
+  maxActions: number,
+  signal: AbortSignal,
+): Promise<Omit<LivePilotResult, "durationMs">> {
+  const effectiveConfig: MacosConfig = req.via === "vnc" && deps.config.vnc.enabled
+    ? { ...deps.config, vnc: { ...deps.config.vnc, mode: "always" } }
+    : req.via === "peekaboo"
+      ? { ...deps.config, vnc: { ...deps.config.vnc, enabled: false, mode: "off" } }
+      : deps.config;
+  const runtime = new MacosExecRuntime();
+  const workerSessionId = `mini-cua-${randomUUID().slice(0, 12)}`;
+  const cacheKey = `ooda-mini-cua-${randomUUID().slice(0, 12)}`;
+
+  const tools = CODE_HARNESS_TOOLS.map((t) => ({
+    type: "function",
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+  }));
+
+  const input: Array<Record<string, unknown>> = [
+    { role: "developer", content: buildCodeHarnessSystemPrompt(req.goal, req.app) },
+    { role: "user", content: [{ type: "input_text", text: `Execute and verify this goal now:\n${req.goal}` }] },
+  ];
+
+  const effort = endpoint.thinkingLevel === "minimal" ? "low" : endpoint.thinkingLevel;
+  let terminal: { ok: boolean; summary: string; verifiedResult?: unknown; error?: string; code?: string } | undefined;
+  const transcripts: string[] = [];
+  let textOnlyRetries = 0;
+
+  while (!signal.aborted && !terminal) {
+    pruneContextImages(input, deps.config.live.maxContextImages);
+    const turnShots: Array<{ captured: CapturedScreen; protectedAuth: boolean }> = [];
+    let execRanInTurn = false;
+
+    const turn = await streamOpenAiResponsesTurn(
+      endpoint,
+      {
+        model: endpoint.model,
+        input,
+        tools,
+        parallel_tool_calls: false,
+        stream: true,
+        store: false,
+        prompt_cache_key: cacheKey,
+        reasoning: { effort },
+        include: ["reasoning.encrypted_content"],
+      },
+      signal,
+      async (call) => {
+        if (terminal) return undefined;
+        const seq = state.receipts.length + 1;
+        const t0 = Date.now();
+        if (call.name === "done") {
+          if (execRanInTurn) {
+            return {
+              ok: false,
+              error: "Cannot call done in the same turn as exec; inspect the exec result and post-action screenshot first, then call done.",
+              code: "VERIFY_BEFORE_DONE",
+            };
+          }
+          const summary = str(call.args.summary) ?? "Goal completed.";
+          const verifiedResult = call.args.verified_result;
+          terminal = { ok: true, summary, ...(verifiedResult !== undefined ? { verifiedResult } : {}) };
+          return { ok: true, done: true };
+        }
+        if (call.name === "fail") {
+          const reason = str(call.args.reason) ?? "Mini harness reported failure.";
+          terminal = { ok: false, summary: reason, error: reason, code: "LIVE_FAILED" };
+          return { ok: false, failed: true };
+        }
+        if (call.name !== "exec") {
+          const errMsg = `Unknown mini-harness tool "${call.name}"`;
+          state.receipts.push({ seq, tool: call.name, ok: false, ms: Date.now() - t0, error: errMsg });
+          return { ok: false, error: errMsg, code: "UNKNOWN_TOOL" };
+        }
+        if (maxActions > 0 && state.actions >= maxActions) {
+          const msg = `Live pilot reached maxActions limit (${maxActions})`;
+          terminal = { ok: false, summary: msg, error: msg, code: "LIVE_ACTION_LIMIT" };
+          return { ok: false, error: msg, code: "LIVE_ACTION_LIMIT" };
+        }
+        const code = typeof call.args.code === "string" ? call.args.code : "";
+        if (!code.trim()) {
+          const errMsg = "exec requires non-empty JavaScript code";
+          state.receipts.push({ seq, tool: "exec", ok: false, ms: Date.now() - t0, error: errMsg });
+          return { ok: false, error: errMsg, code: "INVALID_PARAMS" };
+        }
+        execRanInTurn = true;
+        try {
+          const remainingBudget = maxActions > 0 ? Math.max(0, maxActions - state.actions) : 0;
+          const outcome = await executeMacosScript(
+            { driver: deps.driver, config: effectiveConfig, frames: deps.frames },
+            runtime,
+            { code, sessionId: workerSessionId, workspace: req.workspace, maxActions: remainingBudget, signal },
+          );
+          state.actions += outcome.actions;
+          if (outcome.attached.length > 0) {
+            state.framesCaptured += outcome.attached.length;
+            const latest = outcome.attached[outcome.attached.length - 1]!;
+            state.finalScreen = latest.captured;
+            state.finalProtectedAuth = latest.protectedAuth;
+            turnShots.push(latest);
+          }
+          state.receipts.push({
+            seq,
+            tool: "exec",
+            ok: outcome.ok,
+            ms: Date.now() - t0,
+            detail: outcome.summary,
+            ...(outcome.error ? { error: outcome.error } : {}),
+          });
+          if (outcome.code === "LIVE_ACTION_LIMIT") {
+            const msg = outcome.error ?? `Live pilot reached maxActions limit (${maxActions})`;
+            terminal = { ok: false, summary: msg, error: msg, code: "LIVE_ACTION_LIMIT" };
+          }
+          return outcome.summary;
+        } catch (err) {
+          const msg = errorMessage(err);
+          const errCode = err instanceof PeekabooError ? err.code : undefined;
+          state.receipts.push({ seq, tool: "exec", ok: false, ms: Date.now() - t0, error: msg });
+          return { ok: false, error: msg, ...(errCode ? { code: errCode } : {}) };
+        }
+      },
+    );
+
+    if (turn.text) transcripts.push(turn.text);
+    for (const item of turn.historyItems) input.push(item);
+
+    if (terminal) break;
+
+    if (turn.calls.length === 0) {
+      if (textOnlyRetries < 1) {
+        textOnlyRetries += 1;
+        input.push({
+          role: "user",
+          content: [{ type: "input_text", text: "You did not call any tool. Call done(summary, verified_result) if verified complete, fail(reason) if blocked, or exec(code) to act." }],
+        });
+        continue;
+      }
+      terminal = {
+        ok: false,
+        summary: turn.text || "Model ended without calling done or fail.",
+        error: "Model ended without calling done or fail.",
+        code: "LIVE_NO_TERMINAL",
+      };
+      break;
+    }
+    textOnlyRetries = 0;
+
+    if (turnShots.length > 0) {
+      const latest = turnShots[turnShots.length - 1]!;
+      state.framesSent += 1;
+      const hdr = formatFrameHeader(latest.captured.frame, latest.protectedAuth);
+      input.push({
+        role: "user",
+        content: [
+          { type: "input_text", text: `Post-exec screenshot:\n${hdr}` },
+          { type: "input_image", image_url: `data:${latest.captured.mimeType};base64,${latest.captured.bytes.toString("base64")}` },
+        ],
+      });
+    }
+  }
+
+  return {
+    ok: terminal?.ok === true,
+    provider: "openai-responses",
+    model: endpoint.model,
+    summary: terminal?.summary ?? "Mini harness ended without calling done.",
+    ...(terminal?.verifiedResult !== undefined ? { verifiedResult: terminal.verifiedResult } : {}),
+    actions: state.actions,
+    frames: {
+      framesCaptured: state.framesCaptured,
+      framesSent: state.framesSent,
+      framesSkippedDuplicate: 0,
+      frameLimitReached: false,
+    },
+    ...(transcripts.length ? { transcript: transcripts.join("\n").trim() } : {}),
+    receipts: state.receipts,
+    finalFrame: state.finalScreen?.frame,
+    finalScreen: state.finalScreen,
+    finalProtectedAuth: state.finalProtectedAuth,
+    ...(terminal?.ok ? {} : { error: terminal?.error ?? "Mini harness did not complete", ...(terminal?.code ? { code: terminal.code } : {}) }),
+  };
+}
+
+/** Run one Track 3 live pilot / mini code-mode harness session under an acquired DesktopLease. */
 export async function runLivePilot(
   deps: { driver: MacDriver; config: MacosConfig },
   req: LivePilotRequest,
@@ -1669,9 +2055,13 @@ export async function runLivePilot(
   const startedAt = Date.now();
   const endpoint = resolveLiveEndpoint(deps.config.live, {
     provider: req.provider,
+    pilotMode: req.pilotMode,
     model: req.model,
     thinkingLevel: req.thinkingLevel,
   });
+  const effectivePilotMode: LivePilotMode = endpoint.provider === "gemini-live"
+    ? "visual"
+    : (req.pilotMode ?? deps.config.live.pilotMode ?? "code");
 
   // Operator config caps (> 0) act as ceilings that callers may tighten, never disable.
   const maxDurationMs = clampLimit(req.maxDurationMs, deps.config.live.maxDurationMs);
@@ -1695,27 +2085,39 @@ export async function runLivePilot(
     coordSpace: endpoint.provider === "gemini-live" ? "normalized-1000" : "pixels",
   });
   const shared: SharedLiveRuntime = {};
+  const codeState: SharedCodeHarnessState = {
+    actions: 0,
+    receipts: [],
+    framesCaptured: 0,
+    framesSent: 0,
+    finalProtectedAuth: false,
+  };
 
   try {
     const res = endpoint.provider === "gemini-live"
       ? await runGeminiLivePilot(endpoint, req, controller, { ...deps, frames: liveFrames }, shared, combined)
-      : await runOpenAiResponsesLivePilot(endpoint, req, controller, { ...deps, frames: liveFrames }, shared, combined);
+      : effectivePilotMode === "code"
+        ? await runCodeModeMiniHarness(endpoint, req, { ...deps, frames: liveFrames }, codeState, maxActions, combined)
+        : await runOpenAiResponsesLivePilot(endpoint, req, controller, { ...deps, frames: liveFrames }, shared, combined);
     return { ...res, durationMs: Date.now() - startedAt };
   } catch (err) {
     const msg = errorMessage(err);
     const code = err instanceof PeekabooError ? err.code : undefined;
+    const isCode = endpoint.provider === "openai-responses" && effectivePilotMode === "code";
     return {
       ok: false,
       provider: endpoint.provider,
       model: endpoint.model,
       summary: msg,
-      actions: controller.actionsExecuted,
+      actions: isCode ? codeState.actions : controller.actionsExecuted,
       durationMs: Date.now() - startedAt,
-      frames: shared.pump?.stats() ?? { framesCaptured: 0, framesSent: 0, framesSkippedDuplicate: 0, frameLimitReached: false },
-      receipts: controller.allReceipts,
-      finalFrame: shared.pump?.latestFrame,
-      finalScreen: shared.pump?.latestScreen,
-      finalProtectedAuth: shared.pump?.latestProtectedAuth ?? false,
+      frames: isCode
+        ? { framesCaptured: codeState.framesCaptured, framesSent: codeState.framesSent, framesSkippedDuplicate: 0, frameLimitReached: false }
+        : (shared.pump?.stats() ?? { framesCaptured: 0, framesSent: 0, framesSkippedDuplicate: 0, frameLimitReached: false }),
+      receipts: isCode ? codeState.receipts : controller.allReceipts,
+      finalFrame: isCode ? codeState.finalScreen?.frame : shared.pump?.latestFrame,
+      finalScreen: isCode ? codeState.finalScreen : shared.pump?.latestScreen,
+      finalProtectedAuth: isCode ? codeState.finalProtectedAuth : (shared.pump?.latestProtectedAuth ?? false),
       error: msg,
       ...(code ? { code } : {}),
     };
@@ -1727,10 +2129,11 @@ export async function runLivePilot(
 export function createMacosLiveTool(deps: MacosToolDeps): OodaTool {
   return {
     name: "macos_live",
-    label: "macOS Live Pilot (Skydive Mode)",
+    label: "macOS Live Pilot (Mini Harness / Skydive Mode)",
     description:
-      "Delegate a visual macOS desktop task to an autonomous, high-speed live visual pilot ('OODA Skydive Mode') running an adaptive-FPS change-gated frame stream + pipelined streaming VLM loop under the desktop lease. " +
-      "Best for dense native GUIs (Calculator, Numbers/Excel, TextEdit, legacy macOS apps) where multiple visual look-and-click steps would otherwise burn many outer orchestrator turns. Returns the verified outcome, timing/frame telemetry, and the final screenshot.",
+      "Delegate a macOS desktop task to an ultra-lean, dedicated computer-use mini harness running under the desktop lease (zero outer SOUL/memory/whisperer/gate overhead). " +
+      "Defaults to `pilotMode: 'code'` (runs multi-step `macos_exec` JS scripts with instant native AX actions in 1-2 ultra-fast turns) and also supports `pilotMode: 'visual'` (per-action VLM/continuous-video Skydive Mode). " +
+      "Best for self-contained native GUI tasks (Calculator, TextEdit, Numbers/Excel, dialogs, legacy apps). Returns the verified outcome, telemetry, and final screenshot.",
     parameters: {
       type: "object",
       required: ["goal"],
@@ -1738,8 +2141,9 @@ export function createMacosLiveTool(deps: MacosToolDeps): OodaTool {
         goal: { type: "string", description: "Clear natural-language goal and exact verification condition for the desktop task." },
         app: { type: "string", description: "Optional target application name (e.g. 'Calculator', 'Numbers', 'TextEdit')." },
         mode: { type: "string", enum: ["frontmost", "window", "screen"], description: "Capture mode for live frames." },
+        pilotMode: { type: "string", enum: ["code", "visual"], description: "Execution mode: 'code' (default: ultra-lean JS code-mode mini harness) or 'visual' (per-action VLM loop)." },
         provider: { type: "string", enum: ["gemini-live", "openai-responses"], description: "Optional live backend override." },
-        model: { type: "string", description: "Optional VLM model override (e.g. 'gemini-4-live', 'gpt-6.1-terra', 'gpt-6.3-astra')." },
+        model: { type: "string", description: "Optional model override (e.g. 'gpt-6.3-astra', 'gpt-6.1-terra', 'gemini-4-live')." },
         thinkingLevel: { type: "string", enum: ["minimal", "low", "medium", "high"] },
         maxDurationMs: { type: "number", description: "Optional timeout override in ms (cannot exceed configured cap when cap > 0)." },
         maxActions: { type: "number", description: "Optional action limit override (cannot exceed configured cap when cap > 0)." },
@@ -1755,13 +2159,14 @@ export function createMacosLiveTool(deps: MacosToolDeps): OodaTool {
       if (via === "vnc" && !vncActive(deps.config)) throw vncDisabledError();
 
       const mode = params.mode === "frontmost" || params.mode === "window" || params.mode === "screen" ? params.mode : undefined;
+      const pilotMode = params.pilotMode === "code" || params.pilotMode === "visual" ? params.pilotMode : undefined;
       const provider = params.provider === "gemini-live" || params.provider === "openai-responses" ? params.provider : undefined;
       const thinkingLevel = params.thinkingLevel === "minimal" || params.thinkingLevel === "low" || params.thinkingLevel === "medium" || params.thinkingLevel === "high"
         ? params.thinkingLevel
         : undefined;
 
       // Fail fast on missing/ambiguous credentials BEFORE waiting on DesktopLease.
-      resolveLiveEndpoint(deps.config.live, { provider, model: str(params.model), thinkingLevel });
+      resolveLiveEndpoint(deps.config.live, { provider, pilotMode, model: str(params.model), thinkingLevel });
 
       return deps.getLease().withLease(
         ctx.sessionId,
@@ -1773,12 +2178,14 @@ export function createMacosLiveTool(deps: MacosToolDeps): OodaTool {
               goal,
               app,
               mode,
+              pilotMode,
               provider,
               model: str(params.model),
               thinkingLevel,
               maxDurationMs: nonNegInt(params.maxDurationMs),
               maxActions: nonNegInt(params.maxActions),
               via,
+              workspace: ctx.workspace,
             },
             leaseSignal,
           );

@@ -1890,4 +1890,55 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.equal(defaultCfg.protectedAuth, false);
     assert.equal(defaultCfg.hasBlockers, false);
   });
+
+  it("supports native AX primitives (axPress, axPressBatch, axSetValue, axMenu), native fileDialog, policy enforcement, and SCStream settle", async (t) => {
+    const { driver, lease, tool } = setupExec({ deniedApps: ["Google Chrome"], postActionSettleMs: 500 });
+    t.after(() => lease.dispose());
+
+    const axCalls: Array<{ op: string; args: unknown }> = [];
+    driver.axPress = async (target, opts) => { axCalls.push({ op: "axPress", args: { target, opts } }); return { ok: true, method: "ax:AXPress" }; };
+    driver.axPressBatch = async (targets, opts) => { axCalls.push({ op: "axPressBatch", args: { targets, opts } }); return { ok: true, count: targets.length }; };
+    driver.axSetValue = async (value, opts) => { axCalls.push({ op: "axSetValue", args: { value, opts } }); return { ok: true, chars: value.length }; };
+    driver.axMenu = async (menuPath, opts) => { axCalls.push({ op: "axMenu", args: { menuPath, opts } }); return { ok: true, path: menuPath }; };
+    driver.fileDialogNative = async (p, opts) => { axCalls.push({ op: "fileDialogNative", args: { p, opts } }); return { path: p, submit: opts?.submit !== false, native: true, elapsedMs: 120 }; };
+    driver.getFrameSeq = async () => 41;
+    let waitArgs: unknown;
+    driver.waitForFrameChange = async (opts) => { waitArgs = opts; return { changed: true, seq: 42, streamActive: true }; };
+
+    const ctx = makeCtx("/tmp", "ax-fast");
+    const t0 = performance.now();
+    const res = parseToolPayload(await tool.execute({
+      code: `
+        const p = await axPress("Add");
+        const b = await axPressBatch(["1", "2", "Equals"]);
+        const v = await axSetValue("hello world");
+        const m = await axMenu(["File", "Save"]);
+        const fd = await fileDialog("/tmp/demo.txt");
+        return { p, b, v, m, fd };
+      `,
+    }, ctx));
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(res.payload.ok, true, JSON.stringify(res.payload));
+    assert.deepEqual(axCalls.map((c) => c.op), ["axPress", "axPressBatch", "axSetValue", "axMenu", "fileDialogNative"]);
+    assert.equal(res.payload.result.fd.native, true);
+    assert.deepEqual(waitArgs, { sinceSeq: 41, timeoutMs: 500, settleMs: 50 });
+
+    // Stale positional elem_N ID must be rejected pre-dispatch without hitting native axPress!
+    const staleId = parseToolPayload(await tool.execute({ code: `await axPress({ id: "elem_0" });` }, ctx));
+    assert.equal(staleId.payload.ok, false);
+    assert.equal(staleId.payload.code, "STALE_UI_SNAPSHOT");
+
+    // Denied app by name, path, bundle ID, or PID must be blocked pre-dispatch!
+    const deniedName = parseToolPayload(await tool.execute({ code: `await axMenu(["File", "New"], { app: "Google Chrome" });` }, ctx));
+    assert.equal(deniedName.payload.ok, false);
+    assert.match(deniedName.payload.error, /deniedApps/);
+    const deniedPath = parseToolPayload(await tool.execute({ code: `await axMenu(["File", "New"], { app: "/Applications/Google Chrome.app" });` }, ctx));
+    assert.equal(deniedPath.payload.ok, false);
+    assert.match(deniedPath.payload.error, /deniedApps/);
+    const deniedPid = parseToolPayload(await tool.execute({ code: `await axSetValue("nope", { pid: 202 });` }, ctx));
+    assert.equal(deniedPid.payload.ok, false);
+    assert.match(deniedPid.payload.error, /deniedApps/);
+    assert.equal(axCalls.length, 5);
+  });
 });

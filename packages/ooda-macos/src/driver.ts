@@ -146,11 +146,38 @@ export interface AppQuitOptions {
   force?: boolean;
 }
 
+export interface AxTarget {
+  id?: string;
+  query?: string;
+  role?: string;
+  index?: number;
+}
+
+export interface AxScopeOptions {
+  app?: string;
+  pid?: number;
+  windowId?: number;
+}
+
 export interface MacDriver {
   captureFrame(opts: CaptureOptions, signal?: AbortSignal): Promise<CapturedScreen>;
   clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown>;
   /** Optional fast batch-click path executing all global clicks in a single native RPC. */
   clickBatchGlobal?(points: ClickOptions[], quietMs: number, signal?: AbortSignal): Promise<unknown>;
+  /** Optional direct AXUIElementPerformAction(AXPress) without moving the cursor. */
+  axPress?(target: string | AxTarget, opts?: AxScopeOptions & { fallbackToClick?: boolean }, signal?: AbortSignal): Promise<unknown>;
+  /** Optional batch direct AX press (resolves all targets against one AX walk before dispatching). */
+  axPressBatch?(targets: Array<string | AxTarget>, opts?: AxScopeOptions & { quietMs?: number; fallbackToClick?: boolean }, signal?: AbortSignal): Promise<unknown>;
+  /** Optional direct AXUIElementSetAttributeValue(AXValue) for instant native text input (~2ms). */
+  axSetValue?(value: string, opts?: AxScopeOptions & { target?: string | AxTarget; focusFirst?: boolean }, signal?: AbortSignal): Promise<unknown>;
+  /** Optional direct macOS menu bar item invocation via AXMenuBar (e.g. ["File", "Save"]). */
+  axMenu?(path: string[], opts?: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown>;
+  /** Optional event-driven native Cmd+Shift+G file dialog navigation via AX polling. */
+  fileDialogNative?(targetPath: string, opts?: { submit?: boolean; timeoutMs?: number }, signal?: AbortSignal): Promise<{ path: string; submit: boolean; native: true; elapsedMs?: number }>;
+  /** Optional current SCStream dirty-frame sequence counter for event-driven post-action settle. */
+  getFrameSeq?(signal?: AbortSignal): Promise<number | undefined>;
+  /** Optional event-driven wait for display pixels to change after an action (SCStream ring buffer). */
+  waitForFrameChange?(opts: { sinceSeq?: number; timeoutMs: number; settleMs?: number }, signal?: AbortSignal): Promise<{ changed: boolean; seq?: number; streamActive?: boolean }>;
   dragGlobal(opts: DragOptions, signal?: AbortSignal): Promise<unknown>;
   scrollGlobal(opts: ScrollOptions, signal?: AbortSignal): Promise<unknown>;
   pressKeys(keys: string[], opts?: KeyOptions, signal?: AbortSignal): Promise<unknown>;
@@ -621,7 +648,8 @@ export class PeekabooDriver implements MacDriver {
       || err.code === "EVENT_SOURCE_ERROR"
       || err.code === "NO_SCREEN_RECORDING"
       || err.code === "NO_ACCESSIBILITY"
-      || err.code === "MULTI_DISPLAY_SPAN";
+      || err.code === "MULTI_DISPLAY_SPAN"
+      || err.code === "APP_BUNDLE_NOT_FOUND";
   }
 
   /** Opt-in authenticated localhost Screen Sharing transport (only when vnc.enabled && vnc.mode !== "off"). */
@@ -1369,11 +1397,140 @@ export class PeekabooDriver implements MacDriver {
     return parseSecureInputIoreg(stdout);
   }
 
-  appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }, signal?: AbortSignal): Promise<unknown> {
+  async appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }, signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    if (native) {
+      try {
+        return await native.call("launchApp", {
+          app: opts.app,
+          ...(opts.openPaths?.length ? { openPaths: opts.openPaths } : {}),
+          ...(opts.newInstance ? { newInstance: true } : {}),
+          waitForWindow: true,
+        }, signal);
+      } catch (err) {
+        if (!this.isPreDispatchNativeFallback(err, signal)) throw err;
+      }
+    }
     const args = ["app", "launch", "--foreground", "--wait-for-window"];
     if (opts.newInstance) args.push("--new-instance");
     for (const p of opts.openPaths ?? []) args.push(...flagOpt("--open", p));
     return this.run(args, signal, [opts.app]);
+  }
+
+  async axPress(target: string | AxTarget, opts: AxScopeOptions & { fallbackToClick?: boolean } = {}, signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+    if (!native) {
+      throw new PeekabooError("Native macOS helper with Accessibility permission is required for axPress", {
+        code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+      });
+    }
+    return native.call("axPress", {
+      target,
+      ...(opts.app ? { app: opts.app } : {}),
+      ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+      ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      ...(opts.fallbackToClick !== undefined ? { fallbackToClick: opts.fallbackToClick } : {}),
+    }, signal);
+  }
+
+  async axPressBatch(targets: Array<string | AxTarget>, opts: AxScopeOptions & { quietMs?: number; fallbackToClick?: boolean } = {}, signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+    if (!native) {
+      throw new PeekabooError("Native macOS helper with Accessibility permission is required for axPressBatch", {
+        code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+      });
+    }
+    return native.call("axPressBatch", {
+      targets,
+      ...(opts.app ? { app: opts.app } : {}),
+      ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+      ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      ...(opts.quietMs !== undefined ? { quietMs: Math.max(0, Math.round(opts.quietMs)) } : {}),
+      ...(opts.fallbackToClick !== undefined ? { fallbackToClick: opts.fallbackToClick } : {}),
+    }, signal);
+  }
+
+  async axSetValue(value: string, opts: AxScopeOptions & { target?: string | AxTarget; focusFirst?: boolean } = {}, signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+    if (!native) {
+      throw new PeekabooError("Native macOS helper with Accessibility permission is required for axSetValue", {
+        code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+      });
+    }
+    return native.call("axSetValue", {
+      value,
+      ...(opts.target !== undefined ? { target: opts.target } : {}),
+      ...(opts.app ? { app: opts.app } : {}),
+      ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+      ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+      ...(opts.focusFirst !== undefined ? { focusFirst: opts.focusFirst } : {}),
+    }, signal);
+  }
+
+  async axMenu(menuPath: string[], opts: { app?: string; pid?: number } = {}, signal?: AbortSignal): Promise<unknown> {
+    const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+    if (!native) {
+      throw new PeekabooError("Native macOS helper with Accessibility permission is required for axMenu", {
+        code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+      });
+    }
+    return native.call("axMenu", {
+      path: menuPath,
+      ...(opts.app ? { app: opts.app } : {}),
+      ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+    }, signal);
+  }
+
+  async fileDialogNative(
+    targetPath: string,
+    opts: { submit?: boolean; timeoutMs?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<{ path: string; submit: boolean; native: true; elapsedMs?: number }> {
+    const native = await this.nativeFor("accessibility", signal).catch(() => undefined);
+    if (!native || !native.capabilities?.postEvent) {
+      throw new PeekabooError("Native macOS helper with Accessibility & PostEvent permission is required for native fileDialog", {
+        code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+      });
+    }
+    const raw = asRecord(await native.call("fileDialog", {
+      path: targetPath,
+      submit: opts.submit !== false,
+      restoreClipboard: this.config.restoreClipboard,
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    }, signal));
+    return {
+      path: str(raw?.path) ?? targetPath,
+      submit: bool(raw?.submit) ?? (opts.submit !== false),
+      native: true,
+      ...(num(raw?.elapsedMs) !== undefined ? { elapsedMs: num(raw?.elapsedMs) } : {}),
+    };
+  }
+
+  async getFrameSeq(signal?: AbortSignal): Promise<number | undefined> {
+    const native = await this.nativeFor("screenRecording", signal).catch(() => undefined);
+    if (!native) return undefined;
+    const raw = asRecord(await native.call("frameSeq", {}, signal).catch(() => undefined));
+    return raw?.streamActive === true ? num(raw.seq) : undefined;
+  }
+
+  async waitForFrameChange(
+    opts: { sinceSeq?: number; timeoutMs: number; settleMs?: number },
+    signal?: AbortSignal,
+  ): Promise<{ changed: boolean; seq?: number; streamActive?: boolean }> {
+    const native = await this.nativeFor("screenRecording", signal).catch(() => undefined);
+    if (!native) return { changed: false, streamActive: false };
+    const rpcCap = this.config.commandTimeoutMs > 1_500 ? this.config.commandTimeoutMs - 1_000 : opts.timeoutMs;
+    const boundedTimeout = Math.max(0, Math.round(Math.min(opts.timeoutMs, rpcCap)));
+    const raw = asRecord(await native.call("waitForChange", {
+      ...(opts.sinceSeq !== undefined ? { sinceSeq: opts.sinceSeq } : {}),
+      timeoutMs: boundedTimeout,
+      ...(opts.settleMs !== undefined ? { settleMs: Math.max(0, Math.round(opts.settleMs)) } : {}),
+    }, signal).catch(() => undefined));
+    return {
+      changed: bool(raw?.changed) === true,
+      ...(num(raw?.seq) !== undefined ? { seq: num(raw?.seq) } : {}),
+      streamActive: bool(raw?.streamActive) === true,
+    };
   }
 
   appQuit(opts: AppQuitOptions, signal?: AbortSignal): Promise<unknown> {

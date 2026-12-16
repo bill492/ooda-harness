@@ -81,11 +81,23 @@ rl.on("line", (line) => {
     const apps = await helper.call("listApps") as { apps: Array<{ name: string; pid: number }> };
     const screens = await helper.call("listScreens") as { screens: Array<{ index: number; bounds: { width: number; height: number } }> };
     const sec = await helper.call("secureInput") as { active: boolean };
+    const seq = await helper.call("frameSeq") as { seq: number; streamActive: boolean };
+    const waited = await helper.call("waitForChange", { timeoutMs: 25 }) as { changed: boolean; streamActive: boolean };
     const elapsedMs = performance.now() - t0;
 
     assert.ok(Array.isArray(apps.apps));
     assert.ok(Array.isArray(screens.screens) && screens.screens.length >= 1);
     assert.equal(typeof sec.active, "boolean");
+    assert.equal(typeof seq.seq, "number");
+    assert.equal(typeof waited.streamActive, "boolean");
     assert.ok(elapsedMs < 5_000, `Expected warm native calls to be fast, took ${elapsedMs.toFixed(1)}ms`);
+
+    // Missing app bundle MUST report APP_BUNDLE_NOT_FOUND with mutationDispatched=false so Peekaboo fallback is safe.
+    await assert.rejects(
+      () => helper.call("launchApp", { app: "NonExistentUnblockLabsApp99999" }),
+      (err: unknown) => Boolean(err && typeof err === "object"
+        && (err as { code?: string }).code === "APP_BUNDLE_NOT_FOUND"
+        && (err as { mutationDispatched?: boolean }).mutationDispatched === false),
+    );
   });
 });

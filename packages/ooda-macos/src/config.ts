@@ -16,14 +16,17 @@ interface FileDialogDelaysMs {
 export type VncMode = "fallback" | "always" | "off";
 export type VncAuth = "auto" | "ard" | "vnc";
 export type LiveProvider = "auto" | "gemini-live" | "openai-responses";
+export type LivePilotMode = "code" | "visual";
 export type LiveThinkingLevel = "minimal" | "low" | "medium" | "high";
 
-/** Opt-in Track 3 continuous-video / streaming live desktop pilot ("OODA Skydive Mode"). */
+/** Opt-in Track 3 continuous-video / mini code-mode harness ("OODA Skydive Mode"). */
 export interface MacosLiveConfig {
   /** Default false (opt-in). When enabled, registers the `macos_live` tool. */
   enabled: boolean;
   /** "auto" picks gemini-live when GEMINI_API_KEY is available, else openai-responses when CODEX_LB_API_KEY/OPENAI_API_KEY is available. */
   provider: LiveProvider;
+  /** Pilot execution mode for openai-responses: "code" (default: ultra-lean JS code-mode mini harness) or "visual" (per-action GUI loop). */
+  pilotMode: LivePilotMode;
   /** Model override. Defaults to "gemini-4-live" for gemini-live, "gpt-6.1-terra" for openai-responses. */
   model?: string;
   /** Endpoint override (ws/wss URL for gemini-live; HTTP base URL for openai-responses). */
@@ -242,6 +245,7 @@ export function resolveLiveConfig(raw: unknown): MacosLiveConfig {
   const cfg = isRecord(raw) ? raw : {};
   const enabled = cfg.enabled === true;
   const provider = oneOf<LiveProvider>(cfg.provider, ["auto", "gemini-live", "openai-responses"], "auto");
+  const pilotMode = oneOf<LivePilotMode>(cfg.pilotMode, ["code", "visual"], "code");
   const model = trimmedOr(cfg.model, "") || undefined;
   const baseUrl = trimmedOr(cfg.baseUrl, "") || undefined;
   const apiKey = str(cfg.apiKey);
@@ -250,6 +254,7 @@ export function resolveLiveConfig(raw: unknown): MacosLiveConfig {
   return {
     enabled,
     provider,
+    pilotMode,
     ...(model ? { model } : {}),
     ...(baseUrl ? { baseUrl } : {}),
     ...(apiKey ? { apiKey } : {}),

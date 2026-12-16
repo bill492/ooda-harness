@@ -400,6 +400,7 @@ describe("Track 3: OODA Skydive Mode (AdaptiveFramePump + Gemini Live WS + OpenA
       live: {
         enabled: true,
         provider: "openai-responses",
+        pilotMode: "visual",
         baseUrl: `http://127.0.0.1:${port}`,
         apiKey: "sk-test",
         postActionFrameDelayMs: 0,
@@ -461,6 +462,7 @@ describe("Track 3: OODA Skydive Mode (AdaptiveFramePump + Gemini Live WS + OpenA
       live: {
         enabled: true,
         provider: "openai-responses",
+        pilotMode: "visual",
         model: "gpt-6.1-terra",
         baseUrl: `http://127.0.0.1:${port}`,
         apiKey: "test-codex-key",
@@ -484,8 +486,16 @@ describe("Track 3: OODA Skydive Mode (AdaptiveFramePump + Gemini Live WS + OpenA
     assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 0); // Denied Chrome blocked
     assert.equal(res.content.filter((c) => c.type === "image").length, 1); // Final screenshot preserved!
 
+    // Leading developer item (not top-level instructions) matches pi-ai #12273 prefix-caching invariant!
+    assert.equal(receivedBodies[0]!.instructions, undefined);
+    const turn1Input = receivedBodies[0]!.input as Array<Record<string, unknown>>;
+    assert.equal(turn1Input[0]?.role, "developer");
+    assert.match(String(turn1Input[0]?.content ?? ""), /GOAL: Click buttons/);
+
     // Sliding image pruning kept maxContextImages=1 and preserved reasoning item in Turn 2.
     const turn2Input = receivedBodies[1]!.input as Array<Record<string, unknown>>;
+    assert.equal(receivedBodies[1]!.instructions, undefined);
+    assert.equal(turn2Input[0]?.role, "developer");
     const imgCount = turn2Input.reduce((n, item) => n + (Array.isArray(item.content) ? item.content.filter((p: Record<string, unknown>) => p.type === "input_image").length : 0), 0);
     assert.equal(imgCount, 1);
     assert.ok(turn2Input.some((item) => item.type === "reasoning" && item.encrypted_content === "enc"));
@@ -541,6 +551,7 @@ describe("Track 3: OODA Skydive Mode (AdaptiveFramePump + Gemini Live WS + OpenA
       live: {
         enabled: true,
         provider: "openai-responses",
+        pilotMode: "visual",
         baseUrl: `http://127.0.0.1:${port}`,
         apiKey: "sk-test",
         maxDurationMs: 120,
@@ -556,5 +567,202 @@ describe("Track 3: OODA Skydive Mode (AdaptiveFramePump + Gemini Live WS + OpenA
     assert.equal(payload.code, "LIVE_TIMEOUT");
     assert.equal(payload.frames.framesSent, 1);
     assert.equal(res.content.filter((c) => c.type === "image").length, 1);
+  });
+
+  it("runCodeModeMiniHarness (default pilotMode='code') sends session_id + leading developer item, executes JS via exec(), and returns verified result + final screenshot", async (t) => {
+    const receivedHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    let turnNum = 0;
+
+    const server = http.createServer(async (req, res) => {
+      receivedHeaders.push(req.headers);
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      turnNum += 1;
+
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const sse = (obj: Record<string, unknown>) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      if (turnNum === 1) {
+        sse({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "c_exec_1",
+            name: "exec",
+            arguments: JSON.stringify({ code: `await launch("Calculator"); const ui = await readUi(); return { count: ui.returnedElements };` }),
+          },
+        });
+        sse({ type: "response.completed", response: { id: "resp_code_1", status: "completed" } });
+      } else {
+        sse({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "c_done_1",
+            name: "done",
+            arguments: JSON.stringify({ summary: "Launched and read Calculator", verified_result: "700" }),
+          },
+        });
+        sse({ type: "response.completed", response: { id: "resp_code_2", status: "completed" } });
+      }
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const driver = new LiveFakeDriver();
+    const lease = new DesktopLease();
+    t.after(() => lease.dispose());
+    const config = resolveMacosConfig({
+      postActionSettleMs: 0,
+      live: {
+        enabled: true,
+        provider: "openai-responses",
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: "sk-test-code",
+      },
+    });
+    const registry = new SessionFrameRegistry(16);
+    const tool = createMacosLiveTool({ driver, config, getFrames: (id) => registry.forSession(id), getLease: () => lease });
+
+    const res = await tool.execute({ goal: "Compute 700 in Calculator" }, makeCtx("live-code"));
+    assert.equal(res.isError, undefined);
+    const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+    const payload = JSON.parse(text.slice(text.indexOf("{")));
+
+    assert.equal(payload.ok, true);
+    assert.equal(payload.model, "gpt-6.3-astra");
+    assert.equal(payload.verifiedResult, "700");
+    assert.equal(receivedBodies.length, 2);
+    assert.equal(receivedBodies[0]!.instructions, undefined);
+    assert.equal((receivedBodies[0]!.input as Array<Record<string, unknown>>)[0]?.role, "developer");
+    // Sticky session_id header MUST match prompt_cache_key across turns for codex-lb account affinity!
+    assert.equal(receivedHeaders[0]!.session_id, receivedBodies[0]!.prompt_cache_key);
+    assert.equal(receivedHeaders[1]!.session_id, receivedHeaders[0]!.session_id);
+    assert.equal(receivedBodies[0]!.parallel_tool_calls, false);
+    // Final post-exec screenshot MUST be attached & recorded into outer session FrameStore!
+    assert.equal(res.content.filter((c) => c.type === "image").length, 1);
+    assert.equal(registry.forSession("live-code").get(payload.finalFrame.frameId)?.frameId, payload.finalFrame.frameId);
+  });
+
+  it("runCodeModeMiniHarness rejects same-turn exec+done with VERIFY_BEFORE_DONE and enforces maxActions inside exec()", async (t) => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    let turnNum = 0;
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      turnNum += 1;
+
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const sse = (obj: Record<string, unknown>) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      if (turnNum === 1) {
+        // Model illegally emits exec + done in the same turn
+        sse({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "c_exec_same",
+            name: "exec",
+            arguments: JSON.stringify({ code: `await launch("Calculator"); return { ok: true };` }),
+          },
+        });
+        sse({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "c_done_same",
+            name: "done",
+            arguments: JSON.stringify({ summary: "Premature done" }),
+          },
+        });
+        sse({ type: "response.completed", response: { id: "resp_same_1", status: "completed" } });
+      } else if (turnNum === 2) {
+        // Turn 2: model attempts 3 mutating actions when remaining budget is only 1 (maxActions=2, 1 used in turn 1)
+        sse({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "c_exec_over",
+            name: "exec",
+            arguments: JSON.stringify({ code: `await launch("Calculator"); await launch("TextEdit"); await launch("Notes");` }),
+          },
+        });
+        sse({ type: "response.completed", response: { id: "resp_same_2", status: "completed" } });
+      } else {
+        sse({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "c_done_final",
+            name: "done",
+            arguments: JSON.stringify({ summary: "Done after verification" }),
+          },
+        });
+        sse({ type: "response.completed", response: { id: "resp_same_3", status: "completed" } });
+      }
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const driver = new LiveFakeDriver();
+    const lease = new DesktopLease();
+    t.after(() => lease.dispose());
+    const config = resolveMacosConfig({
+      postActionSettleMs: 0,
+      live: {
+        enabled: true,
+        provider: "openai-responses",
+        pilotMode: "code",
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: "sk-test-guard",
+        maxActions: 2,
+      },
+    });
+    const registry = new SessionFrameRegistry(16);
+    const tool = createMacosLiveTool({ driver, config, getFrames: (id) => registry.forSession(id), getLease: () => lease });
+
+    const res = await tool.execute({ goal: "Test guards" }, makeCtx("live-code-guards"));
+    assert.equal(res.isError, true);
+    const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+    const payload = JSON.parse(text.slice(text.indexOf("{")));
+    assert.equal(payload.code, "LIVE_ACTION_LIMIT");
+
+    // Verify turn 2 received VERIFY_BEFORE_DONE for the premature same-turn done() call!
+    assert.equal(receivedBodies.length, 2);
+    const turn2Input = receivedBodies[1]!.input as Array<Record<string, unknown>>;
+    const doneOutput = turn2Input.find((item) => item.type === "function_call_output" && item.call_id === "c_done_same");
+    assert.ok(doneOutput, "expected function_call_output for premature done()");
+    assert.match(String(doneOutput.output), /VERIFY_BEFORE_DONE/);
+  });
+
+  it("resolveLiveEndpoint prefers openai-responses for provider='auto' + pilotMode='code' even when GEMINI_API_KEY is also set", () => {
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevCodex = process.env.CODEX_LB_API_KEY;
+    process.env.GEMINI_API_KEY = "AIza-gemini-present";
+    process.env.CODEX_LB_API_KEY = "sk-codex-lb-present";
+    try {
+      const autoCodeCfg = resolveLiveConfig({ enabled: true, provider: "auto", pilotMode: "code" });
+      const ep = resolveLiveEndpoint(autoCodeCfg);
+      assert.equal(ep.provider, "openai-responses");
+      assert.equal(ep.apiKey, "sk-codex-lb-present");
+      assert.equal(ep.model, "gpt-6.3-astra");
+
+      // And visual mode with auto still routes to gemini-live when GEMINI_API_KEY is set
+      const autoVisualCfg = resolveLiveConfig({ enabled: true, provider: "auto", pilotMode: "visual" });
+      const epVisual = resolveLiveEndpoint(autoVisualCfg);
+      assert.equal(epVisual.provider, "gemini-live");
+      assert.equal(epVisual.apiKey, "AIza-gemini-present");
+    } finally {
+      if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+      else delete process.env.GEMINI_API_KEY;
+      if (prevCodex !== undefined) process.env.CODEX_LB_API_KEY = prevCodex;
+      else delete process.env.CODEX_LB_API_KEY;
+    }
   });
 });

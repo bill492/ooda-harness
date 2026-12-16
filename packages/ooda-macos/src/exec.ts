@@ -1,11 +1,12 @@
+import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { errorMessage, isRecord, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import { vncActive } from "./config.ts";
+import { vncActive, type MacosConfig } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
 import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame, parseRunningApps, probeFrontmostState, type FrontmostInfo } from "./desktop.ts";
 import { vncDisabledError, WindowFrameError } from "./errors.ts";
 import type { ExecResult, ExecWorkerData, RpcReply, ScriptError, WorkerMessage } from "./exec-worker.ts";
-import { PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOptions, type ClickOptions, type SecureInputInfo, type Transport, type UiElement, type UiReadout, type WindowFocusOptions } from "./driver.ts";
+import { PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOptions, type ClickOptions, type FrameStore, type MacDriver, type SecureInputInfo, type Transport, type UiElement, type UiReadout, type WindowFocusOptions } from "./driver.ts";
 import {
   captureAndRecord,
   checkAppPolicy,
@@ -20,6 +21,7 @@ import {
   quitWithIdentity,
   resolveUiElement,
   runFileDialog,
+  settleAfterAction,
   splitKeys,
   typeWithTransport,
   viaDetail,
@@ -165,51 +167,43 @@ export class MacosExecRuntime {
   }
 }
 
-export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExecRuntime()): OodaTool {
+export interface MacosScriptRunResult {
+  ok: boolean;
+  actions: number;
+  result?: unknown;
+  logs?: string[];
+  error?: string;
+  code?: string;
+  retrySafe?: boolean;
+  mutationDispatched?: boolean;
+  dispatched?: boolean;
+  previous?: unknown;
+  current?: unknown;
+  attached: Array<{ captured: CapturedScreen; protectedAuth: boolean }>;
+  summary: Record<string, unknown>;
+}
+
+/**
+ * Execute one async JavaScript snippet inside the isolated `macos_exec` VM sandbox.
+ * Caller MUST hold the `DesktopLease` for the duration of this call.
+ */
+export async function executeMacosScript(
+  deps: { driver: MacDriver; config: MacosConfig; frames: FrameStore },
+  runtime: MacosExecRuntime,
+  opts: { code: string; sessionId: string; workspace?: string; maxActions?: number; signal: AbortSignal },
+): Promise<MacosScriptRunResult> {
+  const { code, sessionId, workspace, maxActions = 0, signal: leaseSignal } = opts;
+  if (!code.trim()) throw new Error("code must be a non-empty string");
   const vnc = vncActive(deps.config);
   const frontmost = (signal: AbortSignal) => getFrontmostState(deps.driver, deps.config, signal);
-  return {
-    name: "macos_exec",
-    label: "macOS Exec",
-    description:
-      "Execute async JavaScript directly against this Mac with a persistent per-session `state` object and automatic desktop lock (OpenAI code-CUA pattern). " +
-      "Combine multiple actions, loops, polling (`waitFor`), and conditional recovery in ONE turn, calling `await display()` whenever you want to inspect pixels.\n" +
-      "Available async globals:\n" +
-      "- Observation: `display(opts?)` ({ mode?: 'frontmost'|'screen'|'window'|'region', app?, windowId?, screenIndex?, region?: {x,y,width,height}, savePath?, ui?: boolean, uiQuery?, actionableOnly?, uiDiff?, maxElements? }) -> returns frame `{ frameId, app, windowId, windowTitle, imageWidth, imageHeight, logicalBounds, ui? }` (with live cursor composited; pass `ui: true` to fetch pixels + clickable AX bounds in parallel) and attaches the screenshot; `desktop()` (apps, duplicate PIDs, displays, dialogs, OS popups, `secureInput`); `secureInput()`; `apps()`; `windows(appOrPid)`; `displays()`; `readUi(opts?)` ({ app?, windowId?, query?, actionableOnly?, diff?: boolean, maxElements? } -> elements include exact `bounds` & `center` when reported; `diff: true` returns compact changes vs last read); `log(...args)`.\n" +
-      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `focusWindow(windowIdOrOpts)` (focus an exact `windowId` or `{ windowId?, app?, pid?, title?, spaceSwitch?, bringToCurrentSpace? }` directly without Cmd+` cycling), `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `click(x, y, opts?)`, `clickElement(idOrQueryOrSpec, opts?)` (click a UI control by `id` or label query using exact AX bounds, no pixel guessing), `clickBatch(targets, opts?)` (fast burst of pixel `[x,y]` points OR element queries/IDs with one up-front frame fence and optional `quietMs`/`verifyEach`), `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?, opts?)` (Cmd+Shift+G + paste + Return; or `fileDialog(path, { submit?, via? })`), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
-      "- Speed tip: prefer `display({ ui: true, actionableOnly: true })` + `clickElement()` / `clickBatch()` for native buttons/menus, `focusWindow(windowId)` for multi-window switching, and `waitFor(() => ...)` over long blind `sleep(3000+)` calls.\n" +
-      "- Persistence: store JSON-serializable values on `state` across turns. If you mutate without calling `display()` afterwards (or on error), one final screenshot is attached automatically." +
-      (vnc
-        ? "\n- Screen Sharing: `display`, `click`, `doubleClick`, `rightClick`, `drag`, `scroll`, `key`, `type`, `paste`, and `fileDialog` accept `via: 'auto'|'peekaboo'|'vnc'` " +
-          "(in the options object; for doubleClick/rightClick pass `{ frameId?, via? }`, for key/type/paste/fileDialog a trailing `{ via }`). " +
-          "Under auto, input aimed at a non-Screen-Sharing frame while a protected prompt is up throws PROTECTED_AUTH (nothing sent) with a source=vnc screenshot attached." + VNC_TOOL_NOTE
-        : ""),
-    parameters: {
-      type: "object",
-      required: ["code"],
-      properties: {
-        code: {
-          type: "string",
-          description: "Async JavaScript body to run (top-level `await` and `return` supported).",
-        },
-      },
-    },
-    async execute(params, ctx): Promise<ToolExecutionResult> {
-      const code = typeof params.code === "string" ? params.code : "";
-      if (!code.trim()) throw new Error("code must be a non-empty string");
+  const run = new AbortController();
+  const cancelExecTimeout = startDeadline(deps.config.execTimeoutMs, () => {
+    run.abort(new Error(`macos_exec timed out after ${deps.config.execTimeoutMs}ms`));
+  });
+  const execSignal = AbortSignal.any([leaseSignal, run.signal]);
 
-      return deps.getLease().withLease(
-        ctx.sessionId,
-        { reason: "macos_exec", timeoutMs: deps.config.leaseTimeoutMs, signal: ctx.signal },
-        async (_handle, leaseSignal) => {
-          const run = new AbortController();
-          const cancelExecTimeout = startDeadline(deps.config.execTimeoutMs, () => {
-            run.abort(new Error(`macos_exec timed out after ${deps.config.execTimeoutMs}ms`));
-          });
-          const execSignal = AbortSignal.any([leaseSignal, run.signal]);
-
-          const session = runtime.getSession(ctx.sessionId);
-          const frames = deps.getFrames(ctx.sessionId);
+  const session = runtime.getSession(sessionId);
+  const frames = deps.frames;
           /** Invocation-local unmutated UI snapshots for element clicking; never survives across turns or mutations. */
           const clickUi = new Map<string, UiReadout>();
           const logs: string[] = [];
@@ -218,6 +212,7 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
           let actionCount = 0;
           let lastVia: Transport | undefined;
           let desktopProtectedAuth = false;
+          let preMutationFrameSeq: number | undefined;
 
           /** Screen Sharing frames captured by the blind-input guard in THIS invocation (not yet seen by the model). */
           const guardFrameIds = new Set<string>();
@@ -323,16 +318,29 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               deps.driver,
               deps.config,
               frames,
-              { ...opts, workspace: ctx.workspace, observedFrontmost },
+              { ...opts, workspace, observedFrontmost },
               capSignal,
             );
             displayed.push({ captured, protectedAuth: protectedAuth || knownProtected });
             unobservedMutations = 0;
+            preMutationFrameSeq = undefined;
             return captured.frame;
+          };
+
+          /** Snapshot SCStream dirty-frame sequence before EVERY mutation so post-action settle waits for the final action's paint pass. */
+          const notePreMutationSeq = async () => {
+            if (deps.driver.getFrameSeq) {
+              preMutationFrameSeq = await deps.driver.getFrameSeq(execSignal).catch(() => undefined);
+            }
           };
 
           /** Counts one input action and invalidates cached element coordinates; undo() retracts the count. */
           const markMutated = () => {
+            if (maxActions > 0 && actionCount >= maxActions) {
+              throw new PeekabooError(`Action budget exceeded (${maxActions})`, {
+                code: "LIVE_ACTION_LIMIT", retrySafe: false, mutationDispatched: false,
+              });
+            }
             actionCount += 1;
             unobservedMutations += 1;
             clickUi.clear();
@@ -346,6 +354,7 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
           };
           /** Runs ONE mutating driver call; a driver error proving nothing was sent (mutationDispatched: false) is not a mutation. */
           const dispatchOnce = async <T>(call: () => Promise<T>): Promise<T> => {
+            await notePreMutationSeq();
             const undo = markMutated();
             try { return await call(); }
             catch (err) {
@@ -516,6 +525,62 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
             }
           };
 
+          const enforceAxTargetPolicy = async (
+            opts: { app?: string; pid?: number; windowId?: number },
+            front?: FrontmostInfo | null,
+          ): Promise<void> => {
+            await enforceWindowFocusPolicy(opts);
+            const hasPolicy = deps.config.deniedApps.length > 0 || deps.config.allowedApps.length > 0;
+            if (!hasPolicy) return;
+            if (opts.app && opts.pid === undefined && opts.windowId === undefined) {
+              // Resolve bundle IDs / paths against running apps so `com.google.Chrome` cannot bypass `deniedApps: ["Google Chrome"]`.
+              const lower = opts.app.trim().toLowerCase();
+              const rawApps = await deps.driver.listApps(execSignal).catch(() => undefined);
+              if (rawApps) {
+                const { apps } = parseRunningApps(rawApps, deps.config.protectedAuthApps);
+                const matched = apps.find((a) => a.name.toLowerCase() === lower || a.bundleId?.toLowerCase() === lower);
+                if (matched) {
+                  checkAppPolicy(deps.config, matched.name);
+                  if (matched.bundleId) checkAppPolicy(deps.config, matched.bundleId);
+                }
+              }
+            }
+            if (!opts.app && opts.pid === undefined && opts.windowId === undefined) {
+              const active = front === undefined ? await probeFront(execSignal) : front;
+              if (active?.app) checkAppPolicy(deps.config, active.app);
+              if (active?.bundleId) checkAppPolicy(deps.config, active.bundleId);
+            }
+          };
+
+          const translateAxTarget = (
+            target: string | UiElementTarget,
+            scope: { app?: string; pid?: number; windowId?: number },
+            front: FrontmostInfo | null | undefined,
+          ): string | UiElementTarget => {
+            const explicitId = typeof target === "object" && target !== null ? str(target.id) : undefined;
+            const stringId = typeof target === "string" && /^elem_\d+$/u.test(target.trim()) ? target.trim() : undefined;
+            const idToResolve = explicitId ?? stringId;
+            if (!idToResolve) return target;
+            const key = uiTargetKey(scope);
+            const rawCached = clickUi.get(key);
+            const cached = cachedUiMatchesFront(rawCached, front, scope.app) ? rawCached : undefined;
+            if (!cached) {
+              throw new PeekabooError(
+                `UI element id "${idToResolve}" requires a fresh unmutated readUi() snapshot in this call; call readUi() again or use a semantic query.`,
+                { code: "STALE_UI_SNAPSHOT", retrySafe: true, mutationDispatched: false },
+              );
+            }
+            const el = resolveUiElement(cached, { id: idToResolve }, { allowIdMatch: true });
+            const semanticQuery = el.label ?? el.identifier ?? el.value;
+            if (!semanticQuery) {
+              throw new PeekabooError(
+                `UI element "${idToResolve}" has no semantic label/identifier for native AX press; use clickElement() instead.`,
+                { code: "INVALID_TARGET", retrySafe: false, mutationDispatched: false },
+              );
+            }
+            return { query: semanticQuery, role: el.role };
+          };
+
           const elementCenter = (el: UiElement): [number, number] => {
             if (el.center) return el.center;
             if (el.bounds) return [Math.round(el.bounds.x + el.bounds.width / 2), Math.round(el.bounds.y + el.bounds.height / 2)];
@@ -622,6 +687,120 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               return dispatchOnce(() => quitWithIdentity(deps.driver, deps.config, opts, execSignal));
             },
             click: (x: number, y: number, opts: ClickOpts = {}) => guardedClick(x, y, "click", opts),
+            axPress: async (
+              target: string | UiElementTarget,
+              opts: { app?: string; pid?: number; windowId?: number; fallbackToClick?: boolean } & ViaOpt = {},
+            ) => {
+              const { via, front } = await resolveActionVia(opts.via, "axPress", frames.latest());
+              await enforceAxTargetPolicy(opts, front);
+              const translated = translateAxTarget(target, opts, front);
+              if (via !== "vnc" && deps.driver.axPress) {
+                try {
+                  const res = await dispatchOnce(() => deps.driver.axPress!(
+                    translated,
+                    {
+                      app: opts.app,
+                      pid: opts.pid,
+                      windowId: opts.windowId,
+                      fallbackToClick: opts.fallbackToClick,
+                    },
+                    execSignal,
+                  ));
+                  return { ...(isRecord(res) ? res : { ok: true }), ...noteVia(via) };
+                } catch (err) {
+                  if (!(err instanceof PeekabooError && err.code === "NATIVE_UNAVAILABLE")) throw err;
+                }
+              }
+              return actions.clickElement(target, opts);
+            },
+            axPressBatch: async (
+              targets: Array<string | UiElementTarget>,
+              opts: { app?: string; pid?: number; windowId?: number; quietMs?: number; fallbackToClick?: boolean } & ViaOpt = {},
+            ) => {
+              if (!Array.isArray(targets) || targets.length === 0) {
+                throw new PeekabooError("axPressBatch requires a non-empty array of targets", {
+                  code: "INVALID_TARGET", retrySafe: false, mutationDispatched: false,
+                });
+              }
+              const { via, front } = await resolveActionVia(opts.via, "axPressBatch", frames.latest());
+              await enforceAxTargetPolicy(opts, front);
+              const translated = targets.map((t) => translateAxTarget(t, opts, front));
+              if (via !== "vnc" && deps.driver.axPressBatch) {
+                try {
+                  const res = await dispatchOnce(() => deps.driver.axPressBatch!(
+                    translated,
+                    {
+                      app: opts.app,
+                      pid: opts.pid,
+                      windowId: opts.windowId,
+                      quietMs: nonNegInt(opts.quietMs) ?? 0,
+                      fallbackToClick: opts.fallbackToClick,
+                    },
+                    execSignal,
+                  ));
+                  actionCount += targets.length - 1;
+                  unobservedMutations += targets.length - 1;
+                  return { ...(isRecord(res) ? res : { ok: true, count: targets.length }), ...noteVia(via) };
+                } catch (err) {
+                  if (!(err instanceof PeekabooError && err.code === "NATIVE_UNAVAILABLE")) throw err;
+                }
+              }
+              return actions.clickBatch(targets, opts);
+            },
+            axSetValue: async (
+              value: string,
+              targetOrOpts?: string | UiElementTarget | ({ target?: string | UiElementTarget; app?: string; pid?: number; windowId?: number; focusFirst?: boolean } & ViaOpt),
+              maybeOpts?: { app?: string; pid?: number; windowId?: number; focusFirst?: boolean } & ViaOpt,
+            ) => {
+              const isSpecTarget = typeof targetOrOpts === "string"
+                || (isRecord(targetOrOpts) && ("id" in targetOrOpts || "query" in targetOrOpts || "role" in targetOrOpts) && !("target" in targetOrOpts));
+              const opts = isSpecTarget
+                ? { ...(maybeOpts ?? {}), target: targetOrOpts as string | UiElementTarget }
+                : (isRecord(targetOrOpts) ? targetOrOpts as { target?: string | UiElementTarget; app?: string; pid?: number; windowId?: number; focusFirst?: boolean } & ViaOpt : {});
+              const { via, front } = await resolveActionVia(opts.via, "axSetValue", frames.latest());
+              await enforceAxTargetPolicy(opts, front);
+              const translatedTarget = opts.target !== undefined ? translateAxTarget(opts.target, opts, front) : undefined;
+              if (via === "vnc" || !deps.driver.axSetValue) {
+                throw new PeekabooError("axSetValue requires the local native macOS Accessibility helper (may still be warming up); use paste() or type() instead.", {
+                  code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+                });
+              }
+              const res = await dispatchOnce(() => deps.driver.axSetValue!(
+                String(value),
+                {
+                  ...(translatedTarget !== undefined ? { target: translatedTarget } : {}),
+                  ...(opts.app ? { app: opts.app } : {}),
+                  ...(opts.pid !== undefined ? { pid: opts.pid } : {}),
+                  ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
+                  ...(opts.focusFirst !== undefined ? { focusFirst: opts.focusFirst } : {}),
+                },
+                execSignal,
+              ));
+              return { ...(isRecord(res) ? res : { ok: true, chars: String(value).length }), ...noteVia(via) };
+            },
+            axMenu: async (
+              menuPath: string[],
+              opts: { app?: string; pid?: number } & ViaOpt = {},
+            ) => {
+              if (!Array.isArray(menuPath) || menuPath.length < 2) {
+                throw new PeekabooError("axMenu requires a path array of at least 2 menu titles (e.g. ['File', 'Save'])", {
+                  code: "INVALID_TARGET", retrySafe: false, mutationDispatched: false,
+                });
+              }
+              const { via, front } = await resolveActionVia(opts.via, "axMenu", frames.latest());
+              await enforceAxTargetPolicy(opts, front);
+              if (via === "vnc" || !deps.driver.axMenu) {
+                throw new PeekabooError("axMenu requires the local native macOS Accessibility helper (may still be warming up); use key() shortcuts or display() + click() instead.", {
+                  code: "NATIVE_UNAVAILABLE", retrySafe: true, mutationDispatched: false,
+                });
+              }
+              const res = await dispatchOnce(() => deps.driver.axMenu!(
+                menuPath.map((s) => String(s)),
+                { ...(opts.app ? { app: opts.app } : {}), ...(opts.pid !== undefined ? { pid: opts.pid } : {}) },
+                execSignal,
+              ));
+              return { ...(isRecord(res) ? res : { ok: true, path: menuPath }), ...noteVia(via) };
+            },
             clickElement: async (target: string | UiElementTarget, opts: ClickElementOpts = {}) => {
               const { via, front } = await resolveActionVia(opts.via, "clickElement", frames.latest());
               const { element, readout } = await resolveElementWithRefresh(target, opts, front);
@@ -901,14 +1080,16 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               return { chars: String(text).length, ...noteVia(via), ...(typed ? { typed: true } : {}) };
             },
             fileDialog: async (targetPath: string, submitOrOpts: boolean | ({ submit?: boolean } & ViaOpt) = true, maybeOpts?: ViaOpt) => {
-              const p = str(targetPath);
-              if (!p) throw new Error("fileDialog(path) requires a non-empty path");
+              const rawPath = str(targetPath);
+              if (!rawPath) throw new Error("fileDialog(path) requires a non-empty path");
+              const p = workspace && !rawPath.startsWith("/") && !rawPath.startsWith("~")
+                ? path.resolve(workspace, rawPath)
+                : rawPath;
               const opts = typeof submitOrOpts === "object" && submitOrOpts !== null ? submitOrOpts : { ...maybeOpts, submit: submitOrOpts };
               const submit = opts.submit !== false;
               const { via, protectedAuth, explicit } = await resolveActionVia(opts.via, "fileDialog", frames.latest(), { needProtected: true });
               const typed = pasteTypesOverVnc(deps.config, via, explicit || protectedAuth);
-              markMutated();
-              const detail = await runFileDialog(deps.driver, deps.config, p, submit, execSignal, via, typed);
+              const detail = await dispatchOnce(() => runFileDialog(deps.driver, deps.config, p, submit, execSignal, via, typed));
               return { ...detail, ...noteVia(via) };
             },
             sleep: async (ms: number) => {
@@ -940,9 +1121,12 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
           // Auto-capture ONE final screenshot if the script mutated after its last display(), or errored without displaying.
           if ((unobservedMutations > 0 || (!ok && displayed.length === 0)) && !leaseSignal.aborted) {
             try {
-              // Settle only after input; a pre-input error screen has nothing to wait out.
+              // Settle only after input; prefer event-driven SCStream dirty-frame wait (~25ms) over blind sleep(postActionSettleMs).
               if (unobservedMutations > 0 && deps.config.postActionSettleMs > 0) {
-                await sleep(deps.config.postActionSettleMs, leaseSignal);
+                await settleAfterAction(deps.driver, deps.config.postActionSettleMs, leaseSignal, {
+                  via: lastVia,
+                  sinceSeq: preMutationFrameSeq,
+                });
               }
               const route = lastVia === "vnc" ? { via: "vnc" as const, protectedAuth: false, observedFrontmost: undefined }
                 : await resolveCaptureVia(undefined, { latestFrame: true }, leaseSignal);
@@ -974,7 +1158,69 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
             ...(attached.length ? { frameIds: attached.map((d) => d.captured.frame.frameId) } : {}),
           };
 
-          return framesToolResult(attached, summary, !ok);
+          return {
+            ok,
+            actions: actionCount,
+            ...(returnValue !== undefined ? { result: returnValue } : {}),
+            ...(logs.length ? { logs } : {}),
+            ...(errorText ? { error: errorText } : {}),
+            ...(errorCode ? { code: errorCode } : {}),
+            ...(failedAfterMutation ? { retrySafe: false, mutationDispatched: true } : {
+              ...(retrySafe !== undefined ? { retrySafe } : {}),
+              ...(mutationDispatched !== undefined ? { mutationDispatched } : {}),
+            }),
+            ...(dispatched === false ? {
+              dispatched,
+              ...(previous !== undefined ? { previous } : {}),
+              ...(current !== undefined ? { current } : {}),
+            } : {}),
+            attached,
+            summary,
+          };
+}
+
+export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExecRuntime()): OodaTool {
+  const vnc = vncActive(deps.config);
+  return {
+    name: "macos_exec",
+    label: "macOS Exec",
+    description:
+      "Execute async JavaScript directly against this Mac with a persistent per-session `state` object and automatic desktop lock (OpenAI code-CUA pattern). " +
+      "Combine multiple actions, loops, polling (`waitFor`), and conditional recovery in ONE turn, calling `await display()` whenever you want to inspect pixels.\n" +
+      "Available async globals:\n" +
+      "- Observation: `display(opts?)` ({ mode?: 'frontmost'|'screen'|'window'|'region', app?, windowId?, screenIndex?, region?: {x,y,width,height}, savePath?, ui?: boolean, uiQuery?, actionableOnly?, uiDiff?, maxElements? }) -> returns frame `{ frameId, app, windowId, windowTitle, imageWidth, imageHeight, logicalBounds, ui? }` (with live cursor composited; pass `ui: true` to fetch pixels + clickable AX bounds in parallel) and attaches the screenshot; `desktop()` (apps, duplicate PIDs, displays, dialogs, OS popups, `secureInput`); `secureInput()`; `apps()`; `windows(appOrPid)`; `displays()`; `readUi(opts?)` ({ app?, windowId?, query?, actionableOnly?, diff?: boolean, maxElements? } -> elements include exact `bounds` & `center` when reported; `diff: true` returns compact changes vs last read); `log(...args)`.\n" +
+      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `focusWindow(windowIdOrOpts)` (focus an exact `windowId` or `{ windowId?, app?, pid?, title?, spaceSwitch?, bringToCurrentSpace? }` directly without Cmd+` cycling), `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `axPress(target, opts?)` (instant ~5ms native AX press by label/role without moving mouse), `axPressBatch(targets, opts?)` (instant ~20ms batch AX press of multiple native buttons/controls in ONE call), `axSetValue(text, targetOrOpts?)` (instant ~2ms direct AX write that replaces the full value of the focused or matched native text field/area), `axMenu(path, opts?)` (instant ~5ms menu bar invocation, e.g. `axMenu(['File','Save'])`), `click(x, y, opts?)`, `clickElement(idOrQueryOrSpec, opts?)` (click a UI control by `id` or label query using exact AX bounds, no pixel guessing), `clickBatch(targets, opts?)` (fast burst of pixel `[x,y]` points OR element queries/IDs with one up-front frame fence and optional `quietMs`/`verifyEach`), `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?, opts?)` (event-driven native Cmd+Shift+G Save/Open dialog; or `fileDialog(path, { submit?, via? })`), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
+      "- Single-turn speed rule: For native macOS apps (Calculator, TextEdit, Numbers, Finder, Settings, dialogs), execute the ENTIRE workflow inside ONE `macos_exec` call without wasting turns on exploratory screenshots—e.g. `await launch(app)` -> inspect labels with `readUi({ actionableOnly: true })` if needed -> act with `axPressBatch` / `axSetValue` / `axMenu` / `paste` / `fileDialog` -> verify the result via `readUi()` inside the same script and `return` it. Only call `display()` first when you genuinely need raw pixels (web canvases, custom graphics, visual layout checks). One final screenshot is attached automatically after mutations.\n" +
+      "- Persistence: store JSON-serializable values on `state` across turns." +
+      (vnc
+        ? "\n- Screen Sharing: `display`, `click`, `doubleClick`, `rightClick`, `drag`, `scroll`, `key`, `type`, `paste`, and `fileDialog` accept `via: 'auto'|'peekaboo'|'vnc'` " +
+          "(in the options object; for doubleClick/rightClick pass `{ frameId?, via? }`, for key/type/paste/fileDialog a trailing `{ via }`). " +
+          "Under auto, input aimed at a non-Screen-Sharing frame while a protected prompt is up throws PROTECTED_AUTH (nothing sent) with a source=vnc screenshot attached." + VNC_TOOL_NOTE
+        : ""),
+    parameters: {
+      type: "object",
+      required: ["code"],
+      properties: {
+        code: {
+          type: "string",
+          description: "Async JavaScript body to run (top-level `await` and `return` supported).",
+        },
+      },
+    },
+    async execute(params, ctx): Promise<ToolExecutionResult> {
+      const code = typeof params.code === "string" ? params.code : "";
+      if (!code.trim()) throw new Error("code must be a non-empty string");
+
+      return deps.getLease().withLease(
+        ctx.sessionId,
+        { reason: "macos_exec", timeoutMs: deps.config.leaseTimeoutMs, signal: ctx.signal },
+        async (_handle, leaseSignal) => {
+          const outcome = await executeMacosScript(
+            { driver: deps.driver, config: deps.config, frames: deps.getFrames(ctx.sessionId) },
+            runtime,
+            { code, sessionId: ctx.sessionId, workspace: ctx.workspace, signal: leaseSignal },
+          );
+          return framesToolResult(outcome.attached, outcome.summary, !outcome.ok);
         },
       );
     },

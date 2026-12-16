@@ -16,13 +16,22 @@ export interface MacosToolDeps {
 
 export function checkAppPolicy(config: MacosConfig, app?: string): void {
   if (!app) return;
-  const lower = app.trim().toLowerCase();
-  if (config.deniedApps.some((d) => d.toLowerCase() === lower)) {
-    throw new PeekabooError(`Application "${app}" is blocked by deniedApps policy`, {
-      code: "APP_POLICY_DENIED", retrySafe: false, mutationDispatched: false,
-    });
+  const trimmed = app.trim();
+  if (!trimmed) return;
+  const candidates = new Set<string>([trimmed.toLowerCase()]);
+  if (trimmed.includes("/") || trimmed.toLowerCase().endsWith(".app")) {
+    const base = trimmed.split("/").filter(Boolean).at(-1) ?? trimmed;
+    const stripped = base.toLowerCase().endsWith(".app") ? base.slice(0, -4) : base;
+    if (stripped) candidates.add(stripped.toLowerCase());
   }
-  if (config.allowedApps.length > 0 && !config.allowedApps.some((a) => a.toLowerCase() === lower)) {
+  for (const cand of candidates) {
+    if (config.deniedApps.some((d) => d.toLowerCase() === cand)) {
+      throw new PeekabooError(`Application "${app}" is blocked by deniedApps policy`, {
+        code: "APP_POLICY_DENIED", retrySafe: false, mutationDispatched: false,
+      });
+    }
+  }
+  if (config.allowedApps.length > 0 && !Array.from(candidates).some((c) => config.allowedApps.some((a) => a.toLowerCase() === c))) {
     throw new PeekabooError(`Application "${app}" is not in allowedApps policy`, {
       code: "APP_POLICY_DENIED", retrySafe: false, mutationDispatched: false,
     });
@@ -138,6 +147,30 @@ export function pasteWithTransport(
   return explicit ? driver.pasteText(text, signal, { via: explicit }) : driver.pasteText(text, signal);
 }
 
+export async function settleAfterAction(
+  driver: MacDriver,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  opts: { via?: Transport; sinceSeq?: number; settleMs?: number } = {},
+): Promise<void> {
+  if (!(timeoutMs > 0)) return;
+  if (opts.via !== "vnc" && driver.waitForFrameChange) {
+    const res = await driver.waitForFrameChange(
+      {
+        ...(opts.sinceSeq !== undefined ? { sinceSeq: opts.sinceSeq } : {}),
+        timeoutMs,
+        settleMs: opts.settleMs ?? 50,
+      },
+      signal,
+    ).catch((err) => {
+      if (signal?.aborted) throw err;
+      return { changed: false, streamActive: false };
+    });
+    if (res.streamActive) return;
+  }
+  await sleep(timeoutMs, signal);
+}
+
 export async function runFileDialog(
   driver: MacDriver,
   config: MacosConfig,
@@ -146,18 +179,42 @@ export async function runFileDialog(
   signal: AbortSignal | undefined,
   via: Transport | undefined,
   typeOverVnc: boolean,
-): Promise<{ path: string; submit: boolean }> {
+): Promise<{ path: string; submit: boolean; native?: boolean; elapsedMs?: number }> {
+  if (via !== "vnc" && driver.fileDialogNative) {
+    try {
+      return await driver.fileDialogNative(targetPath, { submit }, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const canFallback = err instanceof PeekabooError
+        && err.mutationDispatched === false
+        && (err.code === "NATIVE_UNAVAILABLE" || err.code === "NO_ACCESSIBILITY" || err.code === "EVENT_SOURCE_ERROR");
+      if (!canFallback) throw err;
+    }
+  }
   const d = config.fileDialogDelaysMs;
   const keyOpts = keyOptsFor(via);
   await driver.pressKeys(["cmd+shift+g"], keyOpts, signal);
-  if (d.open > 0) await sleep(d.open, signal);
-  await pasteWithTransport(driver, targetPath, via, signal, typeOverVnc);
-  if (d.afterPaste > 0) await sleep(d.afterPaste, signal);
-  await driver.pressKeys(["Return"], keyOpts, signal);
-  if (submit) {
-    if (d.beforeSubmit > 0) await sleep(d.beforeSubmit, signal);
+  try {
+    if (d.open > 0) await sleep(d.open, signal);
+    await pasteWithTransport(driver, targetPath, via, signal, typeOverVnc);
+    if (d.afterPaste > 0) await sleep(d.afterPaste, signal);
     await driver.pressKeys(["Return"], keyOpts, signal);
-    if (d.afterSubmit > 0) await sleep(d.afterSubmit, signal);
+    if (submit) {
+      if (d.beforeSubmit > 0) await sleep(d.beforeSubmit, signal);
+      await driver.pressKeys(["Return"], keyOpts, signal);
+      if (d.afterSubmit > 0) await sleep(d.afterSubmit, signal);
+    }
+  } catch (err) {
+    // Cmd+Shift+G already mutated the desktop; never claim mutationDispatched=false from a later step.
+    if (err instanceof PeekabooError && (err.mutationDispatched === false || err.retrySafe === true)) {
+      throw new PeekabooError(err.message, {
+        code: err.code,
+        exitCode: err.exitCode,
+        retrySafe: false,
+        mutationDispatched: true,
+      });
+    }
+    throw err;
   }
   return { path: targetPath, submit };
 }

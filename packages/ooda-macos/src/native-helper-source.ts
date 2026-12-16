@@ -13,6 +13,9 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import ScreenCaptureKit
+import CoreMedia
+import CoreVideo
+import VideoToolbox
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -305,6 +308,15 @@ private func handleSecureInput() -> [String: Any] {
 
 // MARK: - Pointer & Keyboard Input (CGEventPost)
 
+private let sharedEventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+
+private func eventSource() throws -> CGEventSource {
+    if let src = sharedEventSource ?? CGEventSource(stateID: .hidSystemState) {
+        return src
+    }
+    throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
+}
+
 private func postClick(x: Double, y: Double, button: String, count: Int, modifiers: [String]) throws {
     let pt = CGPoint(x: x, y: y)
     let flags = flagsForModifiers(modifiers)
@@ -318,14 +330,12 @@ private func postClick(x: Double, y: Double, button: String, count: Int, modifie
         (downType, upType, cgBtn) = (.leftMouseDown, .leftMouseUp, .left)
     }
 
-    guard let src = CGEventSource(stateID: .hidSystemState) else {
-        throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
-    }
+    let src = try eventSource()
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         move.flags = flags
         move.post(tap: .cghidEventTap)
     }
-    sleepMs(2)
+    sleepMs(1)
     let clicks = max(1, min(3, count))
     for i in 1...clicks {
         guard let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn),
@@ -337,9 +347,9 @@ private func postClick(x: Double, y: Double, button: String, count: Int, modifie
         down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         down.post(tap: .cghidEventTap)
-        sleepMs(5)
+        sleepMs(3)
         up.post(tap: .cghidEventTap)
-        if i < clicks { sleepMs(15) }
+        if i < clicks { sleepMs(8) }
     }
 }
 
@@ -371,7 +381,7 @@ private func handleClickBatch(_ params: [String: Any]) throws -> [String: Any] {
         let modifiers = pt["modifiers"] as? [String] ?? []
         validated.append((x, y, button, count, modifiers))
     }
-    let spacingMs = quietMs > 0 ? quietMs : 12.0
+    let spacingMs = quietMs > 0 ? quietMs : 6.0
     var dispatched = 0
     for (idx, pt) in validated.enumerated() {
         do {
@@ -400,9 +410,7 @@ private func handleDrag(_ params: [String: Any]) throws -> [String: Any] {
     let durationMs = numParam(params, "durationMs") ?? 150.0
     let modifiers = params["modifiers"] as? [String] ?? []
     let flags = flagsForModifiers(modifiers)
-    guard let src = CGEventSource(stateID: .hidSystemState) else {
-        throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
-    }
+    let src = try eventSource()
     let fromPt = CGPoint(x: fx, y: fy)
     let toPt = CGPoint(x: tx, y: ty)
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: fromPt, mouseButton: .left) {
@@ -437,9 +445,7 @@ private func handleScroll(_ params: [String: Any]) throws -> [String: Any] {
         throw HelperError(message: "scroll requires direction", code: "INVALID_PARAMS")
     }
     let amount = max(1, intParam(params, "amount") ?? 5)
-    guard let src = CGEventSource(stateID: .hidSystemState) else {
-        throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
-    }
+    let src = try eventSource()
     if let x = numParam(params, "x"), let y = numParam(params, "y") {
         let pt = CGPoint(x: x, y: y)
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
@@ -515,9 +521,7 @@ private func postParsedChord(_ parsed: ParsedChord, src: CGEventSource, holdMs: 
 
 private func postKeyChord(_ chord: String, holdMs: Double) throws {
     let parsed = try parseKeyChord(chord)
-    guard let src = CGEventSource(stateID: .hidSystemState) else {
-        throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
-    }
+    let src = try eventSource()
     try postParsedChord(parsed, src: src, holdMs: holdMs)
 }
 
@@ -527,9 +531,7 @@ private func handlePressKeys(_ params: [String: Any]) throws -> [String: Any] {
     }
     // Pre-validate every chord BEFORE posting any key so UNSUPPORTED_KEY is strictly pre-dispatch.
     let parsed = try keys.map { try parseKeyChord($0) }
-    guard let src = CGEventSource(stateID: .hidSystemState) else {
-        throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
-    }
+    let src = try eventSource()
     let delayMs = numParam(params, "delayMs") ?? 12.0
     let holdMs = numParam(params, "holdMs") ?? 6.0
     for (idx, chord) in parsed.enumerated() {
@@ -545,9 +547,7 @@ private func handleTypeText(_ params: [String: Any]) throws -> [String: Any] {
     guard let text = params["text"] as? String else {
         throw HelperError(message: "typeText requires text", code: "INVALID_PARAMS")
     }
-    guard let src = CGEventSource(stateID: .hidSystemState) else {
-        throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
-    }
+    let src = try eventSource()
     // Iterate Unicode scalars so surrogate pairs (emoji / non-BMP) stay intact in a single CGEvent.
     for scalar in text.unicodeScalars {
         if scalar.value == 10 || scalar.value == 13 {
@@ -681,7 +681,336 @@ private func handleFocusWindow(_ params: [String: Any]) throws -> [String: Any] 
     return ["ok": true, "pid": Int(targetPid), "windowId": targetWid ?? 0]
 }
 
-// MARK: - Native ScreenCaptureKit Capture (In-Memory GPU Downscale + JPEG/PNG)
+private func resolveAppBundleUrl(_ appName: String) -> URL? {
+    let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    let fm = FileManager.default
+    if expanded.hasPrefix("/") && fm.fileExists(atPath: expanded) {
+        return URL(fileURLWithPath: expanded)
+    }
+    if let running = findMatchingApp(pid: nil, appName: trimmed), let url = running.bundleURL {
+        return url
+    }
+    if trimmed.contains(".") {
+        let wsUrl: URL? = Thread.isMainThread
+            ? NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed)
+            : DispatchQueue.main.sync { NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) }
+        if let url = wsUrl { return url }
+    }
+    let lower = trimmed.lowercased()
+    let targetWithExt = lower.hasSuffix(".app") ? lower : "\(lower).app"
+    let dirs = [
+        "/Applications",
+        "/System/Applications",
+        "/System/Applications/Utilities",
+        (NSHomeDirectory() as NSString).appendingPathComponent("Applications"),
+        "/System/Library/CoreServices/Applications",
+    ]
+    for dir in dirs {
+        guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+        for entry in entries {
+            let entryLower = entry.lowercased()
+            if entryLower == targetWithExt || (entryLower.hasSuffix(".app") && String(entryLower.dropLast(4)) == lower) {
+                return URL(fileURLWithPath: (dir as NSString).appendingPathComponent(entry))
+            }
+        }
+    }
+    return nil
+}
+
+private func pidHasOnScreenWindow(_ pid: pid_t) -> Bool {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for info in list {
+        guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid else { continue }
+        let layer = info[kCGWindowLayer as String] as? Int ?? 0
+        if layer != 0 { continue }
+        if let bDict = info[kCGWindowBounds as String] as? [String: Any],
+           let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary),
+           rect.width > 0 && rect.height > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+private func handleLaunchApp(_ params: [String: Any]) async throws -> [String: Any] {
+    guard let appName = strParam(params, "app") else {
+        throw HelperError(message: "launchApp requires app", code: "INVALID_PARAMS")
+    }
+    guard let appUrl = resolveAppBundleUrl(appName) else {
+        throw HelperError(message: "Application bundle '\(appName)' not found locally", code: "APP_BUNDLE_NOT_FOUND")
+    }
+    let openPaths = params["openPaths"] as? [String] ?? []
+    let newInstance = boolParam(params, "newInstance") ?? false
+    let waitForWindow = boolParam(params, "waitForWindow") ?? true
+    let timeoutMs = numParam(params, "timeoutMs") ?? 5000.0
+
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = true
+    cfg.createsNewApplicationInstance = newInstance
+
+    let launched: NSRunningApplication
+    if !openPaths.isEmpty {
+        let urls = openPaths.map { URL(fileURLWithPath: $0) }
+        launched = try await NSWorkspace.shared.open(urls, withApplicationAt: appUrl, configuration: cfg)
+    } else {
+        launched = try await NSWorkspace.shared.openApplication(at: appUrl, configuration: cfg)
+    }
+
+    let pid = launched.processIdentifier
+    if waitForWindow && timeoutMs > 0 {
+        let deadline = CFAbsoluteTimeGetCurrent() + (timeoutMs / 1000.0)
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if pidHasOnScreenWindow(pid) {
+                break
+            }
+            sleepMs(15)
+        }
+    }
+    _ = DispatchQueue.main.sync { launched.activate(options: [.activateAllWindows]) }
+    var res: [String: Any] = [
+        "ok": true,
+        "app": launched.localizedName ?? appName,
+        "pid": Int(pid),
+    ]
+    if let bid = launched.bundleIdentifier { res["bundle_id"] = bid }
+    return res
+}
+
+// MARK: - Native ScreenCaptureKit Capture (Persistent SCStream Ring Buffer + SCScreenshotManager Fallback)
+
+private func encodeCGImage(_ cgImg: CGImage, format: String, quality: Double) throws -> Data {
+    let data = NSMutableData()
+    let uti = (format == "png") ? UTType.png.identifier : UTType.jpeg.identifier
+    guard let dest = CGImageDestinationCreateWithData(data, uti as CFString, 1, nil) else {
+        throw HelperError(message: "Failed to create CGImageDestination", code: "ENCODE_ERROR")
+    }
+    if format == "png" {
+        CGImageDestinationAddImage(dest, cgImg, nil)
+    } else {
+        CGImageDestinationAddImage(dest, cgImg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+    }
+    guard CGImageDestinationFinalize(dest) else {
+        throw HelperError(message: "Failed to finalize image encoding", code: "ENCODE_ERROR")
+    }
+    return data as Data
+}
+
+private func downscaleCGImage(_ img: CGImage, maxDim: Int) -> CGImage {
+    guard maxDim > 0 else { return img }
+    let w = img.width
+    let h = img.height
+    let longest = max(w, h)
+    guard longest > maxDim else { return img }
+    let ratio = Double(maxDim) / Double(longest)
+    let outW = max(1, Int(round(Double(w) * ratio)))
+    let outH = max(1, Int(round(Double(h) * ratio)))
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace, bitmapInfo: bitmapInfo) else {
+        return img
+    }
+    ctx.interpolationQuality = .medium
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+    return ctx.makeImage() ?? img
+}
+
+private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let shared = ScreenStreamBuffer()
+    private let cond = NSCondition()
+    private let sampleQueue = DispatchQueue(label: "ooda.macos.scstream.samples", qos: .userInteractive)
+    private let idleQueue = DispatchQueue(label: "ooda.macos.scstream.idle", qos: .utility)
+
+    private var stream: SCStream?
+    private var displayID: CGDirectDisplayID = 0
+    private var displayFrame: CGRect = .zero
+    private var scaleFactor: Double = 1.0
+    private var latestImage: CGImage?
+    private var frameSeq: UInt64 = 0
+    private var lastAccessAt: CFAbsoluteTime = 0
+    private var starting = false
+    private var idleTimer: DispatchSourceTimer?
+    private let idleTimeoutSec: CFAbsoluteTime = 30.0
+
+    func currentSeq() -> (seq: UInt64, active: Bool) {
+        cond.lock()
+        defer { cond.unlock() }
+        lastAccessAt = CFAbsoluteTimeGetCurrent()
+        return (frameSeq, stream != nil && latestImage != nil)
+    }
+
+    func waitForChange(sinceSeq: UInt64?, timeoutMs: Double, settleMs: Double) -> [String: Any] {
+        cond.lock()
+        lastAccessAt = CFAbsoluteTimeGetCurrent()
+        guard stream != nil else {
+            let seq = frameSeq
+            cond.unlock()
+            return ["changed": false, "streamActive": false, "seq": Int(seq)]
+        }
+        let base = sinceSeq ?? frameSeq
+        let deadline = Date(timeIntervalSinceNow: max(0.001, timeoutMs / 1000.0))
+        while frameSeq <= base && stream != nil {
+            if !cond.wait(until: deadline) { break }
+        }
+        let changed = frameSeq > base
+        if changed && settleMs > 0 {
+            let settleSec = settleMs / 1000.0
+            while Date() < deadline && stream != nil {
+                let seqBefore = frameSeq
+                let stepUntil = min(deadline, Date(timeIntervalSinceNow: settleSec))
+                _ = cond.wait(until: stepUntil)
+                if frameSeq == seqBefore { break }
+            }
+        }
+        let finalSeq = frameSeq
+        let active = stream != nil
+        cond.unlock()
+        return ["changed": changed, "streamActive": active, "seq": Int(finalSeq)]
+    }
+
+    func grab(displayID: CGDirectDisplayID, displayFrame: CGRect, scale: Double) -> (image: CGImage, seq: UInt64)? {
+        cond.lock()
+        defer { cond.unlock() }
+        lastAccessAt = CFAbsoluteTimeGetCurrent()
+        guard self.stream != nil,
+              self.displayID == displayID,
+              self.displayFrame == displayFrame,
+              abs(self.scaleFactor - scale) < 0.01,
+              let img = self.latestImage else {
+            return nil
+        }
+        return (img, self.frameSeq)
+    }
+
+    func ensureStartedAsync(display: SCDisplay, scale: Double) {
+        cond.lock()
+        lastAccessAt = CFAbsoluteTimeGetCurrent()
+        let alreadyGood = (stream != nil && displayID == display.displayID && displayFrame == display.frame && abs(scaleFactor - scale) < 0.01)
+        if alreadyGood || starting {
+            cond.unlock()
+            return
+        }
+        starting = true
+        let oldStream = stream
+        stream = nil
+        latestImage = nil
+        cond.unlock()
+
+        Task {
+            if let old = oldStream {
+                try? await old.stopCapture()
+            }
+            do {
+                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.width = max(1, Int(round(Double(display.frame.width) * scale)))
+                cfg.height = max(1, Int(round(Double(display.frame.height) * scale)))
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                cfg.queueDepth = 3
+                cfg.showsCursor = true
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+
+                let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
+                try await scStream.startCapture()
+
+                self.finishStart(scStream: scStream, display: display, scale: scale)
+            } catch {
+                self.failStart()
+            }
+        }
+    }
+
+    private func finishStart(scStream: SCStream, display: SCDisplay, scale: Double) {
+        cond.lock()
+        stream = scStream
+        displayID = display.displayID
+        displayFrame = display.frame
+        scaleFactor = scale
+        lastAccessAt = CFAbsoluteTimeGetCurrent()
+        starting = false
+        startIdleMonitorLocked()
+        cond.unlock()
+    }
+
+    private func failStart() {
+        cond.lock()
+        starting = false
+        cond.unlock()
+    }
+
+    private func startIdleMonitorLocked() {
+        if idleTimer != nil { return }
+        let t = DispatchSource.makeTimerSource(queue: idleQueue)
+        t.schedule(deadline: .now() + 5.0, repeating: 5.0)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.cond.lock()
+            let shouldStop = self.stream != nil && (CFAbsoluteTimeGetCurrent() - self.lastAccessAt) > self.idleTimeoutSec
+            let toStop = shouldStop ? self.stream : nil
+            if shouldStop {
+                self.stream = nil
+                self.latestImage = nil
+                self.idleTimer?.cancel()
+                self.idleTimer = nil
+                self.cond.broadcast()
+            }
+            self.cond.unlock()
+            if let s = toStop {
+                Task { try? await s.stopCapture() }
+            }
+        }
+        t.resume()
+        idleTimer = t
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let statusRaw = attachments.first?[.status] as? Int,
+              let status = SCFrameStatus(rawValue: statusRaw),
+              status == .complete else {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        var cgImg: CGImage?
+        let statusVt = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImg)
+        guard statusVt == noErr, let img = cgImg else { return }
+
+        cond.lock()
+        if self.stream === stream {
+            self.latestImage = img
+            self.frameSeq &+= 1
+            self.cond.broadcast()
+        }
+        cond.unlock()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        cond.lock()
+        if self.stream === stream {
+            self.stream = nil
+            self.latestImage = nil
+            self.idleTimer?.cancel()
+            self.idleTimer = nil
+            self.cond.broadcast()
+        }
+        cond.unlock()
+    }
+}
+
+private func handleFrameSeq() -> [String: Any] {
+    let info = ScreenStreamBuffer.shared.currentSeq()
+    return ["seq": Int(info.seq), "streamActive": info.active]
+}
+
+private func handleWaitForChange(_ params: [String: Any]) -> [String: Any] {
+    let sinceSeq = intParam(params, "sinceSeq").map { UInt64(max(0, $0)) }
+    let timeoutMs = numParam(params, "timeoutMs") ?? 250.0
+    let settleMs = numParam(params, "settleMs") ?? 16.0
+    return ScreenStreamBuffer.shared.waitForChange(sinceSeq: sinceSeq, timeoutMs: timeoutMs, settleMs: settleMs)
+}
 
 private final class CaptureCache {
     static let shared = CaptureCache()
@@ -732,6 +1061,31 @@ private func handleCapture(_ params: [String: Any]) async throws -> [String: Any
         let s = Double(mode.pixelWidth) / Double(disp.frame.width)
         if s.isFinite && s > 0 { scale = s }
     }
+    // Fast path: grab directly from the warm persistent SCStream dirty-frame ring buffer (< 10ms in RAM!).
+    if includeCursor {
+        if let buffered = ScreenStreamBuffer.shared.grab(displayID: disp.displayID, displayFrame: disp.frame, scale: scale) {
+            let pxX = max(0.0, (bx - disp.frame.origin.x) * scale)
+            let pxY = max(0.0, (by - disp.frame.origin.y) * scale)
+            let pxW = min(Double(buffered.image.width) - pxX, bw * scale)
+            let pxH = min(Double(buffered.image.height) - pxY, bh * scale)
+            if pxW >= 1, pxH >= 1,
+               let cropped = buffered.image.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH).integral) {
+                let finalImg = downscaleCGImage(cropped, maxDim: maxDim)
+                let encoded = try encodeCGImage(finalImg, format: format, quality: quality)
+                return [
+                    "base64": encoded.base64EncodedString(),
+                    "mimeType": format == "png" ? "image/png" : "image/jpeg",
+                    "width": finalImg.width,
+                    "height": finalImg.height,
+                    "frameSeq": Int(buffered.seq),
+                    "captureSource": "scstream",
+                ]
+            }
+        }
+        // Stream not hot yet for this display: start it asynchronously in background while serving this frame immediately.
+        ScreenStreamBuffer.shared.ensureStartedAsync(display: disp, scale: scale)
+    }
+
     var outW = bw * scale
     var outH = bh * scale
     if maxDim > 0 && max(outW, outH) > Double(maxDim) {
@@ -749,25 +1103,14 @@ private func handleCapture(_ params: [String: Any]) async throws -> [String: Any
     cfg.scalesToFit = true
 
     let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-    let data = NSMutableData()
-    let uti = (format == "png") ? UTType.png.identifier : UTType.jpeg.identifier
-    guard let dest = CGImageDestinationCreateWithData(data, uti as CFString, 1, nil) else {
-        throw HelperError(message: "Failed to create CGImageDestination", code: "ENCODE_ERROR")
-    }
-    if format == "png" {
-        CGImageDestinationAddImage(dest, cgImg, nil)
-    } else {
-        CGImageDestinationAddImage(dest, cgImg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-    }
-    guard CGImageDestinationFinalize(dest) else {
-        throw HelperError(message: "Failed to finalize image encoding", code: "ENCODE_ERROR")
-    }
+    let encoded = try encodeCGImage(cgImg, format: format, quality: quality)
 
     return [
-        "base64": (data as Data).base64EncodedString(),
+        "base64": encoded.base64EncodedString(),
         "mimeType": format == "png" ? "image/png" : "image/jpeg",
         "width": cgImg.width,
         "height": cgImg.height,
+        "captureSource": "screenshot",
     ]
 }
 
@@ -842,23 +1185,57 @@ private func axBounds(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
+private struct AxNodeEntry {
+    let element: AXUIElement
+    let id: String
+    let role: String
+    let label: String?
+    let identifier: String?
+    let value: String?
+    let enabled: Bool?
+    let focused: Bool?
+    let actionable: Bool
+    let bounds: CGRect?
+    let actions: [String]
+}
+
+private struct AxTargetSpec {
+    let id: String?
+    let query: String?
+    let role: String?
+    let index: Int
+}
+
+private func parseAxTarget(_ raw: Any) throws -> AxTargetSpec {
+    if let s = raw as? String {
+        let q = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            throw HelperError(message: "AX target string cannot be empty", code: "INVALID_PARAMS")
+        }
+        return AxTargetSpec(id: nil, query: q, role: nil, index: 0)
+    }
+    guard let dict = raw as? [String: Any] else {
+        throw HelperError(message: "AX target must be a string or { id?, query?, role?, index? }", code: "INVALID_PARAMS")
+    }
+    let id = strParam(dict, "id")
+    let query = strParam(dict, "query")
+    let role = strParam(dict, "role")
+    let idx = max(0, intParam(dict, "index") ?? 0)
+    guard id != nil || query != nil || role != nil else {
+        throw HelperError(message: "AX target requires id, query, or role", code: "INVALID_PARAMS")
+    }
+    return AxTargetSpec(id: id, query: query, role: role, index: idx)
+}
+
+private func resolveTargetWindow(app: NSRunningApplication, windowId: Int?) throws -> (appEl: AXUIElement, window: AXUIElement, windowId: CGWindowID, windowTitle: String) {
     guard AXIsProcessTrusted() else {
         throw HelperError(message: "Accessibility permission not granted", code: "NO_ACCESSIBILITY")
-    }
-    let pidFilter = intParam(params, "pid")
-    let appFilter = strParam(params, "app")
-    let winIdFilter = intParam(params, "windowId")
-    let maxNodes = max(200, intParam(params, "maxNodes") ?? 1500)
-
-    guard let app = findMatchingApp(pid: pidFilter, appName: appFilter) else {
-        throw HelperError(message: "Application not found for readUi", code: "APP_NOT_FOUND")
     }
     let appEl = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(appEl, 1.0)
 
     var targetWin: AXUIElement? = nil
-    if let wid = winIdFilter {
+    if let wid = windowId {
         var winsRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
            let wins = winsRef as? [AXUIElement] {
@@ -892,16 +1269,17 @@ private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
             targetWin = first
         }
     }
-
     guard let root = targetWin else {
         throw HelperError(message: "No accessible window found for \(app.localizedName ?? "app")", code: "NO_WINDOW")
     }
-
     var resolvedWid: CGWindowID = 0
     _ = _AXUIElementGetWindow(root, &resolvedWid)
     let winTitle = axString(root, kAXTitleAttribute) ?? ""
+    return (appEl, root, resolvedWid, winTitle)
+}
 
-    var elements: [[String: Any]] = []
+private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeEntry] {
+    var entries: [AxNodeEntry] = []
     var queue: [(AXUIElement, Int)] = [(root, 0)]
     var head = 0
     var visited = 0
@@ -925,33 +1303,28 @@ private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
         let bounds = axBounds(node)
 
         var actionsRef: CFArray?
-        var hasPressAction = false
-        if AXUIElementCopyActionNames(node, &actionsRef) == .success, let actions = actionsRef as? [String] {
-            hasPressAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick") || actions.contains("AXShowMenu")
+        var actions: [String] = []
+        if AXUIElementCopyActionNames(node, &actionsRef) == .success, let list = actionsRef as? [String] {
+            actions = list
         }
+        let hasPressAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick") || actions.contains("AXShowMenu")
         let actionable = (enabled != false) && (actionableRoles.contains(role) || hasPressAction)
 
         if label != nil || value != nil || identifier != nil || actionable {
-            var item: [String: Any] = [
-                "id": "elem_\(elemIdx)",
-                "role": role,
-                "actionable": actionable,
-            ]
+            entries.append(AxNodeEntry(
+                element: node,
+                id: "elem_\(elemIdx)",
+                role: role,
+                label: label,
+                identifier: identifier,
+                value: value,
+                enabled: enabled,
+                focused: focused,
+                actionable: actionable,
+                bounds: bounds,
+                actions: actions
+            ))
             elemIdx += 1
-            if let idf = identifier { item["identifier"] = idf }
-            if let lbl = label { item["label"] = lbl }
-            if let val = value { item["value"] = val }
-            if let en = enabled { item["enabled"] = en }
-            if let foc = focused { item["focused"] = foc }
-            if let b = bounds {
-                item["bounds"] = [
-                    "x": b.origin.x,
-                    "y": b.origin.y,
-                    "width": b.size.width,
-                    "height": b.size.height,
-                ]
-            }
-            elements.append(item)
         }
 
         if depth < 14 {
@@ -965,6 +1338,140 @@ private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
             }
         }
     }
+    return entries
+}
+
+private func axRoleMatches(_ actual: String, _ wanted: String) -> Bool {
+    let a = actual.lowercased()
+    let w = wanted.lowercased()
+    return a == w || a == "ax\(w)" || "ax\(a)" == w
+}
+
+private func matchAxTarget(_ entries: [AxNodeEntry], _ spec: AxTargetSpec, appName: String) throws -> AxNodeEntry {
+    if spec.id != nil && spec.query == nil && spec.role == nil {
+        throw HelperError(message: "Opaque positional id targets must be resolved to semantic query/role before calling native AX actions", code: "INVALID_PARAMS")
+    }
+    let qLower = spec.query?.lowercased()
+    let candidates = entries.filter { el in
+        if let wantedRole = spec.role, !axRoleMatches(el.role, wantedRole) { return false }
+        guard let q = qLower else { return true }
+        return (el.label?.lowercased().contains(q) == true)
+            || (el.value?.lowercased().contains(q) == true)
+            || (el.identifier?.lowercased().contains(q) == true)
+    }
+    guard !candidates.isEmpty else {
+        let labels = Array(Set(entries.compactMap { $0.actionable ? $0.label : nil })).prefix(25).joined(separator: ", ")
+        let hint = labels.isEmpty ? "" : ". Available actionable labels: \(labels)"
+        throw HelperError(message: "No UI element matched query='\(spec.query ?? "")' role='\(spec.role ?? "")' in \(appName)\(hint)", code: "ELEMENT_NOT_FOUND")
+    }
+    func score(_ el: AxNodeEntry) -> Int {
+        var s = 0
+        if el.bounds != nil { s += 4 }
+        if el.actionable { s += 2 } else { s -= 2 }
+        if el.actions.contains("AXPress") || el.actions.contains("AXConfirm") || el.actions.contains("AXPick") { s += 1 }
+        if let q = qLower {
+            if el.label?.lowercased() == q || el.identifier?.lowercased() == q { s += 8 }
+            else if el.value?.lowercased() == q { s += 6 }
+            else if el.label?.lowercased().hasPrefix(q) == true { s += 3 }
+        }
+        return s
+    }
+    let ranked = candidates.sorted { score($0) > score($1) }
+    guard spec.index < ranked.count else {
+        throw HelperError(message: "UI element index \(spec.index) out of range (matched \(ranked.count))", code: "ELEMENT_NOT_FOUND")
+    }
+    return ranked[spec.index]
+}
+
+private func axEntryDict(_ entry: AxNodeEntry) -> [String: Any] {
+    var item: [String: Any] = [
+        "id": entry.id,
+        "role": entry.role,
+        "actionable": entry.actionable,
+    ]
+    if let idf = entry.identifier { item["identifier"] = idf }
+    if let lbl = entry.label { item["label"] = lbl }
+    if let val = entry.value { item["value"] = val }
+    if let en = entry.enabled { item["enabled"] = en }
+    if let foc = entry.focused { item["focused"] = foc }
+    if let b = entry.bounds {
+        item["bounds"] = [
+            "x": b.origin.x,
+            "y": b.origin.y,
+            "width": b.size.width,
+            "height": b.size.height,
+        ]
+    }
+    return item
+}
+
+private func performAxPress(_ entry: AxNodeEntry, ownerPid: pid_t, fallbackToClick: Bool) throws -> String {
+    var triedPress = false
+    for action in ["AXPress", "AXConfirm", "AXPick"] {
+        if entry.actions.contains(action) {
+            if action == "AXPress" { triedPress = true }
+            let err = AXUIElementPerformAction(entry.element, action as CFString)
+            if err == .success {
+                return "ax:\(action)"
+            }
+            if err != .actionUnsupported && err != .attributeUnsupported {
+                // Non-unsupported AXError (e.g. .cannotComplete when opening a modal) may have already fired the action — never double-fire!
+                throw HelperError(
+                    message: "AXUIElementPerformAction(\(action)) on '\(entry.label ?? entry.role)' returned AXError \(err.rawValue); action may have been dispatched",
+                    code: "AX_PRESS_UNCONFIRMED"
+                )
+            }
+        }
+    }
+    if !triedPress {
+        let err = AXUIElementPerformAction(entry.element, kAXPressAction as CFString)
+        if err == .success {
+            return "ax:AXPress"
+        }
+        if err != .actionUnsupported && err != .attributeUnsupported {
+            throw HelperError(
+                message: "AXUIElementPerformAction(AXPress) on '\(entry.label ?? entry.role)' returned AXError \(err.rawValue); action may have been dispatched",
+                code: "AX_PRESS_UNCONFIRMED"
+            )
+        }
+    }
+    if fallbackToClick, let b = entry.bounds {
+        guard CGPreflightPostEventAccess() else {
+            throw HelperError(message: "PostEvent permission required for click fallback", code: "EVENT_SOURCE_ERROR")
+        }
+        let cx = round(b.origin.x + b.size.width / 2.0)
+        let cy = round(b.origin.y + b.size.height / 2.0)
+        // Hit-test screen coordinates to verify the target app owns the topmost pixel (never click through onto a foreground window).
+        let sysWide = AXUIElementCreateSystemWide()
+        var hitEl: AXUIElement?
+        var hitPid: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(sysWide, Float(cx), Float(cy), &hitEl) == .success,
+              let el = hitEl,
+              AXUIElementGetPid(el, &hitPid) == .success,
+              hitPid == ownerPid else {
+            throw HelperError(
+                message: "Element '\(entry.label ?? entry.role)' does not support AXPress and is not topmost at (\(Int(cx)), \(Int(cy)))",
+                code: "AX_ACTION_UNSUPPORTED"
+            )
+        }
+        try postClick(x: cx, y: cy, button: "left", count: 1, modifiers: [])
+        return "click"
+    }
+    throw HelperError(message: "Element '\(entry.label ?? entry.role)' does not support AXPress and has no clickable bounds", code: "AX_ACTION_UNSUPPORTED")
+}
+
+private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
+    let pidFilter = intParam(params, "pid")
+    let appFilter = strParam(params, "app")
+    let winIdFilter = intParam(params, "windowId")
+    let maxNodes = max(200, intParam(params, "maxNodes") ?? 1500)
+
+    guard let app = findMatchingApp(pid: pidFilter, appName: appFilter) else {
+        throw HelperError(message: "Application not found for readUi", code: "APP_NOT_FOUND")
+    }
+    let (_, root, resolvedWid, winTitle) = try resolveTargetWindow(app: app, windowId: winIdFilter)
+    let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+    let elements = entries.map { axEntryDict($0) }
 
     var out: [String: Any] = [
         "application_name": app.localizedName ?? "",
@@ -974,6 +1481,617 @@ private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
     ]
     if let bid = app.bundleIdentifier { out["bundle_id"] = bid }
     if resolvedWid > 0 { out["window_id"] = Int(resolvedWid) }
+    return out
+}
+
+private func handleAxPress(_ params: [String: Any]) throws -> [String: Any] {
+    guard let rawTarget = params["target"] else {
+        throw HelperError(message: "axPress requires target", code: "INVALID_PARAMS")
+    }
+    let spec = try parseAxTarget(rawTarget)
+    let pidFilter = intParam(params, "pid")
+    let appFilter = strParam(params, "app")
+    let winIdFilter = intParam(params, "windowId")
+    let fallbackToClick = boolParam(params, "fallbackToClick") ?? true
+    let maxNodes = max(200, intParam(params, "maxNodes") ?? 1500)
+
+    guard let app = findMatchingApp(pid: pidFilter, appName: appFilter) else {
+        throw HelperError(message: "Application not found for axPress", code: "APP_NOT_FOUND")
+    }
+    let (_, root, _, _) = try resolveTargetWindow(app: app, windowId: winIdFilter)
+    let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+    let matched = try matchAxTarget(entries, spec, appName: app.localizedName ?? appFilter ?? "app")
+    let method = try performAxPress(matched, ownerPid: app.processIdentifier, fallbackToClick: fallbackToClick)
+    return [
+        "ok": true,
+        "method": method,
+        "element": axEntryDict(matched),
+    ]
+}
+
+private func handleAxPressBatch(_ params: [String: Any]) throws -> [String: Any] {
+    guard let rawTargets = params["targets"] as? [Any], !rawTargets.isEmpty else {
+        throw HelperError(message: "axPressBatch requires non-empty targets", code: "INVALID_PARAMS")
+    }
+    let specs = try rawTargets.map { try parseAxTarget($0) }
+    let pidFilter = intParam(params, "pid")
+    let appFilter = strParam(params, "app")
+    let winIdFilter = intParam(params, "windowId")
+    let quietMs = numParam(params, "quietMs") ?? 0.0
+    let fallbackToClick = boolParam(params, "fallbackToClick") ?? true
+    let maxNodes = max(200, intParam(params, "maxNodes") ?? 1500)
+
+    guard let app = findMatchingApp(pid: pidFilter, appName: appFilter) else {
+        throw HelperError(message: "Application not found for axPressBatch", code: "APP_NOT_FOUND")
+    }
+    let (_, root, _, _) = try resolveTargetWindow(app: app, windowId: winIdFilter)
+    let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+    let appLabel = app.localizedName ?? appFilter ?? "app"
+
+    // Pre-resolve EVERY target BEFORE dispatching a single press (strict pre-dispatch invariant).
+    let matched = try specs.map { try matchAxTarget(entries, $0, appName: appLabel) }
+
+    var hits: [[String: Any]] = []
+    var dispatched = 0
+    for (idx, entry) in matched.enumerated() {
+        do {
+            let method = try performAxPress(entry, ownerPid: app.processIdentifier, fallbackToClick: fallbackToClick)
+            dispatched += 1
+            hits.append([
+                "label": entry.label ?? entry.identifier ?? entry.role,
+                "role": entry.role,
+                "method": method,
+            ])
+        } catch let he as HelperError {
+            throw HelperError(
+                message: dispatched > 0
+                    ? "axPressBatch failed on item \(idx + 1)/\(matched.count) (dispatched \(dispatched)/\(matched.count) before failing): \(he.message)"
+                    : he.message,
+                code: dispatched > 0 ? "PARTIAL_BATCH_ERROR" : he.code
+            )
+        }
+        if quietMs > 0 && idx + 1 < matched.count {
+            sleepMs(quietMs)
+        }
+    }
+    return ["ok": true, "count": hits.count, "hits": hits]
+}
+
+private func isAxValueSettable(_ el: AXUIElement) -> Bool {
+    var settable: DarwinBoolean = false
+    return AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+}
+
+private func handleAxSetValue(_ params: [String: Any]) throws -> [String: Any] {
+    guard let value = params["value"] as? String else {
+        throw HelperError(message: "axSetValue requires string value", code: "INVALID_PARAMS")
+    }
+    let pidFilter = intParam(params, "pid")
+    let appFilter = strParam(params, "app")
+    let winIdFilter = intParam(params, "windowId")
+    let focusFirst = boolParam(params, "focusFirst") ?? true
+    let maxNodes = max(200, intParam(params, "maxNodes") ?? 1500)
+
+    guard let app = findMatchingApp(pid: pidFilter, appName: appFilter) else {
+        throw HelperError(message: "Application not found for axSetValue", code: "APP_NOT_FOUND")
+    }
+    let (appEl, root, _, _) = try resolveTargetWindow(app: app, windowId: winIdFilter)
+
+    var targetEl: AXUIElement? = nil
+    var targetRole = "unknown"
+    var targetLabel: String? = nil
+
+    if let rawTarget = params["target"] {
+        let spec = try parseAxTarget(rawTarget)
+        let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+        let hit = try matchAxTarget(entries, spec, appName: app.localizedName ?? appFilter ?? "app")
+        targetEl = hit.element
+        targetRole = hit.role
+        targetLabel = hit.label
+    } else {
+        // Without an explicit target, ONLY write into the app's currently focused element (never guess an arbitrary field like a URL/search bar).
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let f = focusedRef, CFGetTypeID(f) == AXUIElementGetTypeID() {
+            let fEl = f as! AXUIElement
+            if isAxValueSettable(fEl) {
+                targetEl = fEl
+                let rawRole = axString(fEl, kAXRoleAttribute) ?? "AXUnknown"
+                targetRole = shortRoleMap[rawRole] ?? rawRole.replacingOccurrences(of: "AX", with: "").lowercased()
+                targetLabel = axString(fEl, kAXTitleAttribute) ?? axString(fEl, kAXDescriptionAttribute)
+            }
+        }
+    }
+
+    guard let el = targetEl else {
+        throw HelperError(message: "No writable text element found in \(app.localizedName ?? "app")", code: "AX_VALUE_NOT_SETTABLE")
+    }
+    guard isAxValueSettable(el) else {
+        throw HelperError(message: "Target element '\(targetLabel ?? targetRole)' does not support writable AXValue", code: "AX_VALUE_NOT_SETTABLE")
+    }
+    if focusFirst {
+        _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+    let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
+    guard err == .success else {
+        throw HelperError(message: "AXUIElementSetAttributeValue failed (AXError \(err.rawValue))", code: "AX_SET_VALUE_FAILED")
+    }
+    var out: [String: Any] = ["ok": true, "chars": value.count, "role": targetRole]
+    if let lbl = targetLabel { out["label"] = lbl }
+    return out
+}
+
+private func normalizeMenuTitle(_ s: String) -> String {
+    var t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    while t.hasSuffix("...") { t = String(t.dropLast(3)).trimmingCharacters(in: .whitespaces) }
+    while t.hasSuffix("\u{2026}") { t = String(t.dropLast(1)).trimmingCharacters(in: .whitespaces) }
+    return t
+}
+
+private func findMenuChild(in container: AXUIElement, matching wanted: String) -> AXUIElement? {
+    var childrenRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(container, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+          let children = childrenRef as? [AXUIElement] else {
+        return nil
+    }
+    let normWanted = normalizeMenuTitle(wanted)
+    var prefixHit: AXUIElement? = nil
+    for child in children {
+        guard let title = axString(child, kAXTitleAttribute) else { continue }
+        let normTitle = normalizeMenuTitle(title)
+        if normTitle == normWanted { return child }
+        if prefixHit == nil && normTitle.hasPrefix(normWanted) { prefixHit = child }
+    }
+    return prefixHit
+}
+
+private func firstChildMenu(of item: AXUIElement) -> AXUIElement? {
+    var childrenRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+          let children = childrenRef as? [AXUIElement] else {
+        return nil
+    }
+    for child in children {
+        if axString(child, kAXRoleAttribute) == "AXMenu" {
+            return child
+        }
+    }
+    return children.first
+}
+
+private func handleAxMenu(_ params: [String: Any]) throws -> [String: Any] {
+    guard AXIsProcessTrusted() else {
+        throw HelperError(message: "Accessibility permission not granted", code: "NO_ACCESSIBILITY")
+    }
+    guard let path = params["path"] as? [String], path.count >= 2 else {
+        throw HelperError(message: "axMenu requires path array with at least 2 items (e.g. ['File', 'Save'])", code: "INVALID_PARAMS")
+    }
+    let pidFilter = intParam(params, "pid")
+    let appFilter = strParam(params, "app")
+    guard let app = findMatchingApp(pid: pidFilter, appName: appFilter) else {
+        throw HelperError(message: "Application not found for axMenu", code: "APP_NOT_FOUND")
+    }
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(appEl, 1.0)
+
+    var menuBarRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+          let mb = menuBarRef, CFGetTypeID(mb) == AXUIElementGetTypeID() else {
+        throw HelperError(message: "Could not read menu bar for \(app.localizedName ?? "app")", code: "MENU_ITEM_NOT_FOUND")
+    }
+
+    var currentItem = findMenuChild(in: mb as! AXUIElement, matching: path[0])
+    guard currentItem != nil else {
+        throw HelperError(message: "Top-level menu '\(path[0])' not found in \(app.localizedName ?? "app")", code: "MENU_ITEM_NOT_FOUND")
+    }
+    for step in path.dropFirst() {
+        guard let item = currentItem, let submenu = firstChildMenu(of: item) else {
+            throw HelperError(message: "Menu item '\(step)' submenu not available in \(app.localizedName ?? "app")", code: "MENU_ITEM_NOT_FOUND")
+        }
+        guard let next = findMenuChild(in: submenu, matching: step) else {
+            throw HelperError(message: "Menu item '\(step)' not found in \(app.localizedName ?? "app")", code: "MENU_ITEM_NOT_FOUND")
+        }
+        currentItem = next
+    }
+
+    guard let leaf = currentItem else {
+        throw HelperError(message: "Menu target not found", code: "MENU_ITEM_NOT_FOUND")
+    }
+    if axBool(leaf, kAXEnabledAttribute) == false {
+        throw HelperError(message: "Menu item '\(path.joined(separator: " > "))' is currently disabled", code: "MENU_ITEM_NOT_FOUND")
+    }
+    let err = AXUIElementPerformAction(leaf, kAXPressAction as CFString)
+    guard err == .success else {
+        throw HelperError(message: "AXPress on menu item '\(path.joined(separator: " > "))' failed (AXError \(err.rawValue))", code: "AX_MENU_FAILED")
+    }
+    return ["ok": true, "path": path, "app": app.localizedName ?? ""]
+}
+
+// MARK: - Event-Driven Native File Dialog (Cmd+Shift+G via AX Polling)
+
+private func isPositiveFilePanelElement(_ el: AXUIElement) -> Bool {
+    let idf = (axString(el, kAXIdentifierAttribute) ?? "").lowercased()
+    if idf.contains("save-panel") || idf.contains("open-panel")
+        || idf.contains("savepanel") || idf.contains("openpanel")
+        || idf.contains("saveasnametextfield")
+        || idf.contains("ns_open_save") {
+        return true
+    }
+    return false
+}
+
+private func sheetLooksLikeFilePanel(_ sheet: AXUIElement) -> Bool {
+    if isPositiveFilePanelElement(sheet) { return true }
+    var queue: [(AXUIElement, Int)] = [(sheet, 0)]
+    var head = 0
+    var visited = 0
+    while head < queue.count && visited < 40 {
+        let (node, depth) = queue[head]
+        head += 1
+        visited += 1
+        if isPositiveFilePanelElement(node) { return true }
+        let idf = (axString(node, kAXIdentifierAttribute) ?? "").lowercased()
+        if idf == "where popup" || idf == "wherelabel" || idf == "namefieldlabel" { return true }
+        if depth < 4 {
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children.prefix(12) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+    }
+    return false
+}
+
+private func findActiveFilePanelRoot(_ appEl: AXUIElement, frontPid: pid_t) -> AXUIElement? {
+    // 1) Check focused element & up to 5 ancestors (catches both in-process & XPC save-panel/open-panel sheets).
+    if let focused = focusedElementSystemWide(appEl) {
+        if isPositiveFilePanelElement(focused) {
+            var cur = focused
+            for _ in 0..<5 {
+                var parentRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentRef) == .success,
+                      let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+                let parent = p as! AXUIElement
+                if isPositiveFilePanelElement(parent) || axString(parent, kAXRoleAttribute) == "AXSheet" {
+                    return parent
+                }
+                cur = parent
+            }
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(focused, kAXWindowAttribute as CFString, &winRef) == .success,
+               let w = winRef, CFGetTypeID(w) == AXUIElementGetTypeID() {
+                return (w as! AXUIElement)
+            }
+            return focused
+        }
+        var cur = focused
+        for _ in 0..<5 {
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+            let parent = p as! AXUIElement
+            if isPositiveFilePanelElement(parent) { return parent }
+            if axString(parent, kAXRoleAttribute) == "AXSheet" && sheetLooksLikeFilePanel(parent) { return parent }
+            cur = parent
+        }
+        var elPid: pid_t = 0
+        if AXUIElementGetPid(focused, &elPid) == .success, elPid > 0, elPid != frontPid {
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(focused, kAXWindowAttribute as CFString, &winRef) == .success,
+               let w = winRef, CFGetTypeID(w) == AXUIElementGetTypeID() {
+                let win = w as! AXUIElement
+                if sheetLooksLikeFilePanel(win) { return win }
+            }
+        }
+    }
+
+    // 2) Check focused window & its immediate children for a positive save-panel / open-panel sheet.
+    var focusedWinRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+       let fw = focusedWinRef, CFGetTypeID(fw) == AXUIElementGetTypeID() {
+        let win = fw as! AXUIElement
+        if isPositiveFilePanelElement(win) { return win }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children.prefix(8) {
+                if isPositiveFilePanelElement(child) { return child }
+                if axString(child, kAXRoleAttribute) == "AXSheet" && sheetLooksLikeFilePanel(child) {
+                    return child
+                }
+            }
+        }
+    }
+    var winsRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+       let wins = winsRef as? [AXUIElement] {
+        for w in wins {
+            if isPositiveFilePanelElement(w) { return w }
+            var sheetsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, "AXSheets" as CFString, &sheetsRef) == .success,
+               let sheets = sheetsRef as? [AXUIElement] {
+                for sheet in sheets {
+                    if sheetLooksLikeFilePanel(sheet) { return sheet }
+                }
+            }
+        }
+    }
+    return nil
+}
+
+private func focusedElementSystemWide(_ appEl: AXUIElement) -> AXUIElement? {
+    let sysWide = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(sysWide, 0.3)
+    var ref: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+       let v = ref, CFGetTypeID(v) == AXUIElementGetTypeID() {
+        return (v as! AXUIElement)
+    }
+    var appRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &appRef) == .success,
+       let v = appRef, CFGetTypeID(v) == AXUIElementGetTypeID() {
+        return (v as! AXUIElement)
+    }
+    return nil
+}
+
+private func isSaveOrOpenPanelOpen(_ appEl: AXUIElement, frontPid: pid_t) -> Bool {
+    return findActiveFilePanelRoot(appEl, frontPid: frontPid) != nil
+}
+
+private func isGoToFolderElement(_ el: AXUIElement) -> Bool {
+    let role = axString(el, kAXRoleAttribute) ?? ""
+    let idf = (axString(el, kAXIdentifierAttribute) ?? "").lowercased()
+    let desc = (axString(el, kAXDescriptionAttribute) ?? "").lowercased()
+    let placeholder = (axString(el, "AXPlaceholderValue") ?? "").lowercased()
+    if idf == "saveasnametextfield" { return false }
+    return (role == "AXComboBox" || role == "AXTextField" || role == "AXSearchField")
+        && (idf.contains("goto") || idf.contains("path") || desc.contains("go to") || desc.contains("folder") || placeholder.contains("go to") || placeholder.contains("path"))
+}
+
+private func findSavePanelControls(panelRoot: AXUIElement, appEl: AXUIElement) -> (saveField: AXUIElement?, okButton: AXUIElement?) {
+    var saveField: AXUIElement? = nil
+    var okButton: AXUIElement? = nil
+    if let focused = focusedElementSystemWide(appEl),
+       (axString(focused, kAXIdentifierAttribute) ?? "").lowercased() == "saveasnametextfield" {
+        saveField = focused
+    }
+    var queue: [(AXUIElement, Int)] = [(panelRoot, 0)]
+    var head = 0
+    var visited = 0
+    while head < queue.count && visited < 180 && (saveField == nil || okButton == nil) {
+        let (node, depth) = queue[head]
+        head += 1
+        visited += 1
+        let idf = (axString(node, kAXIdentifierAttribute) ?? "").lowercased()
+        let role = axString(node, kAXRoleAttribute) ?? ""
+        if saveField == nil && idf == "saveasnametextfield" {
+            saveField = node
+        }
+        if okButton == nil && role == "AXButton" && (idf == "okbutton" || (axString(node, kAXTitleAttribute) ?? "").lowercased() == "save") {
+            okButton = node
+        }
+        if depth < 8 {
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    if queue.count >= 300 { break }
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+    }
+    return (saveField, okButton)
+}
+
+private func runGoToFolderInDialog(
+    appEl: AXUIElement,
+    pathToPaste: String,
+    timeoutMs: Double,
+) throws {
+    let preFocusEl = focusedElementSystemWide(appEl)
+    try postKeyChord("cmd+shift+g", holdMs: 6)
+
+    let openDeadline = CFAbsoluteTimeGetCurrent() + (timeoutMs / 1000.0)
+    var gotoField: AXUIElement? = nil
+    while CFAbsoluteTimeGetCurrent() < openDeadline {
+        if let curEl = focusedElementSystemWide(appEl) {
+            let role = axString(curEl, kAXRoleAttribute) ?? ""
+            let idf = (axString(curEl, kAXIdentifierAttribute) ?? "").lowercased()
+            let changedFromPre = preFocusEl != nil && !CFEqual(preFocusEl!, curEl)
+            if isGoToFolderElement(curEl) || (changedFromPre && idf != "saveasnametextfield" && (role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField")) {
+                gotoField = curEl
+                break
+            }
+        }
+        sleepMs(12)
+    }
+    guard let verifiedGotoField = gotoField else {
+        throw HelperError(message: "Go-to-Folder input field did not appear after Cmd+Shift+G", code: "FILE_DIALOG_GOTO_TIMEOUT")
+    }
+
+    DispatchQueue.main.sync {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(pathToPaste, forType: .string)
+    }
+    try postKeyChord("cmd+v", holdMs: 6)
+
+    let expectedLeaf = (pathToPaste as NSString).lastPathComponent
+    let pasteDeadline = CFAbsoluteTimeGetCurrent() + 0.30
+    while CFAbsoluteTimeGetCurrent() < pasteDeadline {
+        if let val = axString(verifiedGotoField, kAXValueAttribute),
+           val == pathToPaste || (!expectedLeaf.isEmpty && val.contains(expectedLeaf)) {
+            break
+        }
+        sleepMs(12)
+    }
+    sleepMs(40)
+
+    try postKeyChord("return", holdMs: 6)
+
+    let navDeadline = CFAbsoluteTimeGetCurrent() + (timeoutMs / 1000.0)
+    while CFAbsoluteTimeGetCurrent() < navDeadline {
+        guard let curEl = focusedElementSystemWide(appEl) else { break }
+        if !CFEqual(curEl, verifiedGotoField) { break }
+        sleepMs(12)
+    }
+}
+
+private func handleFileDialog(_ params: [String: Any]) throws -> [String: Any] {
+    guard AXIsProcessTrusted() else {
+        throw HelperError(message: "Accessibility permission not granted", code: "NO_ACCESSIBILITY")
+    }
+    guard let targetPath = strParam(params, "path") else {
+        throw HelperError(message: "fileDialog requires non-empty path", code: "INVALID_PARAMS")
+    }
+    let submit = boolParam(params, "submit") ?? true
+    let restoreClipboard = boolParam(params, "restoreClipboard") ?? false
+    let timeoutMs = numParam(params, "timeoutMs") ?? 2500.0
+    _ = try eventSource()
+
+    guard let frontApp = frontmostAppOnMain() else {
+        throw HelperError(message: "No frontmost application for fileDialog", code: "APP_NOT_FOUND")
+    }
+    let frontPid = frontApp.processIdentifier
+    let appEl = AXUIElementCreateApplication(frontPid)
+    AXUIElementSetMessagingTimeout(appEl, 0.3)
+    let startedAt = CFAbsoluteTimeGetCurrent()
+
+    // Wait for Save/Open panel (honoring timeoutMs for cold XPC openAndSavePanelService starts).
+    let panelDeadline = CFAbsoluteTimeGetCurrent() + min(2.0, max(0.3, timeoutMs / 1000.0))
+    var panelRoot = findActiveFilePanelRoot(appEl, frontPid: frontPid)
+    while panelRoot == nil && CFAbsoluteTimeGetCurrent() < panelDeadline {
+        sleepMs(15)
+        panelRoot = findActiveFilePanelRoot(appEl, frontPid: frontPid)
+    }
+    guard let activePanel = panelRoot else {
+        throw HelperError(message: "No active Save/Open file dialog detected in \(frontApp.localizedName ?? "frontmost app")", code: "FILE_DIALOG_NOT_FOUND")
+    }
+
+    let expandedPath = (targetPath as NSString).expandingTildeInPath
+    let fm = FileManager.default
+    var targetIsDir: ObjCBool = false
+    let targetExists = fm.fileExists(atPath: expandedPath, isDirectory: &targetIsDir)
+    let dirPath = (expandedPath as NSString).deletingLastPathComponent
+    let fileName = (expandedPath as NSString).lastPathComponent
+    let controls = findSavePanelControls(panelRoot: activePanel, appEl: appEl)
+
+    let isSaveFileTarget = controls.saveField != nil && !(targetExists && targetIsDir.boolValue) && !fileName.isEmpty && fileName != "/"
+    if isSaveFileTarget && !dirPath.isEmpty && dirPath != "." {
+        var parentIsDir: ObjCBool = false
+        if !fm.fileExists(atPath: dirPath, isDirectory: &parentIsDir) || !parentIsDir.boolValue {
+            throw HelperError(message: "Target parent directory '\(dirPath)' does not exist", code: "FILE_DIALOG_DIR_NOT_FOUND")
+        }
+    }
+
+    let priorClipboard: String? = restoreClipboard
+        ? DispatchQueue.main.sync { NSPasteboard.general.string(forType: .string) }
+        : nil
+    var pastedValues: [String] = []
+    defer {
+        if restoreClipboard, let prev = priorClipboard, !prev.isEmpty {
+            DispatchQueue.main.sync {
+                let pb = NSPasteboard.general
+                if let cur = pb.string(forType: .string), pastedValues.contains(cur) {
+                    pb.clearContents()
+                    pb.setString(prev, forType: .string)
+                }
+            }
+        }
+    }
+
+    var closed = false
+    if isSaveFileTarget {
+        // 1) Navigate Go-to-Folder to verified existing directory (dirPath).
+        if !dirPath.isEmpty && dirPath != "." {
+            pastedValues.append(dirPath)
+            try runGoToFolderInDialog(appEl: appEl, pathToPaste: dirPath, timeoutMs: timeoutMs)
+            sleepMs(35)
+        }
+
+        // 2) Set the exact filename directly in saveAsNameTextField via AXSetValue (verified, zero race!).
+        let refreshedPanel = findActiveFilePanelRoot(appEl, frontPid: frontPid) ?? activePanel
+        let refreshed = findSavePanelControls(panelRoot: refreshedPanel, appEl: appEl)
+        if let sf = refreshed.saveField ?? controls.saveField {
+            var setOk = false
+            if isAxValueSettable(sf) {
+                _ = AXUIElementSetAttributeValue(sf, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if AXUIElementSetAttributeValue(sf, kAXValueAttribute as CFString, fileName as CFTypeRef) == .success,
+                   let actual = axString(sf, kAXValueAttribute),
+                   actual == fileName || actual.hasPrefix(fileName) {
+                    setOk = true
+                }
+            }
+            if !setOk {
+                _ = AXUIElementSetAttributeValue(sf, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                sleepMs(15)
+                pastedValues.append(fileName)
+                DispatchQueue.main.sync {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(fileName, forType: .string)
+                }
+                try postKeyChord("cmd+a", holdMs: 4)
+                sleepMs(6)
+                try postKeyChord("cmd+v", holdMs: 6)
+                sleepMs(25)
+            }
+        }
+
+        // 3) Submit via AXPress on OKButton inside the Save panel when available, else Return.
+        if submit {
+            sleepMs(35)
+            let okBtn = refreshed.okButton ?? controls.okButton
+            var submitted = false
+            if let btn = okBtn, axBool(btn, kAXEnabledAttribute) != false {
+                if AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                    submitted = true
+                }
+            }
+            if !submitted {
+                try postKeyChord("return", holdMs: 6)
+            }
+            let closeDeadline = CFAbsoluteTimeGetCurrent() + min(1.0, max(0.3, timeoutMs / 1000.0))
+            while CFAbsoluteTimeGetCurrent() < closeDeadline {
+                if !isSaveOrOpenPanelOpen(appEl, frontPid: frontPid) {
+                    closed = true
+                    break
+                }
+                sleepMs(15)
+            }
+        }
+    } else {
+        // Open Panel or directory target: navigate directly via Go-to-Folder.
+        pastedValues.append(expandedPath)
+        try runGoToFolderInDialog(appEl: appEl, pathToPaste: expandedPath, timeoutMs: timeoutMs)
+        if submit && !(controls.saveField != nil && targetExists && targetIsDir.boolValue) {
+            sleepMs(60)
+            try postKeyChord("return", holdMs: 6)
+            let closeDeadline = CFAbsoluteTimeGetCurrent() + min(1.0, max(0.3, timeoutMs / 1000.0))
+            while CFAbsoluteTimeGetCurrent() < closeDeadline {
+                if !isSaveOrOpenPanelOpen(appEl, frontPid: frontPid) {
+                    closed = true
+                    break
+                }
+                sleepMs(15)
+            }
+        }
+    }
+
+    let elapsedMs = Int(round((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0))
+    var out: [String: Any] = [
+        "ok": true,
+        "path": targetPath,
+        "submit": submit,
+        "native": true,
+        "elapsedMs": elapsedMs,
+    ]
+    if submit { out["closed"] = closed }
     return out
 }
 
@@ -995,8 +2113,16 @@ private func dispatchOp(_ op: String, _ params: [String: Any]) async throws -> A
     case "pasteText": return try handlePasteText(params)
     case "focusApp": return try handleFocusApp(params)
     case "focusWindow": return try handleFocusWindow(params)
+    case "launchApp": return try await handleLaunchApp(params)
     case "capture": return try await handleCapture(params)
+    case "frameSeq": return handleFrameSeq()
+    case "waitForChange": return handleWaitForChange(params)
     case "readUi": return try handleReadUi(params)
+    case "axPress": return try handleAxPress(params)
+    case "axPressBatch": return try handleAxPressBatch(params)
+    case "axSetValue": return try handleAxSetValue(params)
+    case "axMenu": return try handleAxMenu(params)
+    case "fileDialog": return try handleFileDialog(params)
     default:
         throw HelperError(message: "Unknown native helper op: \(op)", code: "UNKNOWN_OP")
     }
