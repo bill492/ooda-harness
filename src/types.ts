@@ -27,6 +27,7 @@ export interface ToolWhispererConfig {
   timeoutMs: number; // 0 = no extra deadline beyond turn signal
   maxDescriptionChars: number; // 0 = unlimited
   lanes?: TurnLane[]; // absent = all active lanes
+  namedToolFastPath?: boolean; // absent/true = 0ms fast path when prompt explicitly names tools
 }
 
 export interface ShadowNotebookConfig {

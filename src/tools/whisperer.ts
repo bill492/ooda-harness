@@ -28,6 +28,82 @@ function truncateDescription(description: string, maxChars: number): string {
   return maxChars > 0 && description.length > maxChars ? description.slice(0, maxChars) : description;
 }
 
+const GENERIC_TOOL_STEMS = new Set([
+  "tool", "tools", "core", "agent", "exec", "live", "read", "write", "list", "send",
+  "find", "open", "close", "file", "files", "text", "data", "json", "code", "task",
+  "test", "fixture", "admin", "plugin", "helper", "utils", "main", "default",
+]);
+
+// Basic built-in direct tools often accompany another hidden tool in multi-step prompts
+// (e.g. "use read_file on the invoice then email it"), so naming them alone must NOT skip scoring.
+const BASIC_DIRECT_TOOLS = new Set([
+  "read_file", "write_file", "edit_file", "apply_patch", "bash", "shell", "exec",
+  "ls", "find", "grep", "glob", "codemode", "process", "sleep",
+]);
+
+// Common action/domain cues that frequently map to hidden tools whose prefix differs from the English word
+// (e.g. "email" -> gmail_*, "calendar" -> gcal_*, "ticket" -> linear_*, "pr" -> github_*).
+const EXTRA_HIDDEN_DOMAIN_CUES_RE = /\b(?:e-?mail|emails|calendar|calendars|invite|meeting|slack|dm|imessage|sms|text message|tweet|ticket|issue|jira|linear|notion|github|pull request|invoice|billing|stripe|shopify|sheet|spreadsheet|google doc|drive)\b/iu;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/** True when the prompt explicitly references a tool by exact identifier (underscored/hyphenated, backticked, or tools.<name>). */
+function promptExplicitlyNamesTool(prompt: string, toolName: string): boolean {
+  const escaped = escapeRegex(toolName);
+  if (new RegExp("`" + escaped + "`", "iu").test(prompt)) return true;
+  if (new RegExp(`(?<![A-Za-z0-9_])tools\\.${escaped}(?![A-Za-z0-9_\\-/]|\\.\\w)`, "iu").test(prompt)) return true;
+  // Exclude file paths and extensions like "/tmp/stripe_invoices.csv" or "send_email.py".
+  if ((toolName.includes("_") || toolName.includes("-"))
+    && new RegExp(`(?<![A-Za-z0-9_\\-/.])${escaped}(?![A-Za-z0-9_\\-/]|\\.\\w)`, "iu").test(prompt)) {
+    return true;
+  }
+  return false;
+}
+
+function candidateDomainStems(candidate: ToolRelevanceCandidate): string[] {
+  const stems = new Set<string>();
+  const lowerName = candidate.name.toLowerCase();
+  const sep = lowerName.search(/[_-]/u);
+  if (sep >= 2) {
+    const prefix = lowerName.slice(0, sep);
+    if (!GENERIC_TOOL_STEMS.has(prefix)) stems.add(prefix);
+  } else if (sep === -1 && lowerName.length >= 5 && !GENERIC_TOOL_STEMS.has(lowerName)) {
+    stems.add(lowerName);
+  }
+  if (candidate.namespace) {
+    const ns = candidate.namespace
+      .toLowerCase()
+      .replace(/^(?:mcp|plugin):/u, "")
+      .replace(/^@[^/]+\//u, "")
+      .replace(/^(?:ooda|unblock)-/u, "");
+    const nsFirst = ns.split(/[_-]/u)[0] ?? "";
+    if (nsFirst.length >= 3 && !GENERIC_TOOL_STEMS.has(nsFirst)) stems.add(nsFirst);
+    if (ns.length >= 3 && !ns.includes("-") && !GENERIC_TOOL_STEMS.has(ns)) stems.add(ns);
+  }
+  return [...stems];
+}
+
+function promptHintsOtherHiddenCandidate(
+  prompt: string,
+  candidates: ToolRelevanceCandidate[],
+  excludedNames: Set<string>,
+): boolean {
+  const checked = new Set<string>();
+  for (const candidate of candidates) {
+    if (excludedNames.has(candidate.name)) continue;
+    for (const stem of candidateDomainStems(candidate)) {
+      if (checked.has(stem)) continue;
+      checked.add(stem);
+      if (new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(stem)}(?![A-Za-z0-9_])`, "iu").test(prompt)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeContributor {
   const committed = new Map<string, Set<string>>();
   const pending = new Map<string, { runId: string; names: string[] }>();
@@ -88,19 +164,52 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         const alreadyEmitted = replayed ? committed.get(ctx.sessionId) : undefined;
         if (alreadyEmitted?.size && candidates.every((candidate) => alreadyEmitted.has(candidate.name))) return null;
 
-        const input = { prompt, lane: ctx.lane, candidates };
-        const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal);
-        const scores = settings.timeoutMs > 0
-          ? await withTimeoutSignal(settings.timeoutMs, ctx.signal, () => new DOMException("Tool whisperer timed out", "TimeoutError"), run)
-          : await run(ctx.signal ?? new AbortController().signal);
-
         const best = new Map<string, number>();
-        for (const item of scores ?? []) {
-          if (!item || typeof item.name !== "string" || typeof item.score !== "number" || !Number.isFinite(item.score)) continue;
-          if (!hiddenByName.has(item.name) || item.score < settings.minScore) continue;
-          if (!deps.tools.runAllows(ctx.runId, item.name)) continue;
-          const prev = best.get(item.name);
-          if (prev === undefined || item.score > prev) best.set(item.name, item.score);
+        const namedHidden = new Set<string>();
+        const namedDomainDirect = new Set<string>();
+        if (settings.namedToolFastPath !== false) {
+          for (const candidate of candidates) {
+            if (promptExplicitlyNamesTool(prompt, candidate.name)) namedHidden.add(candidate.name);
+          }
+          for (const tool of authorized) {
+            if ((direct.has(tool.name) || pinnedToolNames.has(tool.name))
+              && !BASIC_DIRECT_TOOLS.has(tool.name)
+              && promptExplicitlyNamesTool(prompt, tool.name)) {
+              namedDomainDirect.add(tool.name);
+            }
+          }
+        }
+
+        const otherHiddenStemHinted = promptHintsOtherHiddenCandidate(prompt, candidates, namedHidden);
+        const canShortCircuit = !otherHiddenStemHinted && (
+          namedHidden.size > 0
+          || (namedDomainDirect.size > 0 && !EXTRA_HIDDEN_DOMAIN_CUES_RE.test(prompt))
+        );
+
+        for (const name of namedHidden) {
+          if (deps.tools.runAllows(ctx.runId, name)) best.set(name, 1);
+        }
+
+        if (!canShortCircuit) {
+          const input = { prompt, lane: ctx.lane, candidates };
+          const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal);
+          let scores: Awaited<ReturnType<ToolRelevanceScorer["score"]>> | undefined;
+          try {
+            scores = settings.timeoutMs > 0
+              ? await withTimeoutSignal(settings.timeoutMs, ctx.signal, () => new DOMException("Tool whisperer timed out", "TimeoutError"), run)
+              : await run(ctx.signal ?? new AbortController().signal);
+          } catch (err) {
+            // If explicitly named hidden tools already matched, keep them even if the remote scorer fails/times out.
+            if (!best.size) throw err;
+          }
+
+          for (const item of scores ?? []) {
+            if (!item || typeof item.name !== "string" || typeof item.score !== "number" || !Number.isFinite(item.score)) continue;
+            if (!hiddenByName.has(item.name) || item.score < settings.minScore) continue;
+            if (!deps.tools.runAllows(ctx.runId, item.name)) continue;
+            const prev = best.get(item.name);
+            if (prev === undefined || item.score > prev) best.set(item.name, item.score);
+          }
         }
         if (!best.size) return null;
 

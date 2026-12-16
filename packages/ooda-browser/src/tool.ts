@@ -51,18 +51,18 @@ const actRequestSchema: JsonSchemaObject = {
   },
 };
 
-function safePageUrl(page: Page): string {
+export function safePageUrl(page: Page): string {
   try { return page.url(); }
   catch { return ""; }
 }
 
-function screenshotFormat(value: unknown, fallback: ScreenshotFormat): ScreenshotFormat {
+export function screenshotFormat(value: unknown, fallback: ScreenshotFormat): ScreenshotFormat {
   if (value === undefined) return fallback;
   if (value === "png" || value === "jpeg") return value;
   throw new Error("format must be 'png' or 'jpeg'");
 }
 
-function screenshotQuality(value: unknown, fallback: number): number {
+export function screenshotQuality(value: unknown, fallback: number): number {
   if (value === undefined) return fallback;
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 100) return value;
   throw new Error("quality must be an integer between 1 and 100");
@@ -215,7 +215,7 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
   };
 }
 
-async function saveFile(file: string, data: Buffer, signal: AbortSignal): Promise<void> {
+export async function saveFile(file: string, data: Buffer, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, data, { signal });
@@ -287,7 +287,7 @@ async function runUncancellableRpc<T>(
   return value;
 }
 
-async function executeActStep(
+export async function executeActStep(
   page: Page,
   request: Record<string, unknown>,
   signal: AbortSignal,
@@ -524,7 +524,7 @@ function stopFor(tab: BrowserTab): string | undefined {
   return undefined;
 }
 
-async function runActBatch(
+export async function runActBatch(
   tab: BrowserTab,
   requests: Record<string, unknown>[],
   actionTimeoutMs: number,

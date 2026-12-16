@@ -527,6 +527,7 @@ const reloadableSchemas = {
     toolWhisperer: Type.Object({
       enabled: Type.Boolean(), minScore: Type.Number({ minimum: 0, maximum: 1 }), maxTools: nonnegativeInt,
       timeoutMs: nonnegativeInt, maxDescriptionChars: nonnegativeInt, lanes: Type.Optional(Type.Array(turnLane)),
+      namedToolFastPath: Type.Optional(Type.Boolean()),
     }, { additionalProperties: false }),
     compaction: Type.Optional(Type.Object({
       strategy: Type.Optional(literals(["pi", "shadow-notebook"])),

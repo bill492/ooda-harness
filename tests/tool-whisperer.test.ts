@@ -336,6 +336,117 @@ test("runtime.toolWhisperer config defaults and validation", () => {
   assert.deepEqual(config.runtime.toolWhisperer, {
     enabled: true, minScore: 0.65, maxTools: 5, timeoutMs: 3000, maxDescriptionChars: 200,
   });
+  const { config: disabledFastPath } = loadConfig(undefined, {
+    authored: JSON.stringify({ runtime: { toolWhisperer: { namedToolFastPath: false } } }),
+  });
+  assert.equal(disabledFastPath.runtime.toolWhisperer.namedToolFastPath, false);
   assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { minScore: 1.5 } } }) }), /runtime/);
   assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { maxTools: -1 } } }) }), /runtime/);
+});
+
+test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/hidden tools unless another domain is hinted", async (t) => {
+  const wireRequests: WireRequest[] = [];
+  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  let scorerCalls = 0;
+
+  const { daemon, cfg } = await createDaemonFixture(
+    t,
+    (c) => {
+      Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+      c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"], extraDirectTools: ["macos_live"] };
+      c.runtime.toolWhisperer = { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 100 };
+      c.toolPolicies = { scoped: { allow: ["read_file", "macos_live", "stripe_invoices", "slack_search"] } };
+      c.toolAccess = [];
+      c.api.policyName = "scoped";
+    },
+    (api) => {
+      api.registerTool(makeTool("macos_live", "Direct macOS live pilot"));
+      api.registerTool(makeTool("stripe_invoices", "Fetch Stripe invoices"));
+      api.registerTool(makeTool("slack_search", "Search Slack messages"));
+      api.registerToolScorer?.({
+        id: "counting-scorer",
+        async score() {
+          scorerCalls += 1;
+          return [{ name: "slack_search", score: 0.9 }];
+        },
+      });
+    },
+  );
+
+  // 1. Explicit direct tool with no other domain hint -> 0ms skip (0 scorer calls, no <relevant_tools>).
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-direct",
+    lane: "api",
+    prompt: "Call macos_live to open TextEdit and save /tmp/demo.txt",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 0);
+  assert.ok(!wireTexts(wireRequests.at(-1)!).some((text) => text.includes("<relevant_tools>")));
+
+  // 2. Explicit hidden tool with no other domain hint -> 0ms direct emit (0 scorer calls, stripe_invoices injected).
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-hidden",
+    lane: "api",
+    prompt: "Use stripe_invoices to fetch Acme billing",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 0);
+  const hiddenTexts = wireTexts(wireRequests.at(-1)!).join("\n");
+  assert.match(hiddenTexts, /<relevant_tools>/);
+  assert.match(hiddenTexts, /stripe_invoices/);
+  assert.doesNotMatch(hiddenTexts, /slack_search/);
+
+  // 3. Explicit direct tool PLUS another hidden domain hint ("Slack") -> runs scorer so slack_search is whispered!
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-mixed",
+    lane: "api",
+    prompt: "Use macos_live to read Numbers and then search Slack for the owner",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 1);
+  assert.match(wireTexts(wireRequests.at(-1)!).join("\n"), /slack_search/);
+
+  // 4. Disabling namedToolFastPath forces scorer even on explicit direct tool prompt.
+  cfg.runtime.toolWhisperer.namedToolFastPath = false;
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-disabled",
+    lane: "api",
+    prompt: "Call macos_live to open Calculator",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 2);
+
+  // 5. Re-enable fast path: basic direct tools (read_file), file paths (stripe_invoices.csv), and domain cues ("email") must NOT skip scorer!
+  cfg.runtime.toolWhisperer.namedToolFastPath = true;
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-basic-direct",
+    lane: "api",
+    prompt: "Use read_file on spec.md then email it to the customer",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 3);
+
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-filepath",
+    lane: "api",
+    prompt: "Check /tmp/stripe_invoices.csv for errors",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 4);
+
+  await daemon.engine.runTurn({
+    sessionKey: "api:fast-domain-cue",
+    lane: "api",
+    prompt: "Use macos_live to copy the report then email Bob",
+    principal: owner,
+    policyName: "scoped",
+  });
+  assert.equal(scorerCalls, 5);
 });
