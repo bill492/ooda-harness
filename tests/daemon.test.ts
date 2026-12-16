@@ -2653,3 +2653,46 @@ test("daemon reloads on SIGHUP and doctor reports effective permissions", { time
   const status = await fetch(`http://127.0.0.1:${boot.apiPort}/status`, { headers: { authorization: "Bearer fixture-token" } });
   assert.equal((await status.json()).model, "reloaded-model");
 });
+
+test("daemon boot recovery emits terminal child.lifecycle ended only for interrupted children with a cardMessageId", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.subagents.notifyOnRestartInterrupt = false;
+  const seed = new StateDb(join(cfg.agent.stateDir, "ooda.db"));
+  const parent = seed.commitIngress({
+    eventKey: "boot-card-parent", sessionKey: "slack:card-boot", prompt: "start", principal, occurredAt: Date.now() - 2000,
+  });
+  const base = {
+    parentSessionId: parent.sessionId, label: "Recover", task: "Work", runner: "fixture", model: "fixture",
+    status: "running" as const, medium: "slack", accountId: "default", channelId: "C1", threadId: "1.0",
+    startedAt: Date.now() - 1000, endedAt: null, resultText: null, error: null,
+  };
+  seed.createChildRun({ sessionKey: "subagent:with-card", lane: "subagent", principal }, {
+    ...base, runId: "run-with-card", cardMessageId: "1700.001",
+    telemetry: {
+      depth: 1, profile: "orchestrator", isOrchestrator: true, phase: "act", progressNote: "Working",
+      lastActivityAt: Date.now() - 1000, lastTool: null, parentAccountId: "default",
+      planTitle: "Ship release", steps: [{ title: "Build", status: "complete" }, { title: "Verify", status: "in_progress" }],
+    },
+  }, true);
+  seed.createChildRun({ sessionKey: "subagent:without-card", lane: "subagent", principal }, {
+    ...base, runId: "run-without-card", cardMessageId: null,
+    telemetry: { depth: 1, profile: "worker", isOrchestrator: false, phase: null, progressNote: null, lastActivityAt: Date.now() - 1000, lastTool: null },
+  }, true);
+  seed.close();
+
+  const daemon = new OodaDaemon(cfg, { configPath });
+  const ended: Array<{ runId: string; status: string; cardMessageId: string | null; planTitle?: string; stepCount?: number }> = [];
+  daemon.bus.on("child.lifecycle", (event) => {
+    if (event.type !== "ended") return;
+    const telemetry = (event.child as { telemetry?: { planTitle?: string; steps?: unknown[] } }).telemetry;
+    ended.push({
+      runId: event.child.runId, status: event.child.status, cardMessageId: event.child.cardMessageId,
+      planTitle: telemetry?.planTitle, stepCount: telemetry?.steps?.length,
+    });
+  });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  assert.deepEqual(ended, [{
+    runId: "run-with-card", status: "interrupted", cardMessageId: "1700.001", planTitle: "Ship release", stepCount: 2,
+  }]);
+});

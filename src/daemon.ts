@@ -1132,7 +1132,7 @@ export class OodaDaemon {
     this.releaseLock = this.db.acquireDaemonLock();
     this.db.migrate();
     validateCronPolicyReferences(this.cfg, this.db.listCronJobs(true));
-    this.db.sweepInterruptedOnBoot();
+    const { interruptedChildren } = this.db.sweepInterruptedOnBoot();
     this.recoverResilienceOnBoot();
     this.db.reconcileObjectivesOnStartup(Date.now(), this.cfg.objectives.steward.initialCheckDelaySec);
     await this.configurePiSpillCleanup();
@@ -1168,6 +1168,10 @@ export class OodaDaemon {
     const bound = await this.api.start();
     checkStopping();
     this.subagents.startLedgerSweeper();
+    // Best-effort boot replay so mediums can settle open progress cards left running before a crash/restart.
+    for (const child of interruptedChildren) {
+      if (child.cardMessageId) this.bus.emit("child.lifecycle", { type: "ended", child });
+    }
     void this.subagents.recoverInterrupted()
       .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();

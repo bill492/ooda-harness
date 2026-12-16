@@ -799,13 +799,14 @@ export class StateDb {
       });
   }
 
-  sweepInterruptedOnBoot(): void {
-    this.write(() => {
+  sweepInterruptedOnBoot(): { interruptedChildren: ChildRunRecord[] } {
+    return this.write(() => {
       const now = Date.now();
       this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE status = 'dispatched'").run(now);
       this.interruptCronRunsOnBoot(now);
-      ledger.interruptChildRuns(this.db, now);
+      const interruptedChildren = ledger.interruptChildRuns(this.db, now);
       this.db.prepare("UPDATE outbound_intents SET status = 'unknown', updated_at = ? WHERE status = 'in_flight'").run(now);
+      return { interruptedChildren };
     });
   }
 

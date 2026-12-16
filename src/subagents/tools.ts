@@ -276,11 +276,13 @@ export function createSubagentAndSessionTools(
       runId: text, resolution: Type.Optional(orchestratorResolutionSchema), note: Type.Optional(Type.String()),
     }), ({ runId, resolution, note }, ctx) => result(subagents.resolve(ctx.sessionId, runId, resolution ?? "dismissed", note, ctx)),
     Type.Object({ resolved: Type.Literal(true), runId: text, resolution: orchestratorResolutionSchema, note: nullableText }))),
-    { ...tool(names.progress, "Update live progress without waking your parent. For multi-step work, pass the full current plan as `steps` on every call.", Type.Object({
+    { ...tool(names.progress, "Update live progress without waking your parent. For multi-step work, pass the full current plan as `steps` on every call; settle all steps (complete/error) before closing. `planTitle` (with `steps`) is preserved across updates unless cleared with \"\".", Type.Object({
       phase: text, summary: text, ...planFields,
-    }), ({ phase, summary, steps, planTitle }, ctx) => {
+    }), ({ phase, summary, steps }, ctx, raw) => {
       if (ctx.lane !== "subagent") return fail("report_progress is only available in a subagent turn");
-      subagents.reportProgress(ctx.sessionId, phase, summary, steps && { steps, planTitle });
+      // Inspect raw input because omitBlankOptionalStrings strips "" from optional strings; "" explicitly clears planTitle.
+      const rawTitle = typeof raw.planTitle === "string" ? raw.planTitle : undefined;
+      subagents.reportProgress(ctx.sessionId, phase, summary, steps && { steps, ...(rawTitle !== undefined && { planTitle: rawTitle }) });
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })), isAvailable: ({ lane }) => lane === "subagent" },
     { ...tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({

@@ -51,7 +51,7 @@ const orchestratorPrompt = (objectives: boolean) => `You are the OODA Loop Orche
 Observe: Gather ground truth about the workspace, current state, and constraints with your direct tools or codemode. ${observeFirst}
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
 Decide: ${delegationDiscipline} Use profile: "worker" and wakeOnComplete: false. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
-Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, run the full integrated checks yourself, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions; for multi-step work, also pass steps: [{ title, status }] at startup and each transition so the user sees live step progress. Loop until each objective criterion has been verified.${objectives ? " If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing." : ""} Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
+Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, run the full integrated checks yourself, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions; for multi-step work, also pass steps: [{ title, status }] at startup and each transition so the user sees live step progress, and call report_progress once before closing to settle every step (complete for verified steps, error for blocked or unreached steps). Loop until each objective criterion has been verified.${objectives ? " If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing." : ""} Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
 Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
 
 const forkHandoff = (objectives: boolean) => `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. ${delegationDiscipline} Use profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs,${objectives ? " call report_outcome once before finishing if you are blocked or finished," : ""} and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
@@ -1535,11 +1535,13 @@ export class SubagentManager {
       if (!progressStepStatuses.has(status)) throw new Error(`Invalid step status: ${String(status)}`);
       return { ...(id?.trim() && { id }), title: title.trim(), status, ...(details?.trim() && { details: details.trim() }) };
     });
-    const planned = steps && { steps, ...(plan?.planTitle?.trim() && { planTitle: plan.planTitle.trim() }) };
-    if (planned) delete work.telemetry.planTitle;
+    const hasTitle = plan !== undefined && plan.planTitle !== undefined;
+    const nextTitle = hasTitle ? (plan.planTitle!.trim() || undefined) : work.telemetry.planTitle;
+    const planned = steps && { steps, ...(nextTitle && { planTitle: nextTitle }) };
+    if (planned && hasTitle && !nextTitle) delete work.telemetry.planTitle;
     Object.assign(work.telemetry, { phase, progressNote: summary, lastActivityAt: Date.now(), ...planned });
     this.db.upsertChildRun({ ...work.child, telemetry: work.telemetry });
-    this.progress(work, { type: "status", text: `[${phase}] ${summary}` }, "milestone", planned);
+    this.progress(work, { type: "status", text: `[${phase}] ${summary}` }, "milestone", planned ? { ...planned, ...(hasTitle && !nextTitle && { planTitle: "" }) } : undefined);
   }
 
   private progress(work: ChildWork, event: TurnEvent, statusKind: "routine" | "milestone" = "routine", plan?: ProgressPlan): void {

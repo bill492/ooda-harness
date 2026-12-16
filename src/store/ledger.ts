@@ -40,10 +40,11 @@ export function listDescendantSessionIds(db: DatabaseSync, sessionId: string): s
   `).all(sessionId).map((row) => String(row.session_id));
 }
 
-export function interruptChildRuns(db: DatabaseSync, now: number): void {
-  db.prepare(`UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ?,
-    telemetry_json = ${pendingTelemetry("telemetry_json")} WHERE status = 'running'`)
-    .run(now, CHILD_RESTART_ERROR);
+export function interruptChildRuns(db: DatabaseSync, now: number): ChildRunRecord[] {
+  const rows = db.prepare(`UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ?,
+    telemetry_json = ${pendingTelemetry("telemetry_json")} WHERE status = 'running'
+    RETURNING *`).all(now, CHILD_RESTART_ERROR);
+  return rows.map(mapChildRun);
 }
 
 export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): ChildRunRecord {

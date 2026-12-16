@@ -1132,6 +1132,7 @@ export type ChildLifecycleEvent =
       statusText?: string;
       /** SDK 1.11: the full current plan, on `milestone` progress that reported steps. */
       steps?: ChildProgressStep[];
+      /** Plan header title; `""` means an explicit clear on a steps-bearing update. */
       planTitle?: string;
     };
 
