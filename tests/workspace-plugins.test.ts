@@ -835,7 +835,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
         let tool: OodaTool | undefined;
         await browserPlugin.register({
           host: host as OodaHostContext, registerService: (value) => { service = value; },
-          registerTool: (value) => { tool = value; },
+          registerTool: (value) => { if (value.name === "browser") tool = value; },
           registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
         });
         assert.ok(service && tool);
