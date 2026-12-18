@@ -57,6 +57,8 @@ export interface MacosLiveConfig {
   includeInitialUi: boolean;
   /** Keepalive cadence (ms) before Gemini Live's 120s inactivity timeout. Default 60000. 0 = off. */
   keepaliveMs: number;
+  /** Crop post-action screenshots to the padded dirty ROI (<30% area) in visual mode to save vision tokens (default true). */
+  dirtyRoi: boolean;
 }
 /**
  * Modifier keysym convention. "apple" (default) matches Apple's built-in Screen Sharing server (screensharingd),
@@ -168,6 +170,16 @@ export interface MacosConfig {
   maxUiElements: number;
   /** Max images attached to a single macos_exec result. 0 = unlimited. */
   maxExecImages: number;
+  /** Crop capture to padded dirty region when 64x36 luma-grid change is below dirtyRoiMaxRatio (default false; per-call dirtyRoi overrides). */
+  dirtyRoiCrop: boolean;
+  /** Max changed-area ratio (0..1) eligible for dirty ROI cropping. Default 0.30. */
+  dirtyRoiMaxRatio: number;
+  /** Default max numbered Set-of-Mark badges when som: true. 0 = unlimited. Default 48. */
+  somMaxBadges: number;
+  /** Opt-in: exclude deniedApps/protectedAuthApps background windows from ScreenCaptureKit captures via SCContentFilter (default false so autonomous agents can still see/handle auth prompts on their own Mac Mini). */
+  excludeSensitiveWindows: boolean;
+  /** Track held modifiers/buttons in native helper and release on exit/SIGTERM/SIGINT (default true). */
+  inputLedger: boolean;
   allowedApps: string[];
   deniedApps: string[];
   protectedAuthApps: string[];
@@ -270,6 +282,7 @@ export function resolveLiveConfig(raw: unknown): MacosLiveConfig {
     maxContextImages: nonNegInt(cfg.maxContextImages, 6),
     includeInitialUi: cfg.includeInitialUi !== false,
     keepaliveMs: nonNegInt(cfg.keepaliveMs, 60_000),
+    dirtyRoi: cfg.dirtyRoi !== false,
   };
 }
 
@@ -334,6 +347,13 @@ export function resolveMacosConfig(raw: unknown): MacosConfig {
     maxFrames: nonNegInt(cfg.maxFrames, 32),
     maxUiElements: nonNegInt(cfg.maxUiElements, 0),
     maxExecImages: nonNegInt(cfg.maxExecImages, 0),
+    dirtyRoiCrop: cfg.dirtyRoiCrop === true,
+    dirtyRoiMaxRatio: typeof cfg.dirtyRoiMaxRatio === "number" && Number.isFinite(cfg.dirtyRoiMaxRatio) && cfg.dirtyRoiMaxRatio > 0 && cfg.dirtyRoiMaxRatio <= 1
+      ? cfg.dirtyRoiMaxRatio
+      : 0.30,
+    somMaxBadges: nonNegInt(cfg.somMaxBadges, 48),
+    excludeSensitiveWindows: cfg.excludeSensitiveWindows === true,
+    inputLedger: cfg.inputLedger !== false,
     allowedApps: strList(cfg.allowedApps),
     deniedApps: strList(cfg.deniedApps),
     protectedAuthApps: cfg.protectedAuthApps !== undefined

@@ -15,6 +15,15 @@ import { VncClient, type VncDisplayInfo, type VncProcessedImage } from "./vnc.ts
 
 export { PeekabooError, type LogicalBounds };
 
+export interface SomBadge {
+  number: number;
+  label?: string;
+  parentTitle?: string;
+  role: string;
+  id?: string;
+  bounds: LogicalBounds;
+}
+
 export interface CaptureFrame {
   frameId: string;
   mode: "frontmost" | "window" | "screen" | "region";
@@ -32,6 +41,18 @@ export interface CaptureFrame {
   composited?: boolean;
   /** Which transport produced the pixels. Absent on frames from older/mock drivers (treated as "peekaboo"). */
   source?: "peekaboo" | "vnc";
+  /** True when 64x36 dirty-rect diff cropped the image to the changed ROI. */
+  roiCropped?: boolean;
+  /** Origin rect (in image pixels of the uncropped capture) when roiCropped is true. */
+  roiOrigin?: LogicalBounds;
+  /** True when 64x36 luma-grid diff detected zero changed cells since the prior capture. */
+  unchanged?: boolean;
+  /** Consecutive unchanged captures for this bounds key when dirtyRoi is enabled. */
+  stallCount?: number;
+  /** Fraction (0..1) of 64x36 grid cells that changed since the prior capture. */
+  changedRatio?: number;
+  /** Numbered Set-of-Mark badges drawn onto the frame when som: true. */
+  somBadges?: SomBadge[];
 }
 
 /** Capture/input transport selector. "auto" lets config + protected-auth detection decide. */
@@ -48,6 +69,10 @@ export interface UiElement {
   identifier?: string;
   role: string;
   label?: string;
+  /** Nearest named ancestor container title (e.g. "Sheet", "Toolbar") for disambiguating duplicate labels. */
+  parentTitle?: string;
+  /** True when this element or an ancestor is a password/secure container (AXValue omitted). */
+  sensitive?: boolean;
   value?: string;
   enabled?: boolean;
   focused?: boolean;
@@ -104,6 +129,22 @@ export interface CaptureOptions {
   via?: Transport;
   /** A probe made by the caller for this capture only (null means no active app was observed). */
   observedFrontmost?: FrontmostInfo | null;
+  /** Enable 64x36 dirty-rect ROI cropping and unchanged-screen stall detection. */
+  dirtyRoi?: boolean;
+  /** Reset the stored dirty-rect baseline grid for these bounds. */
+  resetDiff?: boolean;
+  /** Max changed-area ratio (0..1) eligible for ROI cropping. */
+  roiMaxRatio?: number;
+  /** Render numbered Set-of-Mark (SoM) badges over actionable AX elements. */
+  som?: boolean;
+  /** Optional app name to source AX elements for SoM badges (defaults to target/frontmost app). */
+  somApp?: string;
+  /** Max SoM badges (0 = unlimited). */
+  somMaxBadges?: number;
+  /** Additional PIDs to exclude from ScreenCaptureKit capture via SCContentFilter. */
+  excludePids?: number[];
+  /** Additional app names to exclude from ScreenCaptureKit capture via SCContentFilter. */
+  excludeApps?: string[];
 }
 
 export interface ClickOptions {
@@ -551,6 +592,8 @@ export function parseUiReadout(raw: unknown): UiReadout {
       ...(str(el.identifier) ? { identifier: str(el.identifier) } : {}),
       role,
       ...(label ? { label } : {}),
+      ...(str(el.parentTitle) ? { parentTitle: str(el.parentTitle) } : {}),
+      ...(bool(el.sensitive) !== undefined ? { sensitive: bool(el.sensitive) } : {}),
       ...(value !== undefined ? { value } : {}),
       ...(bool(el.is_enabled ?? el.enabled) !== undefined ? { enabled: bool(el.is_enabled ?? el.enabled) } : {}),
       ...(focused !== undefined ? { focused } : {}),
@@ -928,11 +971,22 @@ export class PeekabooDriver implements MacDriver {
         const native = await this.nativeFor("screenRecording", signal).catch(() => undefined);
         if (native) {
           try {
+            const autoExcludeApps = this.config.excludeSensitiveWindows
+              ? [...this.config.deniedApps]
+              : [];
+            const excludeApps = [...new Set([...autoExcludeApps, ...(opts.excludeApps ?? [])])];
+            const excludePids = (opts.excludePids ?? []).filter((p) => typeof p === "number" && Number.isInteger(p) && p > 0);
+            const dirtyRoi = opts.dirtyRoi ?? this.config.dirtyRoiCrop;
             const rawShot = asRecord(await native.call("capture", {
               bounds: target.logicalBounds,
               format,
               maxDim: this.config.screenshotMaxDim,
               includeCursor: this.config.includeCursor,
+              ...(dirtyRoi ? { dirtyRoi: true, roiMaxRatio: opts.roiMaxRatio ?? this.config.dirtyRoiMaxRatio } : {}),
+              ...(opts.resetDiff ? { resetDiff: true } : {}),
+              ...(opts.som ? { som: true, somMaxBadges: opts.somMaxBadges ?? this.config.somMaxBadges, ...(opts.somApp ?? target.app ? { somApp: opts.somApp ?? target.app } : {}) } : {}),
+              ...(excludePids.length > 0 ? { excludePids } : {}),
+              ...(excludeApps.length > 0 ? { excludeApps } : {}),
             }, signal));
             const b64 = str(rawShot?.base64);
             const width = num(rawShot?.width);
@@ -945,6 +999,19 @@ export class PeekabooDriver implements MacDriver {
                   return target;
                 }, signal, opts.output, ext)).bytes
                 : rawBytes;
+              const roiOrigin = parseLogicalBounds(rawShot?.roiOrigin);
+              const roiCropped = bool(rawShot?.roiCropped) === true;
+              const uncroppedW = num(rawShot?.uncroppedWidth);
+              const uncroppedH = num(rawShot?.uncroppedHeight);
+              const effectiveLogicalBounds: LogicalBounds = (roiCropped && roiOrigin && uncroppedW && uncroppedH && uncroppedW > 0 && uncroppedH > 0)
+                ? {
+                  x: target.logicalBounds.x + (roiOrigin.x / uncroppedW) * target.logicalBounds.width,
+                  y: target.logicalBounds.y + (roiOrigin.y / uncroppedH) * target.logicalBounds.height,
+                  width: (roiOrigin.width / uncroppedW) * target.logicalBounds.width,
+                  height: (roiOrigin.height / uncroppedH) * target.logicalBounds.height,
+                }
+                : target.logicalBounds;
+              const somBadges = Array.isArray(rawShot?.somBadges) ? rawShot.somBadges as SomBadge[] : undefined;
               return {
                 frame: {
                   frameId: "",
@@ -956,12 +1023,18 @@ export class PeekabooDriver implements MacDriver {
                   ...(target.windowTitle ? { windowTitle: target.windowTitle } : {}),
                   ...(target.screenIndex !== undefined ? { screenIndex: target.screenIndex } : {}),
                   ...(target.scaleFactor !== undefined ? { scaleFactor: target.scaleFactor } : {}),
-                  logicalBounds: target.logicalBounds,
+                  logicalBounds: effectiveLogicalBounds,
                   imageWidth: width,
                   imageHeight: height,
                   capturedAt: Date.now(),
                   composited: true,
                   source: "peekaboo",
+                  ...(bool(rawShot?.roiCropped) !== undefined ? { roiCropped: bool(rawShot?.roiCropped) } : {}),
+                  ...(roiOrigin ? { roiOrigin } : {}),
+                  ...(bool(rawShot?.unchanged) !== undefined ? { unchanged: bool(rawShot?.unchanged) } : {}),
+                  ...(num(rawShot?.stallCount) !== undefined ? { stallCount: num(rawShot?.stallCount) } : {}),
+                  ...(num(rawShot?.changedRatio) !== undefined ? { changedRatio: num(rawShot?.changedRatio) } : {}),
+                  ...(somBadges ? { somBadges } : {}),
                 },
                 bytes,
                 mimeType,

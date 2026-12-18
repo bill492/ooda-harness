@@ -11,6 +11,7 @@ import { workspaceOutput } from "../src/capture-output.ts";
 import { resolveMacosConfig, resolveVncConfig, type MacosConfig } from "../src/config.ts";
 import { inspectDesktop } from "../src/desktop.ts";
 import { DesktopLease } from "../src/desktop-lease.ts";
+import { formatFrameHeader } from "../src/shared.ts";
 import {
   FrameStore,
   PeekabooDriver,
@@ -1940,5 +1941,65 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.equal(deniedPid.payload.ok, false);
     assert.match(deniedPid.payload.error, /deniedApps/);
     assert.equal(axCalls.length, 5);
+  });
+});
+
+describe("divemakeup-inspired capture, AX, and config upgrades", () => {
+  it("resolves opt-in excludeSensitiveWindows=false, dirtyRoi, somMaxBadges=0 (unlimited), and inputLedger defaults", () => {
+    const def = resolveMacosConfig({});
+    assert.equal(def.excludeSensitiveWindows, false);
+    assert.equal(def.dirtyRoiCrop, false);
+    assert.equal(def.dirtyRoiMaxRatio, 0.30);
+    assert.equal(def.somMaxBadges, 48);
+    assert.equal(def.inputLedger, true);
+    assert.equal(def.live.dirtyRoi, true);
+
+    const custom = resolveMacosConfig({
+      excludeSensitiveWindows: true,
+      dirtyRoiCrop: true,
+      dirtyRoiMaxRatio: 0.25,
+      somMaxBadges: 0,
+      inputLedger: false,
+      live: { dirtyRoi: false },
+    });
+    assert.equal(custom.excludeSensitiveWindows, true);
+    assert.equal(custom.dirtyRoiCrop, true);
+    assert.equal(custom.dirtyRoiMaxRatio, 0.25);
+    assert.equal(custom.somMaxBadges, 0);
+    assert.equal(custom.inputLedger, false);
+    assert.equal(custom.live.dirtyRoi, false);
+  });
+
+  it("parseUiReadout preserves parentTitle and sensitive metadata", () => {
+    const readout = parseUiReadout({
+      app: "TextEdit",
+      elements: [
+        { id: "elem_0", role: "button", label: "Save", parentTitle: "Sheet", actionable: true, bounds: { x: 10, y: 20, width: 60, height: 24 } },
+        { id: "elem_1", role: "securetextfield", sensitive: true, actionable: false },
+      ],
+    });
+    assert.equal(readout.elements.length, 2);
+    assert.equal(readout.elements[0]?.parentTitle, "Sheet");
+    assert.equal(readout.elements[0]?.sensitive, undefined);
+    assert.equal(readout.elements[1]?.sensitive, true);
+    assert.equal(readout.elements[1]?.value, undefined);
+  });
+
+  it("formatFrameHeader includes roiCropped and unchanged stall markers when set", () => {
+    const hdr = formatFrameHeader({
+      frameId: "f9",
+      mode: "screen",
+      app: "Calculator",
+      logicalBounds: { x: 400, y: 300, width: 120, height: 80 },
+      imageWidth: 90,
+      imageHeight: 60,
+      capturedAt: 1,
+      composited: true,
+      roiCropped: true,
+      unchanged: true,
+      stallCount: 3,
+    }, false);
+    assert.match(hdr, /roiCropped=true/);
+    assert.match(hdr, /unchanged=true\(stall=3\)/);
   });
 });

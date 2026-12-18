@@ -1604,10 +1604,16 @@ async function runOpenAiResponsesLivePilot(
   shared: SharedLiveRuntime,
   signal: AbortSignal,
 ): Promise<Omit<LivePilotResult, "durationMs">> {
-  const captureOpts: Omit<CaptureOptions, "output" | "observedFrontmost"> = {
+  const useDirtyRoi = deps.config.live.dirtyRoi;
+  const fullCaptureOpts: Omit<CaptureOptions, "output" | "observedFrontmost"> = {
     mode: req.mode ?? (req.app ? "window" : deps.config.defaultCaptureMode),
     ...(req.app ? { app: req.app } : {}),
+    dirtyRoi: false,
     ...viaOpt(req.via),
+  };
+  const captureOpts: Omit<CaptureOptions, "output" | "observedFrontmost"> = {
+    ...fullCaptureOpts,
+    ...(useDirtyRoi ? { dirtyRoi: true } : {}),
   };
 
   let latestEv: LiveFrameEvent | undefined;
@@ -1649,7 +1655,10 @@ async function runOpenAiResponsesLivePilot(
   let textOnlyRetries = 0;
 
   try {
-    const initial = await pump.captureNow({ force: true });
+    const initial = await pump.captureNow({
+      force: true,
+      captureOpts: { ...captureOpts, ...(useDirtyRoi ? { resetDiff: true } : {}) },
+    });
     let initialUiText = "";
     if (deps.config.live.includeInitialUi) {
       const ui = await deps.driver.readUi({ ...(req.app ? { app: req.app } : {}) }, signal).catch(() => undefined);
@@ -1713,7 +1722,7 @@ async function runOpenAiResponsesLivePilot(
         if (turnMutated && deps.config.live.postActionFrameDelayMs > 0) {
           await settleAfterAction(deps.driver, deps.config.live.postActionFrameDelayMs, signal, { via: req.via, sinceSeq: preSeq }).catch(() => undefined);
         }
-        await pump.captureNow({ force: true, bypassCap: true }).catch(() => undefined);
+        await pump.captureNow({ force: true, bypassCap: true, captureOpts: fullCaptureOpts }).catch(() => undefined);
         break;
       }
 
@@ -1741,19 +1750,33 @@ async function runOpenAiResponsesLivePilot(
       }
       const nextEv = await pump.captureNow({ force: false });
       if (terminal) {
-        await pump.captureNow({ force: true, bypassCap: true }).catch(() => undefined);
+        await pump.captureNow({ force: true, bypassCap: true, captureOpts: fullCaptureOpts }).catch(() => undefined);
         break;
       }
       const activeFrame = nextEv ?? latestEv;
       if (nextEv) {
-        const hdr = formatFrameHeader(nextEv.captured.frame, nextEv.protectedAuth);
-        input.push({
-          role: "user",
-          content: [
-            { type: "input_text", text: `Updated frame after actions:\n${hdr}` },
-            { type: "input_image", image_url: `data:${nextEv.captured.mimeType};base64,${nextEv.captured.bytes.toString("base64")}` },
-          ],
-        });
+        const frame = nextEv.captured.frame;
+        const hdr = formatFrameHeader(frame, nextEv.protectedAuth);
+        if (frame.unchanged === true && (frame.stallCount ?? 0) >= 1) {
+          input.push({
+            role: "user",
+            content: [{
+              type: "input_text",
+              text: `Screen unchanged for ${frame.stallCount} consecutive capture(s) (${hdr}). Try a different action/target or call done/fail.`,
+            }],
+          });
+        } else {
+          const intro = frame.roiCropped
+            ? "Updated dirty-region frame after actions (rest of screen unchanged; coordinates map to the frame bounds below):"
+            : "Updated frame after actions:";
+          input.push({
+            role: "user",
+            content: [
+              { type: "input_text", text: `${intro}\n${hdr}` },
+              { type: "input_image", image_url: `data:${nextEv.captured.mimeType};base64,${nextEv.captured.bytes.toString("base64")}` },
+            ],
+          });
+        }
       } else if (activeFrame) {
         input.push({
           role: "user",

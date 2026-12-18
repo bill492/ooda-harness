@@ -310,8 +310,58 @@ private func handleSecureInput() -> [String: Any] {
 
 private let sharedEventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
 
+private let oodaEventSourceTag: Int64 = 0x4F4F4441 // "OODA"
+
+private final class InputLedger: @unchecked Sendable {
+    static let shared = InputLedger()
+    private let lock = NSLock()
+    private var heldKeys: Set<CGKeyCode> = []
+    private var heldButtons: Set<CGMouseButton> = []
+    var enabled: Bool = true
+
+    func trackKeyDown(_ kc: CGKeyCode) {
+        guard enabled else { return }
+        lock.lock(); heldKeys.insert(kc); lock.unlock()
+    }
+    func trackKeyUp(_ kc: CGKeyCode) {
+        lock.lock(); heldKeys.remove(kc); lock.unlock()
+    }
+    func trackButtonDown(_ btn: CGMouseButton) {
+        guard enabled else { return }
+        lock.lock(); heldButtons.insert(btn); lock.unlock()
+    }
+    func trackButtonUp(_ btn: CGMouseButton) {
+        lock.lock(); heldButtons.remove(btn); lock.unlock()
+    }
+    func releaseAll() {
+        lock.lock()
+        let keys = Array(heldKeys)
+        let btns = Array(heldButtons)
+        heldKeys.removeAll()
+        heldButtons.removeAll()
+        lock.unlock()
+        guard !keys.isEmpty || !btns.isEmpty else { return }
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.userData = oodaEventSourceTag
+        for kc in keys {
+            if let up = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: false) {
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        let loc = CGEvent(source: nil)?.location ?? .zero
+        for btn in btns {
+            let upType: CGEventType = btn == .right ? .rightMouseUp : (btn == .center ? .otherMouseUp : .leftMouseUp)
+            if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: loc, mouseButton: btn) {
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+}
+
 private func eventSource() throws -> CGEventSource {
     if let src = sharedEventSource ?? CGEventSource(stateID: .hidSystemState) {
+        src.userData = oodaEventSourceTag
         return src
     }
     throw HelperError(message: "Failed to create CGEventSource", code: "EVENT_SOURCE_ERROR")
@@ -420,8 +470,10 @@ private func handleDrag(_ params: [String: Any]) throws -> [String: Any] {
     sleepMs(4)
     if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: fromPt, mouseButton: .left) {
         down.flags = flags
+        InputLedger.shared.trackButtonDown(.left)
         down.post(tap: .cghidEventTap)
     }
+    defer { InputLedger.shared.releaseAll() }
     let steps = max(4, min(40, Int(durationMs / 10.0)))
     let stepDelay = durationMs / Double(steps)
     for i in 1...steps {
@@ -436,6 +488,7 @@ private func handleDrag(_ params: [String: Any]) throws -> [String: Any] {
     if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: toPt, mouseButton: .left) {
         up.flags = flags
         up.post(tap: .cghidEventTap)
+        InputLedger.shared.trackButtonUp(.left)
     }
     return ["ok": true]
 }
@@ -503,6 +556,8 @@ private func postParsedChord(_ parsed: ParsedChord, src: CGEventSource, holdMs: 
         }
         down.flags = parsed.flags
         up.flags = parsed.flags
+        InputLedger.shared.trackKeyDown(kc)
+        defer { InputLedger.shared.trackKeyUp(kc) }
         down.post(tap: .cghidEventTap)
         sleepMs(holdMs > 0 ? holdMs : 6)
         up.post(tap: .cghidEventTap)
@@ -512,11 +567,39 @@ private func postParsedChord(_ parsed: ParsedChord, src: CGEventSource, holdMs: 
             throw HelperError(message: "Failed to construct modifier CGEvent", code: "EVENT_ERROR")
         }
         down.flags = parsed.flags
+        InputLedger.shared.trackKeyDown(onlyMod)
+        defer { InputLedger.shared.trackKeyUp(onlyMod) }
         down.post(tap: .cghidEventTap)
         sleepMs(holdMs > 0 ? holdMs : 6)
         up.flags = []
         up.post(tap: .cghidEventTap)
     }
+}
+
+private func handleKeyHold(_ params: [String: Any]) throws -> [String: Any] {
+    guard let keyName = strParam(params, "key")?.lowercased() else {
+        throw HelperError(message: "keyHold requires key", code: "INVALID_PARAMS")
+    }
+    let isDown = boolParam(params, "down") ?? true
+    let kc: CGKeyCode
+    var flags: CGEventFlags = []
+    if let mod = modifierKeycodes[keyName] {
+        kc = mod.0
+        if isDown { flags = mod.1 }
+    } else if let code = keycodeMap[keyName] {
+        kc = code
+    } else {
+        throw HelperError(message: "Unsupported key token: \(keyName)", code: "UNSUPPORTED_KEY")
+    }
+    let src = try eventSource()
+    guard let ev = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: isDown) else {
+        throw HelperError(message: "Failed to construct keyHold CGEvent", code: "EVENT_ERROR")
+    }
+    ev.flags = flags
+    if isDown { InputLedger.shared.trackKeyDown(kc) }
+    ev.post(tap: .cghidEventTap)
+    if !isDown { InputLedger.shared.trackKeyUp(kc) }
+    return ["ok": true, "key": keyName, "down": isDown]
 }
 
 private func postKeyChord(_ chord: String, holdMs: Double) throws {
@@ -826,7 +909,10 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
     private var displayID: CGDirectDisplayID = 0
     private var displayFrame: CGRect = .zero
     private var scaleFactor: Double = 1.0
+    private var excludedWindowIds: Set<CGWindowID> = []
+    private var latestPixelBuffer: CVPixelBuffer?
     private var latestImage: CGImage?
+    private var latestImageSeq: UInt64 = 0
     private var frameSeq: UInt64 = 0
     private var lastAccessAt: CFAbsoluteTime = 0
     private var starting = false
@@ -837,7 +923,7 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
         cond.lock()
         defer { cond.unlock() }
         lastAccessAt = CFAbsoluteTimeGetCurrent()
-        return (frameSeq, stream != nil && latestImage != nil)
+        return (frameSeq, stream != nil && (latestPixelBuffer != nil || latestImage != nil))
     }
 
     func waitForChange(sinceSeq: UInt64?, timeoutMs: Double, settleMs: Double) -> [String: Any] {
@@ -869,32 +955,78 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
         return ["changed": changed, "streamActive": active, "seq": Int(finalSeq)]
     }
 
-    func grab(displayID: CGDirectDisplayID, displayFrame: CGRect, scale: Double) -> (image: CGImage, seq: UInt64)? {
+    func grab(displayID: CGDirectDisplayID, displayFrame: CGRect, scale: Double, excludedWindowIds: Set<CGWindowID>) -> (image: CGImage, seq: UInt64)? {
         cond.lock()
-        defer { cond.unlock() }
         lastAccessAt = CFAbsoluteTimeGetCurrent()
         guard self.stream != nil,
               self.displayID == displayID,
               self.displayFrame == displayFrame,
               abs(self.scaleFactor - scale) < 0.01,
-              let img = self.latestImage else {
+              self.excludedWindowIds == excludedWindowIds else {
+            cond.unlock()
             return nil
         }
-        return (img, self.frameSeq)
+        if let cached = self.latestImage, self.latestImageSeq == self.frameSeq {
+            let seq = self.frameSeq
+            cond.unlock()
+            return (cached, seq)
+        }
+        guard let pb = self.latestPixelBuffer else {
+            cond.unlock()
+            return nil
+        }
+        let seq = self.frameSeq
+        cond.unlock()
+        // Materialize CGImage lazily on demand so unread SCStream frames spend 0 conversion CPU.
+        var cgImg: CGImage?
+        let statusVt = VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cgImg)
+        guard statusVt == noErr, let img = cgImg else { return nil }
+        cond.lock()
+        if self.frameSeq == seq {
+            self.latestImage = img
+            self.latestImageSeq = seq
+        }
+        cond.unlock()
+        return (img, seq)
     }
 
-    func ensureStartedAsync(display: SCDisplay, scale: Double) {
+    func ensureStartedAsync(display: SCDisplay, scale: Double, excludedWindows: [SCWindow], excludedWindowIds: Set<CGWindowID>) {
         cond.lock()
         lastAccessAt = CFAbsoluteTimeGetCurrent()
-        let alreadyGood = (stream != nil && displayID == display.displayID && displayFrame == display.frame && abs(scaleFactor - scale) < 0.01)
-        if alreadyGood || starting {
+        let sameDisplay = (stream != nil && displayID == display.displayID && displayFrame == display.frame && abs(scaleFactor - scale) < 0.01)
+        if sameDisplay && self.excludedWindowIds == excludedWindowIds {
             cond.unlock()
+            return
+        }
+        if starting {
+            cond.unlock()
+            return
+        }
+        if sameDisplay, let activeStream = stream {
+            // Fast path: update SCContentFilter in place without tearing down SCStream.
+            starting = true
+            latestPixelBuffer = nil
+            latestImage = nil
+            latestImageSeq = 0
+            cond.unlock()
+            Task {
+                do {
+                    let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+                    try await activeStream.updateContentFilter(filter)
+                    self.finishFilterUpdate(activeStream: activeStream, excludedWindowIds: excludedWindowIds)
+                } catch {
+                    self.failStart()
+                }
+            }
             return
         }
         starting = true
         let oldStream = stream
         stream = nil
+        latestPixelBuffer = nil
         latestImage = nil
+        latestImageSeq = 0
+        self.excludedWindowIds = []
         cond.unlock()
 
         Task {
@@ -902,7 +1034,7 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
                 try? await old.stopCapture()
             }
             do {
-                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
                 let cfg = SCStreamConfiguration()
                 cfg.width = max(1, Int(round(Double(display.frame.width) * scale)))
                 cfg.height = max(1, Int(round(Double(display.frame.height) * scale)))
@@ -915,22 +1047,32 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
                 try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
                 try await scStream.startCapture()
 
-                self.finishStart(scStream: scStream, display: display, scale: scale)
+                self.finishStart(scStream: scStream, display: display, scale: scale, excludedWindowIds: excludedWindowIds)
             } catch {
                 self.failStart()
             }
         }
     }
 
-    private func finishStart(scStream: SCStream, display: SCDisplay, scale: Double) {
+    private func finishStart(scStream: SCStream, display: SCDisplay, scale: Double, excludedWindowIds: Set<CGWindowID>) {
         cond.lock()
         stream = scStream
         displayID = display.displayID
         displayFrame = display.frame
         scaleFactor = scale
+        self.excludedWindowIds = excludedWindowIds
         lastAccessAt = CFAbsoluteTimeGetCurrent()
         starting = false
         startIdleMonitorLocked()
+        cond.unlock()
+    }
+
+    private func finishFilterUpdate(activeStream: SCStream, excludedWindowIds: Set<CGWindowID>) {
+        cond.lock()
+        if self.stream === activeStream {
+            self.excludedWindowIds = excludedWindowIds
+        }
+        self.starting = false
         cond.unlock()
     }
 
@@ -951,7 +1093,9 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
             let toStop = shouldStop ? self.stream : nil
             if shouldStop {
                 self.stream = nil
+                self.latestPixelBuffer = nil
                 self.latestImage = nil
+                self.latestImageSeq = 0
                 self.idleTimer?.cancel()
                 self.idleTimer = nil
                 self.cond.broadcast()
@@ -974,13 +1118,10 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        var cgImg: CGImage?
-        let statusVt = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImg)
-        guard statusVt == noErr, let img = cgImg else { return }
-
         cond.lock()
         if self.stream === stream {
-            self.latestImage = img
+            self.latestPixelBuffer = pixelBuffer
+            self.latestImage = nil
             self.frameSeq &+= 1
             self.cond.broadcast()
         }
@@ -991,7 +1132,9 @@ private final class ScreenStreamBuffer: NSObject, SCStreamOutput, SCStreamDelega
         cond.lock()
         if self.stream === stream {
             self.stream = nil
+            self.latestPixelBuffer = nil
             self.latestImage = nil
+            self.latestImageSeq = 0
             self.idleTimer?.cancel()
             self.idleTimer = nil
             self.cond.broadcast()
@@ -1015,18 +1158,233 @@ private func handleWaitForChange(_ params: [String: Any]) -> [String: Any] {
 private final class CaptureCache {
     static let shared = CaptureCache()
     private var displays: [SCDisplay] = []
+    private var windows: [SCWindow] = []
     private var fetchedAt: CFAbsoluteTime = 0
 
-    func getDisplays(forceRefresh: Bool = false) async throws -> [SCDisplay] {
+    func getContent(forceRefresh: Bool = false, maxAgeSec: CFAbsoluteTime = 5.0) async throws -> (displays: [SCDisplay], windows: [SCWindow]) {
         let now = CFAbsoluteTimeGetCurrent()
-        if !forceRefresh && !displays.isEmpty && (now - fetchedAt) < 5.0 {
-            return displays
+        if !forceRefresh && !displays.isEmpty && (now - fetchedAt) < maxAgeSec {
+            return (displays, windows)
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         displays = content.displays
+        windows = content.windows
         fetchedAt = now
-        return displays
+        return (displays, windows)
     }
+
+    func getDisplays(forceRefresh: Bool = false) async throws -> [SCDisplay] {
+        return try await getContent(forceRefresh: forceRefresh).displays
+    }
+}
+
+private final class DirtyGridTracker: @unchecked Sendable {
+    static let shared = DirtyGridTracker()
+    static let cols = 64
+    static let rows = 36
+    private let lock = NSLock()
+    private var prevGrids: [String: [UInt8]] = [:]
+    private var stalls: [String: Int] = [:]
+
+    struct DiffOutcome {
+        let isBaseline: Bool
+        let unchanged: Bool
+        let stallCount: Int
+        let changedRatio: Double
+        let dirtyRectPx: CGRect?
+    }
+
+    static func computeLumaGrid(_ img: CGImage) -> [UInt8] {
+        let count = cols * rows
+        var buf = [UInt8](repeating: 0, count: count)
+        let cs = CGColorSpaceCreateDeviceGray()
+        if let ctx = CGContext(data: &buf, width: cols, height: rows, bitsPerComponent: 8, bytesPerRow: cols, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue) {
+            ctx.interpolationQuality = .low
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: cols, height: rows))
+        }
+        return buf
+    }
+
+    func compare(key: String, image: CGImage, reset: Bool, threshold: UInt8 = 12, padPx: Int = 24) -> DiffOutcome {
+        let curr = Self.computeLumaGrid(image)
+        lock.lock()
+        defer { lock.unlock() }
+        if reset || prevGrids[key] == nil {
+            prevGrids[key] = curr
+            stalls[key] = 0
+            return DiffOutcome(isBaseline: true, unchanged: false, stallCount: 0, changedRatio: 1.0, dirtyRectPx: nil)
+        }
+        let prev = prevGrids[key]!
+        let total = Self.cols * Self.rows
+        var changed = 0
+        var minR = Self.rows, maxR = -1, minC = Self.cols, maxC = -1
+        for r in 0..<Self.rows {
+            let rowOff = r * Self.cols
+            for c in 0..<Self.cols {
+                let idx = rowOff + c
+                let a = curr[idx], b = prev[idx]
+                let d = a >= b ? a - b : b - a
+                if d >= threshold {
+                    changed += 1
+                    if r < minR { minR = r }
+                    if r > maxR { maxR = r }
+                    if c < minC { minC = c }
+                    if c > maxC { maxC = c }
+                }
+            }
+        }
+        if changed == 0 {
+            let s = (stalls[key] ?? 0) + 1
+            stalls[key] = s
+            return DiffOutcome(isBaseline: false, unchanged: true, stallCount: s, changedRatio: 0.0, dirtyRectPx: nil)
+        }
+        prevGrids[key] = curr
+        stalls[key] = 0
+        let w = Double(image.width), h = Double(image.height)
+        let x0 = max(0.0, floor(Double(minC) * w / Double(Self.cols)) - Double(padPx))
+        let y0 = max(0.0, floor(Double(minR) * h / Double(Self.rows)) - Double(padPx))
+        let x1 = min(w, ceil(Double(maxC + 1) * w / Double(Self.cols)) + Double(padPx))
+        let y1 = min(h, ceil(Double(maxR + 1) * h / Double(Self.rows)) + Double(padPx))
+        let rect = CGRect(x: x0, y: y0, width: max(1.0, x1 - x0), height: max(1.0, y1 - y0)).integral
+        return DiffOutcome(isBaseline: false, unchanged: false, stallCount: 0, changedRatio: Double(changed) / Double(total), dirtyRectPx: rect)
+    }
+}
+
+private let somDigit5x7: [Character: [UInt8]] = [
+    "0": [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+    "1": [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+    "2": [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+    "3": [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+    "4": [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+    "5": [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+    "6": [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+    "7": [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+    "8": [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+    "9": [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+]
+
+private func renderSomOverlay(image: CGImage, captureLogicalBounds: CGRect, appName: String?, maxBadges: Int) -> (image: CGImage, badges: [[String: Any]]) {
+    guard AXIsProcessTrusted() else { return (image, []) }
+    let app: NSRunningApplication?
+    if let name = appName, !name.isEmpty {
+        app = findMatchingApp(pid: nil, appName: name)
+    } else {
+        app = DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
+    }
+    guard let targetApp = app,
+          let resolved = try? resolveTargetWindow(app: targetApp, windowId: nil) else {
+        return (image, [])
+    }
+    let entries = collectAxNodes(root: resolved.window, maxNodes: 800)
+    let w = image.width, h = image.height
+    let scaleX = Double(w) / max(1.0, Double(captureLogicalBounds.width))
+    let scaleY = Double(h) / max(1.0, Double(captureLogicalBounds.height))
+
+    let cs = CGColorSpaceCreateDeviceRGB()
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    guard let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+        return (image, [])
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+    func setPx(_ x: Int, _ y: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+        if x < 0 || y < 0 || x >= w || y >= h { return }
+        let off = (y * w + x) * 4
+        pixels[off] = r; pixels[off + 1] = g; pixels[off + 2] = b; pixels[off + 3] = 255
+    }
+    func fillRect(_ rx: Int, _ ry: Int, _ rw: Int, _ rh: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+        let x0 = max(0, rx), y0 = max(0, ry), x1 = min(w, rx + rw), y1 = min(h, ry + rh)
+        guard x0 < x1 && y0 < y1 else { return }
+        for yy in y0..<y1 {
+            for xx in x0..<x1 { setPx(xx, yy, r, g, b) }
+        }
+    }
+    func strokeRect(_ rx: Int, _ ry: Int, _ rw: Int, _ rh: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+        fillRect(rx, ry, rw, 1, r, g, b)
+        fillRect(rx, ry + rh - 1, rw, 1, r, g, b)
+        fillRect(rx, ry, 1, rh, r, g, b)
+        fillRect(rx + rw - 1, ry, 1, rh, r, g, b)
+    }
+
+    var placed: [CGRect] = []
+    var badges: [[String: Any]] = []
+    let cap = maxBadges > 0 ? maxBadges : Int.max
+    let canvas = CGRect(x: 0, y: 0, width: w, height: h)
+    var num = 0
+
+    for el in entries {
+        if num >= cap { break }
+        if el.sensitive || !el.actionable { continue }
+        guard let b = el.bounds, b.intersects(captureLogicalBounds) else { continue }
+        let ix = Int(round((Double(b.origin.x) - Double(captureLogicalBounds.origin.x)) * scaleX))
+        let iy = Int(round((Double(b.origin.y) - Double(captureLogicalBounds.origin.y)) * scaleY))
+        let iw = max(4, Int(round(Double(b.size.width) * scaleX)))
+        let ih = max(4, Int(round(Double(b.size.height) * scaleY)))
+
+        num += 1
+        let label = String(num)
+        let sc = 2
+        let gw = 5 * sc, gh = 7 * sc, gap = sc, px = 3, py = 2
+        let bw = label.count * gw + max(0, label.count - 1) * gap + px * 2
+        let bh = gh + py * 2
+
+        func clamp(_ r: CGRect) -> CGRect {
+            var x = r.origin.x, y = r.origin.y
+            if x < 0 { x = 0 }
+            if y < 0 { y = 0 }
+            if x + r.width > canvas.width { x = max(0, canvas.width - r.width) }
+            if y + r.height > canvas.height { y = max(0, canvas.height - r.height) }
+            return CGRect(x: x, y: y, width: min(r.width, canvas.width), height: min(r.height, canvas.height))
+        }
+        let cand = CGRect(x: ix, y: iy, width: bw, height: bh)
+        var rect = clamp(cand)
+        if placed.contains(where: { $0.intersects(rect) }) {
+            let stepX = max(Double(bw) + 2, 12)
+            let stepY = max(Double(bh) + 2, 12)
+            outer: for radius in 1...3 {
+                for dy in -radius...radius {
+                    for dx in -radius...radius {
+                        if abs(dx) != radius && abs(dy) != radius { continue }
+                        let tryR = clamp(cand.offsetBy(dx: Double(dx) * stepX, dy: Double(dy) * stepY))
+                        if !tryR.isEmpty && !placed.contains(where: { $0.intersects(tryR) }) {
+                            rect = tryR
+                            break outer
+                        }
+                    }
+                }
+            }
+        }
+        placed.append(rect)
+
+        strokeRect(ix, iy, iw, ih, 28, 78, 216)
+        fillRect(Int(rect.origin.x), Int(rect.origin.y), Int(rect.width), Int(rect.height), 28, 78, 216)
+        strokeRect(Int(rect.origin.x), Int(rect.origin.y), Int(rect.width), Int(rect.height), 255, 255, 255)
+        var cx = Int(rect.origin.x) + px
+        let cy = Int(rect.origin.y) + py
+        for ch in label {
+            if let rows = somDigit5x7[ch] {
+                for ry in 0..<7 {
+                    let bits = rows[ry]
+                    for rx in 0..<5 {
+                        if ((bits >> (4 - rx)) & 1) != 0 {
+                            fillRect(cx + rx * sc, cy + ry * sc, sc, sc, 255, 255, 255)
+                        }
+                    }
+                }
+            }
+            cx += gw + gap
+        }
+        var entry: [String: Any] = [
+            "number": num,
+            "role": el.role,
+            "id": el.id,
+            "bounds": ["x": b.origin.x, "y": b.origin.y, "width": b.size.width, "height": b.size.height],
+        ]
+        if let lbl = el.label { entry["label"] = lbl }
+        if let pt = el.parentTitle { entry["parentTitle"] = pt }
+        badges.append(entry)
+    }
+    return (ctx.makeImage() ?? image, badges)
 }
 
 private func handleCapture(_ params: [String: Any]) async throws -> [String: Any] {
@@ -1043,75 +1401,143 @@ private func handleCapture(_ params: [String: Any]) async throws -> [String: Any
     let maxDim = intParam(params, "maxDim") ?? 1440
     let includeCursor = boolParam(params, "includeCursor") ?? true
     let quality = numParam(params, "quality") ?? 0.82
+    let dirtyRoi = boolParam(params, "dirtyRoi") ?? false
+    let resetDiff = boolParam(params, "resetDiff") ?? false
+    let roiMaxRatio = numParam(params, "roiMaxRatio") ?? 0.30
+    let som = boolParam(params, "som") ?? false
+    let somApp = strParam(params, "somApp")
+    let somMaxBadges = intParam(params, "somMaxBadges") ?? 48
+    let excludePids = Set((params["excludePids"] as? [Any] ?? []).compactMap { v -> Int32? in
+        if let i = v as? Int { return Int32(i) }
+        if let n = v as? NSNumber { return n.int32Value }
+        return nil
+    })
+    let excludeApps = Set((params["excludeApps"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
 
     let reqRect = CGRect(x: bx, y: by, width: bw, height: bh)
-    var displays = try await CaptureCache.shared.getDisplays(forceRefresh: false)
-    var match = displays.first(where: { $0.frame.contains(reqRect) || $0.frame.intersects(reqRect) && reqRect.intersection($0.frame).width >= bw - 1 && reqRect.intersection($0.frame).height >= bh - 1 })
+    let wantExclude = !excludePids.isEmpty || !excludeApps.isEmpty
+    var content = try await CaptureCache.shared.getContent(forceRefresh: !excludePids.isEmpty, maxAgeSec: wantExclude ? 2.0 : 5.0)
+    var match = content.displays.first(where: { $0.frame.contains(reqRect) || ($0.frame.intersects(reqRect) && reqRect.intersection($0.frame).width >= bw - 1 && reqRect.intersection($0.frame).height >= bh - 1) })
     if match == nil {
-        displays = try await CaptureCache.shared.getDisplays(forceRefresh: true)
-        match = displays.first(where: { $0.frame.contains(reqRect) || $0.frame.intersects(reqRect) && reqRect.intersection($0.frame).width >= bw - 1 && reqRect.intersection($0.frame).height >= bh - 1 })
+        content = try await CaptureCache.shared.getContent(forceRefresh: true)
+        match = content.displays.first(where: { $0.frame.contains(reqRect) || ($0.frame.intersects(reqRect) && reqRect.intersection($0.frame).width >= bw - 1 && reqRect.intersection($0.frame).height >= bh - 1) })
     }
     guard let disp = match else {
         throw HelperError(message: "Bounds span multiple displays or lie outside active displays", code: "MULTI_DISPLAY_SPAN")
     }
 
-    // Resolve true backing pixel scale (SCDisplay.width is points on Retina, not backing pixels).
+    let excludedWindows: [SCWindow] = wantExclude ? content.windows.filter { win in
+        guard let app = win.owningApplication else { return false }
+        // Only exclude real visible windows overlapping the capture rect; skip 0x0/1x1/hidden system agent windows
+        // (e.g. CoreServicesUIAgent) so the warm SCStream fast path stays active when nothing sensitive is on screen.
+        guard win.isOnScreen, win.frame.width > 10, win.frame.height > 10, win.frame.intersects(reqRect) else { return false }
+        if excludePids.contains(app.processID) { return true }
+        let name = app.applicationName.lowercased()
+        let bid = app.bundleIdentifier.lowercased()
+        return excludeApps.contains(name) || (!bid.isEmpty && excludeApps.contains(bid))
+    } : []
+
     var scale = 1.0
     if let mode = CGDisplayCopyDisplayMode(disp.displayID), disp.frame.width > 0 {
         let s = Double(mode.pixelWidth) / Double(disp.frame.width)
         if s.isFinite && s > 0 { scale = s }
     }
-    // Fast path: grab directly from the warm persistent SCStream dirty-frame ring buffer (< 10ms in RAM!).
+
+    let boundsKey = "\(Int(bx)),\(Int(by)),\(Int(bw)),\(Int(bh)):\(maxDim)"
+
+    // Fast path: grab directly from the warm persistent SCStream dirty-frame ring buffer when no active window exclusion is needed.
+    var rawImg: CGImage? = nil
+    var frameSeq: UInt64? = nil
+    var captureSource = "screenshot"
+
+    let excludedWindowIds = Set(excludedWindows.map { $0.windowID })
+
     if includeCursor {
-        if let buffered = ScreenStreamBuffer.shared.grab(displayID: disp.displayID, displayFrame: disp.frame, scale: scale) {
+        if let buffered = ScreenStreamBuffer.shared.grab(displayID: disp.displayID, displayFrame: disp.frame, scale: scale, excludedWindowIds: excludedWindowIds) {
+            frameSeq = buffered.seq
+            captureSource = "scstream"
             let pxX = max(0.0, (bx - disp.frame.origin.x) * scale)
             let pxY = max(0.0, (by - disp.frame.origin.y) * scale)
             let pxW = min(Double(buffered.image.width) - pxX, bw * scale)
             let pxH = min(Double(buffered.image.height) - pxY, bh * scale)
             if pxW >= 1, pxH >= 1,
                let cropped = buffered.image.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH).integral) {
-                let finalImg = downscaleCGImage(cropped, maxDim: maxDim)
-                let encoded = try encodeCGImage(finalImg, format: format, quality: quality)
-                return [
-                    "base64": encoded.base64EncodedString(),
-                    "mimeType": format == "png" ? "image/png" : "image/jpeg",
-                    "width": finalImg.width,
-                    "height": finalImg.height,
-                    "frameSeq": Int(buffered.seq),
-                    "captureSource": "scstream",
-                ]
+                rawImg = downscaleCGImage(cropped, maxDim: maxDim)
             }
+        } else {
+            ScreenStreamBuffer.shared.ensureStartedAsync(display: disp, scale: scale, excludedWindows: excludedWindows, excludedWindowIds: excludedWindowIds)
         }
-        // Stream not hot yet for this display: start it asynchronously in background while serving this frame immediately.
-        ScreenStreamBuffer.shared.ensureStartedAsync(display: disp, scale: scale)
     }
 
-    var outW = bw * scale
-    var outH = bh * scale
-    if maxDim > 0 && max(outW, outH) > Double(maxDim) {
-        let ratio = Double(maxDim) / max(outW, outH)
-        outW *= ratio
-        outH *= ratio
+    if rawImg == nil {
+        var outW = bw * scale
+        var outH = bh * scale
+        if maxDim > 0 && max(outW, outH) > Double(maxDim) {
+            let ratio = Double(maxDim) / max(outW, outH)
+            outW *= ratio
+            outH *= ratio
+        }
+        let filter = SCContentFilter(display: disp, excludingWindows: excludedWindows)
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = CGRect(x: bx - disp.frame.origin.x, y: by - disp.frame.origin.y, width: bw, height: bh)
+        cfg.width = max(1, Int(round(outW)))
+        cfg.height = max(1, Int(round(outH)))
+        cfg.showsCursor = includeCursor
+        cfg.scalesToFit = true
+        rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        captureSource = "screenshot"
     }
 
-    let filter = SCContentFilter(display: disp, excludingWindows: [])
-    let cfg = SCStreamConfiguration()
-    cfg.sourceRect = CGRect(x: bx - disp.frame.origin.x, y: by - disp.frame.origin.y, width: bw, height: bh)
-    cfg.width = max(1, Int(round(outW)))
-    cfg.height = max(1, Int(round(outH)))
-    cfg.showsCursor = includeCursor
-    cfg.scalesToFit = true
+    guard var finalImg = rawImg else {
+        throw HelperError(message: "Failed to capture image", code: "CAPTURE_ERROR")
+    }
 
-    let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-    let encoded = try encodeCGImage(cgImg, format: format, quality: quality)
-
-    return [
-        "base64": encoded.base64EncodedString(),
+    var out: [String: Any] = [
         "mimeType": format == "png" ? "image/png" : "image/jpeg",
-        "width": cgImg.width,
-        "height": cgImg.height,
-        "captureSource": "screenshot",
+        "captureSource": captureSource,
     ]
+    if let seq = frameSeq { out["frameSeq"] = Int(seq) }
+
+    if dirtyRoi {
+        let diff = DirtyGridTracker.shared.compare(key: boundsKey, image: finalImg, reset: resetDiff)
+        out["unchanged"] = diff.unchanged
+        out["stallCount"] = diff.stallCount
+        out["changedRatio"] = (diff.changedRatio * 10000).rounded() / 10000
+        if !diff.isBaseline && !diff.unchanged, let dirtyRect = diff.dirtyRectPx {
+            let fullArea = Double(finalImg.width * finalImg.height)
+            let dirtyArea = Double(dirtyRect.width * dirtyRect.height)
+            if fullArea > 0 && (dirtyArea / fullArea) < roiMaxRatio,
+               let roiImg = finalImg.cropping(to: dirtyRect) {
+                let origW = finalImg.width, origH = finalImg.height
+                finalImg = roiImg
+                out["roiCropped"] = true
+                out["uncroppedWidth"] = origW
+                out["uncroppedHeight"] = origH
+                out["roiOrigin"] = [
+                    "x": dirtyRect.origin.x,
+                    "y": dirtyRect.origin.y,
+                    "width": dirtyRect.width,
+                    "height": dirtyRect.height,
+                ]
+            } else {
+                out["roiCropped"] = false
+            }
+        } else {
+            out["roiCropped"] = false
+        }
+    }
+
+    if som {
+        let overlay = renderSomOverlay(image: finalImg, captureLogicalBounds: reqRect, appName: somApp, maxBadges: somMaxBadges)
+        finalImg = overlay.image
+        out["somBadges"] = overlay.badges
+    }
+
+    let encoded = try encodeCGImage(finalImg, format: format, quality: quality)
+    out["base64"] = encoded.base64EncodedString()
+    out["width"] = finalImg.width
+    out["height"] = finalImg.height
+    return out
 }
 
 // MARK: - Native AXUIElement Tree Walk
@@ -1190,6 +1616,8 @@ private struct AxNodeEntry {
     let id: String
     let role: String
     let label: String?
+    let parentTitle: String?
+    let sensitive: Bool
     let identifier: String?
     let value: String?
     let enabled: Bool?
@@ -1278,15 +1706,23 @@ private func resolveTargetWindow(app: NSRunningApplication, windowId: Int?) thro
     return (appEl, root, resolvedWid, winTitle)
 }
 
+private func isSensitiveAxNode(rawRole: String, identifier: String?, title: String?) -> Bool {
+    let r = rawRole.lowercased()
+    if r == "axsecuretextfield" || r.contains("password") || r.contains("secure") { return true }
+    if let idf = identifier?.lowercased(), idf.contains("password") || idf.contains("passcode") || idf.contains("secret") { return true }
+    if let t = title?.lowercased(), (t == "password" || t.contains("password:") || t.contains("passcode")) { return true }
+    return false
+}
+
 private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeEntry] {
     var entries: [AxNodeEntry] = []
-    var queue: [(AXUIElement, Int)] = [(root, 0)]
+    var queue: [(AXUIElement, Int, String?, Bool)] = [(root, 0, nil, false)]
     var head = 0
     var visited = 0
     var elemIdx = 0
 
     while head < queue.count && visited < maxNodes {
-        let (node, depth) = queue[head]
+        let (node, depth, parentTitle, ancestorSensitive) = queue[head]
         head += 1
         visited += 1
 
@@ -1296,8 +1732,9 @@ private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeE
         let desc = axString(node, kAXDescriptionAttribute)
         let help = axString(node, kAXHelpAttribute)
         let identifier = axString(node, kAXIdentifierAttribute)
-        let value = axString(node, kAXValueAttribute)
-        let label = title ?? desc ?? help
+        let sensitive = ancestorSensitive || isSensitiveAxNode(rawRole: rawRole, identifier: identifier, title: title ?? desc)
+        let value = sensitive ? nil : axString(node, kAXValueAttribute)
+        let label = sensitive ? nil : (title ?? desc ?? help)
         let enabled = axBool(node, kAXEnabledAttribute)
         let focused = axBool(node, kAXFocusedAttribute)
         let bounds = axBounds(node)
@@ -1308,14 +1745,16 @@ private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeE
             actions = list
         }
         let hasPressAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick") || actions.contains("AXShowMenu")
-        let actionable = (enabled != false) && (actionableRoles.contains(role) || hasPressAction)
+        let actionable = (enabled != false) && !sensitive && (actionableRoles.contains(role) || hasPressAction)
 
-        if label != nil || value != nil || identifier != nil || actionable {
+        if label != nil || value != nil || identifier != nil || actionable || sensitive {
             entries.append(AxNodeEntry(
                 element: node,
                 id: "elem_\(elemIdx)",
                 role: role,
                 label: label,
+                parentTitle: sensitive ? nil : parentTitle,
+                sensitive: sensitive,
                 identifier: identifier,
                 value: value,
                 enabled: enabled,
@@ -1328,12 +1767,27 @@ private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeE
         }
 
         if depth < 14 {
+            var nextParent = parentTitle
+            if !sensitive {
+                if let t = title ?? desc, !t.isEmpty, t.count <= 48,
+                   (rawRole == "AXWindow" || rawRole == "AXSheet" || rawRole == "AXDialog" || rawRole == "AXToolbar" || rawRole == "AXGroup" || rawRole == "AXTabGroup" || rawRole == "AXPopover" || rawRole == "AXRow" || rawRole == "AXTable") {
+                    nextParent = t
+                } else if rawRole == "AXSheet" {
+                    nextParent = "Sheet"
+                } else if rawRole == "AXDialog" {
+                    nextParent = "Dialog"
+                } else if rawRole == "AXToolbar" {
+                    nextParent = "Toolbar"
+                } else if rawRole == "AXPopover" {
+                    nextParent = "Popover"
+                }
+            }
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement] {
                 for child in children {
                     if queue.count >= maxNodes * 2 { break }
-                    queue.append((child, depth + 1))
+                    queue.append((child, depth + 1, nextParent, sensitive))
                 }
             }
         }
@@ -1355,7 +1809,9 @@ private func matchAxTarget(_ entries: [AxNodeEntry], _ spec: AxTargetSpec, appNa
     let candidates = entries.filter { el in
         if let wantedRole = spec.role, !axRoleMatches(el.role, wantedRole) { return false }
         guard let q = qLower else { return true }
+        let qualified = (el.parentTitle != nil && el.label != nil) ? "\(el.parentTitle!) > \(el.label!)".lowercased() : nil
         return (el.label?.lowercased().contains(q) == true)
+            || (qualified?.contains(q) == true)
             || (el.value?.lowercased().contains(q) == true)
             || (el.identifier?.lowercased().contains(q) == true)
     }
@@ -1391,6 +1847,8 @@ private func axEntryDict(_ entry: AxNodeEntry) -> [String: Any] {
     ]
     if let idf = entry.identifier { item["identifier"] = idf }
     if let lbl = entry.label { item["label"] = lbl }
+    if let pt = entry.parentTitle { item["parentTitle"] = pt }
+    if entry.sensitive { item["sensitive"] = true }
     if let val = entry.value { item["value"] = val }
     if let en = entry.enabled { item["enabled"] = en }
     if let foc = entry.focused { item["focused"] = foc }
@@ -2109,6 +2567,7 @@ private func dispatchOp(_ op: String, _ params: [String: Any]) async throws -> A
     case "drag": return try handleDrag(params)
     case "scroll": return try handleScroll(params)
     case "pressKeys": return try handlePressKeys(params)
+    case "keyHold": return try handleKeyHold(params)
     case "typeText": return try handleTypeText(params)
     case "pasteText": return try handlePasteText(params)
     case "focusApp": return try handleFocusApp(params)
@@ -2144,6 +2603,17 @@ private func writeResponse(_ obj: [String: Any], fallbackId: Any? = nil) {
 @main
 struct OodaMacosHelper {
     static func main() {
+        // Release any held synthetic modifiers/buttons on clean exit or SIGTERM/SIGINT.
+        atexit { InputLedger.shared.releaseAll() }
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInteractive))
+        sigTerm.setEventHandler { InputLedger.shared.releaseAll(); _exit(0) }
+        sigTerm.resume()
+        let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInteractive))
+        sigInt.setEventHandler { InputLedger.shared.releaseAll(); _exit(0) }
+        sigInt.resume()
+
         // Initialize NSApplication in accessory/prohibited mode so NSWorkspace + NSPasteboard + RunLoop stay live.
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)

@@ -79,6 +79,8 @@ export function formatFrameHeader(frame: CaptureFrame, protectedAuth: boolean): 
     `bounds=(${b.x},${b.y} ${b.width}x${b.height})`,
     `composited=${Boolean(frame.composited)}`,
     ...(frame.source === "vnc" ? ["source=vnc"] : []),
+    ...(frame.roiCropped ? ["roiCropped=true"] : []),
+    ...(frame.unchanged ? [`unchanged=true${frame.stallCount ? `(stall=${frame.stallCount})` : ""}`] : []),
     `protectedAuth=${protectedAuth}]`,
   ].join(" | ");
 }
@@ -278,6 +280,14 @@ export async function captureAndRecord(
       region: opts.region,
       output,
       ...(opts.observedFrontmost !== undefined ? { observedFrontmost: opts.observedFrontmost } : {}),
+      ...(opts.dirtyRoi !== undefined ? { dirtyRoi: opts.dirtyRoi } : {}),
+      ...(opts.resetDiff !== undefined ? { resetDiff: opts.resetDiff } : {}),
+      ...(opts.roiMaxRatio !== undefined ? { roiMaxRatio: opts.roiMaxRatio } : {}),
+      ...(opts.som !== undefined ? { som: opts.som } : {}),
+      ...(opts.somApp !== undefined ? { somApp: opts.somApp } : {}),
+      ...(opts.somMaxBadges !== undefined ? { somMaxBadges: opts.somMaxBadges } : {}),
+      ...(opts.excludePids !== undefined ? { excludePids: opts.excludePids } : {}),
+      ...(opts.excludeApps !== undefined ? { excludeApps: opts.excludeApps } : {}),
       ...viaOpt(opts.via),
     }, signal);
   } catch (err) {
