@@ -375,6 +375,8 @@ export interface CustomProviderConfig {
   authHeader?: boolean;
   headers?: Record<string, string>;
   sessionHeader?: string | false;
+  /** Opt in to uploading current-turn MP4 attachments to this Astra Responses route. */
+  videoRead?: "server";
   models: CustomModelConfig[];
 }
 
