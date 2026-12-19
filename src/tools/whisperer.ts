@@ -5,6 +5,7 @@ import { directToolNames, isSharedAudience } from "../config.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import { pinnedToolNames } from "../runners/pi-history.ts";
 import type { CodemodeConfig, OodaConfig } from "../types.ts";
+import { rankToolsBm25 } from "./bm25.ts";
 import type { ToolRegistry } from "./registry.ts";
 
 export const TOOL_WHISPERER_WAKE_ID = "ooda-tool-whisperer";
@@ -131,8 +132,9 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         // Child-completion and reminder wakes carry their own instructions; no tool hints for them.
         if (ctx.internalWake) return null;
         if (settings.lanes && !settings.lanes.includes(ctx.lane)) return null;
+        const fallbackEnabled = settings.fallback === "bm25";
         const scorer = deps.getScorer();
-        if (!scorer) return null;
+        if (!scorer && !fallbackEnabled) return null;
         if (deps.getRunRunner(ctx.runId) !== "pi") return null;
         const codemode = deps.getRunCodemode(ctx.runId) ?? cfg.runtime.codemode;
         if (codemode.mode !== "only") return null;
@@ -164,7 +166,6 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         const alreadyEmitted = replayed ? committed.get(ctx.sessionId) : undefined;
         if (alreadyEmitted?.size && candidates.every((candidate) => alreadyEmitted.has(candidate.name))) return null;
 
-        const best = new Map<string, number>();
         const namedHidden = new Set<string>();
         const namedDomainDirect = new Set<string>();
         if (settings.namedToolFastPath !== false) {
@@ -186,42 +187,82 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
           || (namedDomainDirect.size > 0 && !EXTRA_HIDDEN_DOMAIN_CUES_RE.test(prompt))
         );
 
-        for (const name of namedHidden) {
-          if (deps.tools.runAllows(ctx.runId, name)) best.set(name, 1);
-        }
+        const allowedNamedHidden = [...namedHidden]
+          .filter((name) => deps.tools.runAllows(ctx.runId, name))
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-        if (!canShortCircuit) {
-          const input = { prompt, lane: ctx.lane, candidates };
-          const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal);
-          let scores: Awaited<ReturnType<ToolRelevanceScorer["score"]>> | undefined;
-          try {
-            scores = settings.timeoutMs > 0
-              ? await withTimeoutSignal(settings.timeoutMs, ctx.signal, () => new DOMException("Tool whisperer timed out", "TimeoutError"), run)
-              : await run(ctx.signal ?? new AbortController().signal);
-          } catch (err) {
-            // If explicitly named hidden tools already matched, keep them even if the remote scorer fails/times out.
-            if (!best.size) throw err;
+        let rankedNames: string[];
+        if (canShortCircuit) {
+          rankedNames = allowedNamedHidden;
+        } else {
+          let useBm25Fallback = !scorer;
+          const best = new Map<string, number>();
+          for (const name of allowedNamedHidden) best.set(name, 1);
+
+          if (scorer) {
+            const input = { prompt, lane: ctx.lane, candidates };
+            const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal);
+            let scores: Awaited<ReturnType<ToolRelevanceScorer["score"]>> | undefined;
+            try {
+              scores = settings.timeoutMs > 0
+                ? await withTimeoutSignal(settings.timeoutMs, ctx.signal, () => new DOMException("Tool whisperer timed out", "TimeoutError"), run)
+                : await run(ctx.signal ?? new AbortController().signal);
+            } catch (err) {
+              if (ctx.signal?.aborted) return null;
+              if (fallbackEnabled) {
+                useBm25Fallback = true;
+              } else if (!best.size) {
+                // If explicitly named hidden tools already matched, keep them even if the remote scorer fails/times out.
+                throw err;
+              }
+            }
+
+            if (!useBm25Fallback) {
+              for (const item of scores ?? []) {
+                if (!item || typeof item.name !== "string" || typeof item.score !== "number" || !Number.isFinite(item.score)) continue;
+                if (!hiddenByName.has(item.name) || item.score < settings.minScore) continue;
+                if (!deps.tools.runAllows(ctx.runId, item.name)) continue;
+                const prev = best.get(item.name);
+                if (prev === undefined || item.score > prev) best.set(item.name, item.score);
+              }
+            }
           }
 
-          for (const item of scores ?? []) {
-            if (!item || typeof item.name !== "string" || typeof item.score !== "number" || !Number.isFinite(item.score)) continue;
-            if (!hiddenByName.has(item.name) || item.score < settings.minScore) continue;
-            if (!deps.tools.runAllows(ctx.runId, item.name)) continue;
-            const prev = best.get(item.name);
-            if (prev === undefined || item.score > prev) best.set(item.name, item.score);
+          if (useBm25Fallback) {
+            const bm25MinScore = settings.bm25MinScore ?? 0;
+            const bm25TopK = settings.bm25FallbackTopK ?? 0;
+            const bm25Filtered = rankToolsBm25(prompt, candidates).filter(
+              (match) =>
+                match.score > 0
+                && match.score >= bm25MinScore
+                && hiddenByName.has(match.name)
+                && deps.tools.runAllows(ctx.runId, match.name),
+            );
+            const bm25Selected = bm25TopK > 0 ? bm25Filtered.slice(0, bm25TopK) : bm25Filtered;
+            const merged = [...allowedNamedHidden];
+            const seen = new Set(merged);
+            for (const match of bm25Selected) {
+              if (!seen.has(match.name)) {
+                seen.add(match.name);
+                merged.push(match.name);
+              }
+            }
+            rankedNames = merged;
+          } else {
+            rankedNames = [...best.entries()]
+              .sort(([aName, aScore], [bName, bScore]) => bScore - aScore || (aName < bName ? -1 : aName > bName ? 1 : 0))
+              .map(([name]) => name);
           }
         }
-        if (!best.size) return null;
+        if (!rankedNames.length) return null;
 
-        const ranked = [...best.entries()]
-          .sort(([aName, aScore], [bName, bScore]) => bScore - aScore || (aName < bName ? -1 : aName > bName ? 1 : 0));
-        const selected = settings.maxTools > 0 ? ranked.slice(0, settings.maxTools) : ranked;
-        const fresh = alreadyEmitted ? selected.filter(([name]) => !alreadyEmitted.has(name)) : selected;
+        const selected = settings.maxTools > 0 ? rankedNames.slice(0, settings.maxTools) : rankedNames;
+        const fresh = alreadyEmitted ? selected.filter((name) => !alreadyEmitted.has(name)) : selected;
         if (!fresh.length) return null;
 
-        if (replayed) pending.set(ctx.sessionId, { runId: ctx.runId, names: fresh.map(([name]) => name) });
+        if (replayed) pending.set(ctx.sessionId, { runId: ctx.runId, names: fresh });
         const declarations = renderDeclarations({
-          tools: fresh.map(([name]) => {
+          tools: fresh.map((name) => {
             const tool = hiddenByName.get(name)!;
             return {
               name: tool.name,

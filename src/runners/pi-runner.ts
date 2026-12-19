@@ -18,12 +18,12 @@ import { classifyRunnerFailure } from "../core/failover.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
-import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
+import type { CanonicalEventInput, PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import { createFacts, harnessFacts, observeTool } from "../subagents/harness-facts.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
-import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext, messageText,
-  mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseToolErrors, contentText, foreignToolContext, messageText,
+  mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
@@ -40,7 +40,6 @@ export const codemodePrompt = ({ extract, shield }: { extract: boolean; shield: 
   `Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields${extract ? ", top matches, or tools.extract/tools.decide outputs" : " or top matches"} rather than whole pages.`,
   shield && "Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk.",
   "Shell commands inside JS template literals interpret backslashes (\\n, \\(, \\d): use String.raw`...` to keep them literal (do not double-escape), or write multi-line scripts with write_file.",
-  "The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.",
 ].filter(Boolean).join(" ");
 
 const defaultReasoningThinkingLevelMap: ThinkingLevelMap = { xhigh: "xhigh", max: "max" };
@@ -548,8 +547,11 @@ export class PiRunner implements OodaRunner {
       }
       const situated = req.contextStrategy === "situated";
       const resume = !situated && !!req.nativeHandleId;
-      // Fresh frames reserve prior entry IDs without reading older image bytes.
-      const saved = this.db.loadPiSession(req.sessionId, resume ? "resume" : "fork-base");
+      // `fork-base` and `resume-full` reserve prior entry IDs without reading detached image bytes;
+      // default `resume` loads only the compaction tail (collisions are caught loudly in appendPiEntries).
+      // Shadow-notebook compaction numbers turns from the start of the active branch, so keep full-branch resume for it.
+      const resumeMode = this.cfg.runtime.compaction?.strategy === "shadow-notebook" ? "resume-full" : "resume";
+      const saved = this.db.loadPiSession(req.sessionId, resume ? resumeMode : "fork-base");
       if (resume && !saved?.activeLeafId) {
         throw Object.assign(new Error(`Missing Pi native session: ${req.nativeHandleId}`), { code: "MISSING_NATIVE_HANDLE" });
       }
@@ -626,6 +628,18 @@ export class PiRunner implements OodaRunner {
       const persistWakeContext = !!context && !situated && replayWakeContext;
       const maxToolErrorChars = settings.maxToolErrorChars;
       let assistantEntryId: string | undefined;
+      const header = sessionManager.getHeader();
+      const nestedJournalEvents: CanonicalEventInput[] = [];
+      const journal = (delta: Pick<PiSessionDelta, "header" | "entries" | "events">, replaced?: string[]): boolean => {
+        try {
+          this.db.journalPiStep(req, generation, delta, replaced);
+          return true;
+        } catch (cause) {
+          failPersistence(cause);
+          session?.agent.abort();
+          return false;
+        }
+      };
       // Bumped per session attempt, so a disposed session's late stream events cannot re-arm the
       // watchdog of the attempt that replaced it.
       let epoch = 0;
@@ -800,10 +814,52 @@ export class PiRunner implements OodaRunner {
               }
               const wait = parentToolCallId === undefined && tool.name === "subagents" && args.action === "wait";
               beforeTool(wait, tool.readOnly === true);
-              const output = await this.tools.execute(tool.name, args, {
-                ...callContext(toolCallId, toolSignal),
-                ...(parentToolCallId !== undefined && { parentToolCallId, isCodemodeNested: true }),
-              });
+              const journalNestedMode = codemode.journalNested ?? "mutating";
+              const journalNested = parentToolCallId !== undefined && (
+                journalNestedMode === "all" || (journalNestedMode === "mutating" && tool.readOnly !== true)
+              );
+              const nestedKeyPrefix = journalNested
+                ? `pi:${req.runId}:${assistantEntryId ?? "turn"}:nested` : undefined;
+              if (journalNested && persistence.state.kind === "uncommitted") {
+                const callEvent = piNestedToolCallEvent(
+                  toolCallId, parentToolCallId, tool.name, args, req,
+                  `${nestedKeyPrefix}:call:${parentToolCallId}:${toolCallId}`,
+                  this.cfg.storage,
+                );
+                // Durable events-only receipt: never add nested calls to pi_entries so the cached prefix stays identical.
+                if (journal({ header, entries: [], events: [callEvent] })) nestedJournalEvents.push(callEvent);
+                throwIfPersistenceFailed();
+              }
+              let output: ToolExecutionResult;
+              try {
+                output = await this.tools.execute(tool.name, args, {
+                  ...callContext(toolCallId, toolSignal),
+                  ...(parentToolCallId !== undefined && { parentToolCallId, isCodemodeNested: true }),
+                });
+              } catch (err) {
+                const cancelled = signal.aborted || Boolean(toolSignal?.aborted);
+                if (journalNested && persistence.state.kind === "uncommitted" && !cancelled) {
+                  const text = collapseErrorText(errorMessage(err), maxToolErrorChars);
+                  const resultEvent = piToolResultEvent({
+                    role: "toolResult", toolCallId, toolName: tool.name, isError: true, timestamp: Date.now(),
+                    content: [{ type: "text", text }],
+                  }, req, `${nestedKeyPrefix}:result:${parentToolCallId}:${toolCallId}`, this.cfg.storage, parentToolCallId);
+                  if (journal({ header, entries: [], events: [resultEvent] })) nestedJournalEvents.push(resultEvent);
+                }
+                throw err;
+              }
+              // Leave an abort-interrupted error (turn abort or codemode deadline) without a receipt so recovery reports "outcome unknown".
+              const cancelled = signal.aborted || Boolean(toolSignal?.aborted);
+              if (journalNested && persistence.state.kind === "uncommitted" && !(output.isError && cancelled)) {
+                const bounded = output.isError ? boundedErrorResult(output.content, output.details, maxToolErrorChars) : undefined;
+                const resultEvent = piToolResultEvent({
+                  role: "toolResult", toolCallId, toolName: tool.name, isError: !!output.isError, timestamp: Date.now(),
+                  content: bounded?.content ?? output.content,
+                  details: bounded?.details === undefined ? output.details : bounded.details,
+                }, req, `${nestedKeyPrefix}:result:${parentToolCallId}:${toolCallId}`, this.cfg.storage, parentToolCallId);
+                if (journal({ header, entries: [], events: [resultEvent] })) nestedJournalEvents.push(resultEvent);
+                throwIfPersistenceFailed();
+              }
               if (output.isError && output.structuredContent === undefined) {
                 // A failed action may still return a recovery screenshot; the model needs to see it.
                 if (output.content.some((part) => part.type === "image")) {
@@ -860,7 +916,6 @@ export class PiRunner implements OodaRunner {
       let terminalText = "";
       let providerError: string | undefined;
       let providerAborted = false;
-      const header = sessionManager.getHeader();
       let journaledThrough = persistedCount;
       if (!situated) turn.forkPoint = (toolCallId) => {
         if (signal.aborted || persistence.state.kind === "failed" ||
@@ -891,16 +946,6 @@ export class PiRunner implements OodaRunner {
         const restored = withOriginalImages(clean, originals);
         return (clean.id === promptEntryId && req.internalWake) || wakeEntryIds.has(clean.id)
           ? { ...restored, oodaInternalWake: true } : restored;
-      };
-      const journal = (delta: Pick<PiSessionDelta, "header" | "entries" | "events">, replaced?: string[]): boolean => {
-        try {
-          this.db.journalPiStep(req, generation, delta, replaced);
-          return true;
-        } catch (cause) {
-          failPersistence(cause);
-          session?.agent.abort();
-          return false;
-        }
       };
       const flushJournal = (holdTerminal = true) => {
         if (persistence.state.kind !== "uncommitted" || sessionManager.getEntryCount() === journaledThrough) return;
@@ -1290,7 +1335,10 @@ export class PiRunner implements OodaRunner {
             messages: childHistory.messagesFromSeq, tools: toolLimit ? recoveredTools[0]?.seq : undefined,
           } }),
           activeLeafId: sessionManager.getLeafId(),
-          events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys, this.cfg.storage)),
+          events: [
+            ...turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys, this.cfg.storage)),
+            ...nestedJournalEvents,
+          ],
         };
         const finishTurn = (outcome: RunnerTurnResult) => this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);
         const commit = () => finishTurn(providerError ? { ...final, aborted: true } : final);

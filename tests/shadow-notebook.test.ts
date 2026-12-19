@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type FileEntry, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ShadowNotebookManager, type NotebookSession } from "../src/runners/shadow-notebook.ts";
 import { StateDb } from "../src/store/db.ts";
 
@@ -190,4 +190,40 @@ test("per-request timeout unwedges stalled scribe calls and length-stopped text 
   const res = await compact(branch(1));
   assert.equal(calls, 2);
   assert.match(res!.compaction.summary, /partial but usable/);
+});
+
+test("shadow-notebook survives resume-full after compaction without wiping entries or digest", async t => {
+  const { session, manager, compact, db, calls } = fixture(t);
+  session.compaction!.shadowNotebook = { rollupThresholdTokens: 1, keepRecentTurns: 1 };
+  const sm = SessionManager.inMemory("/tmp/ws", { id: session.sessionId });
+  const u1 = sm.appendMessage({ role: "user", content: "objective", timestamp: 1 });
+  const a1 = sm.appendMessage(assistant("step 1"));
+  const a2 = sm.appendMessage(assistant("step 2"));
+  const a3 = sm.appendMessage(assistant("step 3"));
+  const keep = sm.appendMessage({ role: "user", content: "keep", timestamp: 2 });
+  const beforeCompact = sm.getBranch(keep);
+  const summary1 = await compact(beforeCompact, keep);
+  assert.ok(summary1);
+  const callsAfterFirst = calls.length;
+  const compId = sm.appendCompaction(summary1.compaction.summary, keep, 12000);
+  const a4 = sm.appendMessage(assistant("step 4"));
+  db.finishTurn(
+    { agentId: "main", sessionId: session.sessionId, conversationId: db.getSessionById(session.sessionId)!.conversationId, sessionKey: "test",
+      runId: "r1", lane: "user", principal: { medium: "api", chatType: "internal" }, prompt: "objective", systemPrompt: "", wakeContextBlocks: [],
+      contextStrategy: "append" },
+    { runId: "r1", sessionId: session.sessionId, text: "step 4", model: "fixture", runner: "pi", durationMs: 0, nativeHandleId: session.sessionId },
+    { header: sm.getHeader(), entries: sm.getEntries(), activeLeafId: a4 },
+  );
+  assert.ok(u1 && a1 && a2 && a3 && compId);
+
+  // resume-full preserves all turns before compaction so notebook numbering matches and digest is never wiped.
+  const saved = db.loadPiSession(session.sessionId, "resume-full")!;
+  const resumed = SessionManager.inMemory("/tmp/ws", { id: session.sessionId }, [saved.header, ...saved.entries] as FileEntry[]);
+  resumed.branch(saved.activeLeafId!);
+  manager.schedule(session, resumed.getBranch(), 12000);
+  await tick();
+  const summary2 = await compact(resumed.getBranch(), a4);
+  assert.ok(summary2);
+  assert.ok(calls.length <= callsAfterFirst + 2, "must not re-scribe earlier turns from turn 1 after compacted resume");
+  assert.match(summary2.compaction.summary, /digest/);
 });

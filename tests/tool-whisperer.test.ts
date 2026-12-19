@@ -10,6 +10,7 @@ import {
 } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { Bm25Ranker, rankToolsBm25, tokenize } from "../src/tools/bm25.ts";
 import type { OodaConfig } from "../src/types.ts";
 
 const PLUGIN_ID = "whisperer-fixture";
@@ -335,13 +336,22 @@ test("runtime.toolWhisperer config defaults and validation", () => {
   const { config } = loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { minScore: 0.65, maxTools: 5 } } }) });
   assert.deepEqual(config.runtime.toolWhisperer, {
     enabled: true, minScore: 0.65, maxTools: 5, timeoutMs: 3000, maxDescriptionChars: 200,
+    fallback: "off", bm25FallbackTopK: 5, bm25MinScore: 0,
   });
-  const { config: disabledFastPath } = loadConfig(undefined, {
-    authored: JSON.stringify({ runtime: { toolWhisperer: { namedToolFastPath: false } } }),
+  const { config: bm25Cfg } = loadConfig(undefined, {
+    authored: JSON.stringify({
+      runtime: { toolWhisperer: { namedToolFastPath: false, fallback: "bm25", bm25FallbackTopK: 4, bm25MinScore: 1.25 } },
+    }),
   });
-  assert.equal(disabledFastPath.runtime.toolWhisperer.namedToolFastPath, false);
+  assert.equal(bm25Cfg.runtime.toolWhisperer.namedToolFastPath, false);
+  assert.equal(bm25Cfg.runtime.toolWhisperer.fallback, "bm25");
+  assert.equal(bm25Cfg.runtime.toolWhisperer.bm25FallbackTopK, 4);
+  assert.equal(bm25Cfg.runtime.toolWhisperer.bm25MinScore, 1.25);
   assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { minScore: 1.5 } } }) }), /runtime/);
   assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { maxTools: -1 } } }) }), /runtime/);
+  assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { fallback: "fuzzy" } } }) }), /runtime/);
+  assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { bm25FallbackTopK: -1 } } }) }), /runtime/);
+  assert.throws(() => loadConfig(undefined, { authored: JSON.stringify({ runtime: { toolWhisperer: { bm25MinScore: -0.1 } } }) }), /runtime/);
 });
 
 test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/hidden tools unless another domain is hinted", async (t) => {
@@ -449,4 +459,222 @@ test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/h
     policyName: "scoped",
   });
   assert.equal(scorerCalls, 5);
+});
+
+test("tool whisperer BM25 fallback triggers on scorer error/timeout, stays off by default, and never overrides clean d1 rejection", async (t) => {
+  const wireRequests: WireRequest[] = [];
+  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  let scorerImpl: ToolRelevanceScorer["score"] = async () => [];
+
+  const { daemon, cfg } = await createDaemonFixture(
+    t,
+    (c) => {
+      Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+      c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"] };
+      c.runtime.toolWhisperer = {
+        enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 0, maxDescriptionChars: 200,
+        fallback: "off", bm25FallbackTopK: 0, bm25MinScore: 0,
+      };
+      c.toolPolicies = { scoped: { allow: ["read_file", "stripe_invoices", "slack_search", "calendar_events"] } };
+      c.toolAccess = [];
+      c.api.policyName = "scoped";
+    },
+    (api) => {
+      api.registerTool(makeTool("stripe_invoices", "List and inspect Stripe invoices and billing charges."));
+      api.registerTool(makeTool("slack_search", "Search Slack channel messages and threads."));
+      api.registerTool(makeTool("calendar_events", "List upcoming Google Calendar meetings and invites."));
+      api.registerToolScorer?.({
+        id: "flaky-scorer",
+        score: (input, ctx) => scorerImpl(input, ctx),
+      });
+    },
+  );
+
+  const run = (sessionKey: string, prompt: string) =>
+    daemon.engine.runTurn({ sessionKey, lane: "api", prompt, principal: owner, policyName: "scoped" });
+  const lastRelevantBlock = () => wireTexts(wireRequests.at(-1)!).find((text) => text.includes("<relevant_tools>")) ?? "";
+
+  // 1. Default fallback="off": scorer error emits nothing.
+  scorerImpl = async () => { throw new Error("upstream 503"); };
+  await run("api:bm25-off-err", "Find unpaid Stripe invoices");
+  assert.equal(lastRelevantBlock(), "");
+
+  // 2. fallback="bm25": scorer error falls back to BM25 and emits relevant tool only.
+  cfg.runtime.toolWhisperer.fallback = "bm25";
+  await run("api:bm25-on-err", "Find unpaid Stripe invoices");
+  const errBlock = lastRelevantBlock();
+  assert.match(errBlock, /stripe_invoices/);
+  assert.doesNotMatch(errBlock, /calendar_events/);
+
+  // 3. fallback="bm25": scorer timeout aborts scorer and falls back to BM25.
+  cfg.runtime.toolWhisperer.timeoutMs = 30;
+  let slowSignal: AbortSignal | undefined;
+  scorerImpl = async (_input, { signal }) => {
+    slowSignal = signal;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return [];
+  };
+  await run("api:bm25-on-timeout", "Search Slack channel threads from Bob");
+  const timeoutBlock = lastRelevantBlock();
+  assert.equal(slowSignal?.aborted, true);
+  assert.match(timeoutBlock, /slack_search/);
+  assert.doesNotMatch(timeoutBlock, /stripe_invoices/);
+  cfg.runtime.toolWhisperer.timeoutMs = 0;
+
+  // 4. fallback="bm25": clean d1 rejection (all-zero / below minScore) MUST NOT be overridden by BM25.
+  scorerImpl = async ({ candidates }) => candidates.map((c) => ({ name: c.name, score: 0.1 }));
+  await run("api:bm25-clean-reject", "Find unpaid Stripe invoices and search Slack");
+  assert.equal(lastRelevantBlock(), "");
+
+  scorerImpl = async () => [];
+  await run("api:bm25-clean-empty", "hey how are you doing today");
+  assert.equal(lastRelevantBlock(), "");
+
+  // 5. Explicitly named hidden tool keeps top priority ahead of BM25 matches when scorer fails.
+  scorerImpl = async () => { throw new Error("scorer down"); };
+  await run("api:bm25-named-priority", "Use calendar_events and also check Stripe invoices billing");
+  const mergedBlock = lastRelevantBlock();
+  assert.ok(mergedBlock.includes("calendar_events") && mergedBlock.includes("stripe_invoices"));
+  assert.ok(mergedBlock.indexOf("calendar_events") < mergedBlock.indexOf("stripe_invoices"), "named hidden tool stays first");
+});
+
+test("tool whisperer runs BM25 fallback with no scorer registered and enforces topK, minScore, runAllows, and alreadyEmitted", async (t) => {
+  const wireRequests: WireRequest[] = [];
+  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+
+  const { daemon, cfg } = await createDaemonFixture(
+    t,
+    (c) => {
+      Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+      c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"] };
+      c.runtime.toolWhisperer = {
+        enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 0, maxDescriptionChars: 200,
+        fallback: "off", bm25FallbackTopK: 0, bm25MinScore: 0,
+      };
+      c.toolPolicies = {
+        scoped: { allow: ["read_file", "stripe_invoices", "stripe_customers", "billing_notes", "slack_search"] },
+      };
+      c.toolAccess = [];
+      c.api.policyName = "scoped";
+    },
+    (api) => {
+      // Intentionally register NO tool scorer.
+      api.registerTool(makeTool("stripe_invoices", "Fetch unpaid Stripe invoices and billing statements."));
+      api.registerTool(makeTool("stripe_customers", "Look up Stripe customer accounts and billing profiles."));
+      api.registerTool(makeTool("billing_notes", "Read internal billing notes mentioning Stripe."));
+      api.registerTool(makeTool("slack_search", "Search Slack channel messages."));
+      api.registerTool(makeTool("admin_stripe_audit", "Restricted admin audit of Stripe invoices."));
+    },
+  );
+
+  const run = (sessionKey: string, prompt: string) =>
+    daemon.engine.runTurn({ sessionKey, lane: "api", prompt, principal: owner, policyName: "scoped" });
+  const relevantBlocks = () => wireTexts(wireRequests.at(-1)!).filter((text) => text.includes("<relevant_tools>"));
+
+  // 1. No scorer + fallback="off" -> silent null.
+  await run("api:no-scorer-off", "Check unpaid Stripe invoices");
+  assert.equal(relevantBlocks().length, 0);
+
+  // 2. No scorer + fallback="bm25" -> ranks allowed matches, excludes unauthorized admin_stripe_audit.
+  cfg.runtime.toolWhisperer.fallback = "bm25";
+  await run("api:no-scorer-all", "Check unpaid Stripe invoices billing");
+  const allBlock = relevantBlocks()[0] ?? "";
+  assert.match(allBlock, /stripe_invoices/);
+  assert.match(allBlock, /stripe_customers/);
+  assert.ok(allBlock.indexOf("stripe_invoices") < allBlock.indexOf("stripe_customers"));
+  assert.doesNotMatch(allBlock, /admin_stripe_audit/, "unauthorized tool excluded by runAllows");
+
+  // 3. bm25FallbackTopK caps BM25 candidates independently when maxTools=0.
+  cfg.runtime.toolWhisperer.bm25FallbackTopK = 1;
+  await run("api:no-scorer-topk", "Check unpaid Stripe invoices billing");
+  const topKBlock = relevantBlocks()[0] ?? "";
+  assert.match(topKBlock, /stripe_invoices/);
+  assert.doesNotMatch(topKBlock, /stripe_customers/);
+  assert.doesNotMatch(topKBlock, /billing_notes/);
+
+  // 4. bm25MinScore filters out matches below threshold.
+  cfg.runtime.toolWhisperer.bm25FallbackTopK = 0;
+  cfg.runtime.toolWhisperer.bm25MinScore = 50;
+  await run("api:no-scorer-minscore", "Check unpaid Stripe invoices billing");
+  assert.equal(relevantBlocks().length, 0);
+  cfg.runtime.toolWhisperer.bm25MinScore = 0;
+
+  // 5. alreadyEmitted dedupes across turns on the same replayed session.
+  cfg.runtime.toolWhisperer.bm25FallbackTopK = 1;
+  await run("api:no-scorer-dedupe", "Check unpaid Stripe invoices");
+  assert.equal(relevantBlocks().length, 1);
+  assert.match(relevantBlocks()[0]!, /stripe_invoices/);
+
+  await run("api:no-scorer-dedupe", "Check another Stripe invoice");
+  assert.equal(relevantBlocks().length, 1, "already-emitted tool is not re-emitted");
+
+  await run("api:no-scorer-dedupe", "Now search Slack channel messages");
+  const dedupeBlocks = relevantBlocks();
+  assert.equal(dedupeBlocks.length, 2);
+  assert.match(dedupeBlocks[1]!, /slack_search/);
+  assert.doesNotMatch(dedupeBlocks[1]!, /stripe_invoices/);
+});
+
+test("multi-field BM25 ranker tokenizes identifiers, weights name and namespace over description, and tie-breaks deterministically", () => {
+  // Tokenization across camelCase, PascalCase/acronyms, snake_case, kebab-case, and plural stemming.
+  assert.deepEqual(tokenize("getStripeInvoices HTMLParser2 dev-tools"), ["get", "stripe", "invoice", "html", "parser2", "dev", "tool"]);
+  assert.deepEqual(tokenize("the and of"), []);
+  assert.deepEqual(rankToolsBm25("the and of", [{ name: "stripe_invoices", description: "Stripe invoices" }]), []);
+
+  // Exact compound tool name in a multi-word prompt beats higher description overlap.
+  const exactRanked = rankToolsBm25("run stripe_invoices for Acme billing", [
+    { name: "acme_helper", namespace: "misc", description: "Find unpaid Stripe invoices for Acme billing records" },
+    { name: "stripe_invoices", namespace: "stripe", description: "List records" },
+  ]);
+  assert.equal(exactRanked[0]?.name, "stripe_invoices");
+  assert.equal(exactRanked[0]?.exact, true);
+
+  // Distinct query term coverage beats single-term name match for multi-word queries.
+  const coverageRanked = rankToolsBm25("screenshot window", [
+    { name: "window", namespace: "macos", description: "Focus a desktop window" },
+    { name: "capture_screen", namespace: "macos", description: "Take a screenshot of a window" },
+  ]);
+  assert.equal(coverageRanked[0]?.name, "capture_screen");
+  assert.equal(coverageRanked[0]?.covered, 2);
+
+  // Namespace match beats weak description-only overlap.
+  const nsRanked = rankToolsBm25("github", [
+    { name: "misc_notes", namespace: "notes", description: "Store personal project notes and occasional github links for reference" },
+    { name: "create_issue", namespace: "mcp:github", description: "Create a new issue in a repository" },
+  ]);
+  assert.equal(nsRanked[0]?.name, "create_issue");
+
+  // Exact name match beats namespace-only match and description overlap.
+  const nameVsNs = new Bm25Ranker().rank("github issues", [
+    { name: "repo_helper", namespace: "github", description: "General helper for issues and pull requests" },
+    { name: "github_issues", namespace: "github", description: "Manage tracker items" },
+    { name: "plain_notes", namespace: "notes", description: "Notes about github issues" },
+  ]);
+  assert.equal(nameVsNs[0]?.name, "github_issues");
+
+  // Deterministic tie-breaking ascending by tool name regardless of input order.
+  const docsA = [
+    { name: "zeta_sync", namespace: "sync", description: "Synchronize remote records" },
+    { name: "alpha_sync", namespace: "sync", description: "Synchronize remote records" },
+    { name: "mid_sync", namespace: "sync", description: "Synchronize remote records" },
+  ];
+  const docsB = [...docsA].reverse();
+  const tiedA = rankToolsBm25("synchronize remote records", docsA).map((m) => m.name);
+  const tiedB = rankToolsBm25("synchronize remote records", docsB).map((m) => m.name);
+  assert.deepEqual(tiedA, ["alpha_sync", "mid_sync", "zeta_sync"]);
+  assert.deepEqual(tiedB, tiedA);
+
+  // Limit handling: 0 = unlimited, positive slices deterministically.
+  assert.equal(rankToolsBm25("synchronize remote records", docsA, 0).length, 3);
+  assert.deepEqual(rankToolsBm25("synchronize remote records", docsA, 2).map((m) => m.name), ["alpha_sync", "mid_sync"]);
+
+  // Adding unrelated query terms must not inflate a matched tool's full-name bonus score.
+  const shortScore = rankToolsBm25("stripe invoices", [{ name: "stripe_invoices", description: "Fetch invoices" }])[0]!.score;
+  const paddedScore = rankToolsBm25(
+    "stripe invoices xylophone quasar nebula zeppelin permafrost",
+    [{ name: "stripe_invoices", description: "Fetch invoices" }],
+  )[0]!.score;
+  assert.equal(paddedScore, shortScore);
 });

@@ -8,14 +8,14 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
-import { SessionManager, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type FileEntry, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
 import type { IngestMessageInput, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { PidLockBusyError } from "../src/core/pid-lock.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
 import { openOodaTranscriptReader } from "../src/store/public-transcript-reader.ts";
-import { schema } from "../src/store/schema.ts";
+import { piEntryBlobColumns, piEntryBlobsAdditiveSchema, schema } from "../src/store/schema.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
 import { createEventTools } from "../src/tools/event-tools.ts";
 
@@ -967,4 +967,335 @@ test("an existing globally unique session key can be reused after archiving with
   assert.equal(reader.readActiveBranch("legacy-session")?.events[0].payload.text, "keep me");
   assert.equal(db.getBackendHandle("legacy-session", "pi"), null);
   assert.deepEqual(db.listPendingIngress("example-chat").map(({ eventId }) => eventId), [newer.eventId]);
+});
+
+function projectSavedPi(dir: string, sessionId: string, saved: NonNullable<ReturnType<StateDb["loadPiSession"]>>) {
+  const sm = SessionManager.inMemory(dir, { id: sessionId }, [saved.header, ...saved.entries] as FileEntry[]);
+  assert.ok(saved.activeLeafId);
+  sm.branch(saved.activeLeafId);
+  return sm.buildSessionProjection();
+}
+
+test("tail-only Pi resume matches full audit projection across multi-compaction, pre-compaction settings, blobs, and detached branches", (t) => {
+  const { db, dir } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const req: TurnCommitRequest = {
+    sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
+    agentId: "test-agent", runId: "tail-resume", lane: "user", contextStrategy: "append",
+    systemPrompt: "", wakeContextBlocks: [],
+  };
+  const sm = SessionManager.inMemory(dir, { id: sessionId });
+  const ts = 1_700_000_000_000;
+  const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const assistantMsg = (text: string, provider: string, model: string, at: number) => ({
+    role: "assistant" as const, api: "anthropic-messages" as const, provider, model, timestamp: at,
+    stopReason: "stop" as const, usage, content: [{ type: "text" as const, text }],
+  });
+
+  // Early settings + turns before first compaction
+  const earlyModel = sm.appendModelChange("anthropic", "claude-opus-5-5");
+  sm.appendThinkingLevelChange("high");
+  const earlyUser = sm.appendMessage({ role: "user", content: "Old turn 1", timestamp: ts });
+  sm.appendMessage(assistantMsg("Old reply 1", "anthropic", "claude-opus-5-5", ts + 10));
+  const kept1 = sm.appendMessage({ role: "user", content: "Old turn 2", timestamp: ts + 20 });
+  sm.appendMessage(assistantMsg("Old reply 2", "anthropic", "claude-opus-5-5", ts + 30));
+
+  // Detached branch with conflicting settings that must never leak into active resume
+  const activeBeforeBranch = sm.getLeafId()!;
+  sm.branch(earlyUser);
+  sm.appendThinkingLevelChange("low");
+  sm.appendModelChange("openai", "gpt-abandoned");
+  sm.appendMessage({ role: "user", content: "Abandoned branch message", timestamp: ts + 35 });
+  sm.branch(activeBeforeBranch);
+
+  // First compaction + updated settings before second compaction
+  sm.appendCompaction("First summary", kept1, 10_000);
+  sm.appendThinkingLevelChange("medium");
+  sm.appendModelChange("anthropic", "claude-sonnet-5");
+  const oldAfterC1 = sm.appendMessage({ role: "user", content: "Mid turn", timestamp: ts + 40 });
+  const kept2 = sm.appendMessage({ role: "user", content: "Kept prompt before second compaction", timestamp: ts + 50 });
+
+  // Second compaction with a large (>1 KB) summary so it exercises blob-backed compaction detection.
+  // No assistant message or model/thinking change occurs after kept2, forcing pre-tail setting preservation.
+  const largeSummary = "Second compaction summary: " + "verified subsystem invariants; ".repeat(60);
+  sm.appendCompaction(largeSummary, kept2, 50_000);
+  const leaf = sm.appendMessage({ role: "user", content: "Post-compaction follow-up", timestamp: ts + 60 });
+
+  db.finishTurn(req, {
+    runId: req.runId, sessionId, text: "", model: "claude-sonnet-5", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
+  }, { header: sm.getHeader(), entries: sm.getEntries(), activeLeafId: leaf });
+
+  const audit = db.loadPiSession(sessionId, "audit")!;
+  const resumed = db.loadPiSession(sessionId, "resume")!;
+  const auditProj = projectSavedPi(dir, sessionId, audit);
+  const resumeProj = projectSavedPi(dir, sessionId, resumed);
+
+  assert.deepEqual(resumeProj.messages, auditProj.messages);
+  assert.deepEqual(resumeProj.model, { provider: "anthropic", modelId: "claude-sonnet-5" });
+  assert.deepEqual(resumeProj.model, auditProj.model);
+  assert.equal(resumeProj.thinkingLevel, "medium");
+  assert.equal(resumeProj.thinkingLevel, auditProj.thinkingLevel);
+  assert.deepEqual(
+    resumeProj.entries.map(({ sourceEntry, messages }) => ({ id: sourceEntry.id, messages })),
+    auditProj.entries.map(({ sourceEntry, messages }) => ({ id: sourceEntry.id, messages })),
+  );
+
+  // Resume loaded only the tail + preserved pre-tail setting entries, never pre-compaction turns or detached branches.
+  const resumedIds = new Set((resumed.entries as Array<{ id: string }>).map((e) => e.id));
+  assert.ok(resumed.entries.length < audit.entries.length);
+  assert.equal(resumedIds.has(earlyModel), false);
+  assert.equal(resumedIds.has(earlyUser), false);
+  assert.equal(resumedIds.has(oldAfterC1), false);
+  assert.equal(resumedIds.has(kept2), true);
+  assert.equal(resumedIds.has(leaf), true);
+
+  // Sub-case 2: model provenance comes solely from an earlier assistant message, and compaction keeps nothing before itself.
+  const s2 = db.commitIngress({ ...ingress, eventKey: "msg-assistant-model", sessionKey: "chat-assistant-model" });
+  const sm2 = SessionManager.inMemory(dir, { id: s2.sessionId });
+  sm2.appendMessage({ role: "user", content: "Initial ask", timestamp: ts });
+  sm2.appendMessage(assistantMsg("Initial answer", "google", "gemini-4", ts + 10));
+  sm2.appendCompaction("Compact everything before this point", undefined as unknown as string, 20_000);
+  const leaf2 = sm2.appendMessage({ role: "user", content: "Next ask", timestamp: ts + 20 });
+  db.finishTurn({
+    ...req, sessionId: s2.sessionId, conversationId: s2.conversationId, sessionKey: "chat-assistant-model", runId: "r2",
+  }, {
+    runId: "r2", sessionId: s2.sessionId, text: "", model: "gemini-4", runner: "pi", durationMs: 0, nativeHandleId: s2.sessionId,
+  }, { header: sm2.getHeader(), entries: sm2.getEntries(), activeLeafId: leaf2 });
+  const audit2 = projectSavedPi(dir, s2.sessionId, db.loadPiSession(s2.sessionId, "audit")!);
+  const resume2 = projectSavedPi(dir, s2.sessionId, db.loadPiSession(s2.sessionId, "resume")!);
+  assert.deepEqual(resume2.messages, audit2.messages);
+  assert.deepEqual(resume2.model, { provider: "google", modelId: "gemini-4" });
+  assert.deepEqual(resume2.model, audit2.model);
+  assert.equal(resume2.thinkingLevel, audit2.thinkingLevel);
+
+  // Sub-case 3: compaction with a dangling firstKeptEntryId matches audit's buildContextEntries fallback.
+  const s3 = db.commitIngress({ ...ingress, eventKey: "msg-dangling-kept", sessionKey: "chat-dangling-kept" });
+  const sm3 = SessionManager.inMemory(dir, { id: s3.sessionId });
+  sm3.appendThinkingLevelChange("high");
+  sm3.appendMessage({ role: "user", content: "Before dangling compaction", timestamp: ts });
+  sm3.appendCompaction("Summary with missing anchor", "nonexistent-entry-id", 15_000);
+  const leaf3 = sm3.appendMessage({ role: "user", content: "After dangling compaction", timestamp: ts + 30 });
+  db.finishTurn({
+    ...req, sessionId: s3.sessionId, conversationId: s3.conversationId, sessionKey: "chat-dangling-kept", runId: "r3",
+  }, {
+    runId: "r3", sessionId: s3.sessionId, text: "", model: "fixture", runner: "pi", durationMs: 0, nativeHandleId: s3.sessionId,
+  }, { header: sm3.getHeader(), entries: sm3.getEntries(), activeLeafId: leaf3 });
+  const audit3 = projectSavedPi(dir, s3.sessionId, db.loadPiSession(s3.sessionId, "audit")!);
+  const resume3 = projectSavedPi(dir, s3.sessionId, db.loadPiSession(s3.sessionId, "resume")!);
+  assert.deepEqual(resume3.messages, audit3.messages);
+  assert.deepEqual(resume3.model, audit3.model);
+  assert.equal(resume3.thinkingLevel, "high");
+  assert.equal(resume3.thinkingLevel, audit3.thinkingLevel);
+});
+
+test("legacy v1 DB without pi_entries parent_entry_id/entry_type migrates additively at schema v1 and backfills inline and blob rows", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-legacy-pi-index-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "ooda.db");
+
+  const sessionId = "legacy-pi-session";
+  const header = { type: "session", version: 3, id: sessionId, timestamp: "2026-12-01T00:00:00.000Z", cwd: dir };
+  const e1 = { type: "thinking_level_change", id: "e1", parentId: null, timestamp: "2026-12-01T00:00:01.000Z", thinkingLevel: "high" };
+  const e2 = { type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-01T00:00:02.000Z", message: { role: "user", content: "Old msg", timestamp: 1 } };
+  const e3 = { type: "message", id: "e3", parentId: "e2", timestamp: "2026-12-01T00:00:03.000Z", message: { role: "user", content: "Kept msg", timestamp: 2 } };
+  const compactionBody = { type: "compaction", summary: "Blob summary " + "x".repeat(1200), firstKeptEntryId: "e3", tokensBefore: 5000 };
+  const compactionStub = { type: "custom", id: "e4", parentId: "e3", timestamp: "2026-12-01T00:00:04.000Z", customType: "ooda-pi-blob" };
+  const e5 = { type: "message", id: "e5", parentId: "e4", timestamp: "2026-12-01T00:00:05.000Z", message: { role: "user", content: "Tail msg", timestamp: 3 } };
+
+  const legacy = new DatabaseSync(dbPath);
+  try {
+    legacy.exec(`${schema} ${piEntryBlobsAdditiveSchema}`);
+    for (const [col, type] of piEntryBlobColumns.pi_entries) legacy.exec(`ALTER TABLE pi_entries ADD COLUMN ${col} ${type}`);
+    legacy.exec("PRAGMA user_version = 1");
+    legacy.exec(`
+      INSERT INTO conversations (conversation_id, medium, chat_type, created_at, updated_at)
+        VALUES ('conv-1', 'cli', 'direct', 1, 1);
+      INSERT INTO sessions (session_id, session_key, conversation_id, lane, created_at, updated_at)
+        VALUES ('${sessionId}', 'legacy:pi', 'conv-1', 'user', 1, 1);
+    `);
+    legacy.prepare("INSERT INTO pi_entry_blobs (sha256, body_json) VALUES (?, ?)").run("blob-sha", JSON.stringify(compactionBody));
+    const ins = legacy.prepare("INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json, blob_hash) VALUES (?, ?, ?, ?, ?)");
+    ins.run(sessionId, 1, "e1", JSON.stringify(e1), null);
+    ins.run(sessionId, 2, "e2", JSON.stringify(e2), null);
+    ins.run(sessionId, 3, "e3", JSON.stringify(e3), null);
+    ins.run(sessionId, 4, "e4", JSON.stringify(compactionStub), "blob-sha");
+    ins.run(sessionId, 5, "e5", JSON.stringify(e5), null);
+    legacy.prepare("INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at) VALUES (?, ?, ?, 1)")
+      .run(sessionId, JSON.stringify(header), "e5");
+  } finally {
+    legacy.close();
+  }
+
+  // Older v1 snapshot without parent_entry_id / entry_type is still valid before upgrade.
+  const beforeInspect = StateDb.inspectDatabase(dbPath);
+  assert.equal(beforeInspect.validOodaSchema, true, beforeInspect.error);
+  assert.equal(beforeInspect.schemaVersion, 1);
+
+  const db = new StateDb(dbPath);
+  try {
+    assert.equal(db.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
+    assert.equal(CURRENT_SCHEMA_VERSION, 1);
+
+    const raw = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const indexed = raw.prepare(
+        "SELECT entry_id, parent_entry_id, entry_type FROM pi_entries WHERE session_id = ? ORDER BY entry_seq",
+      ).all(sessionId).map((row) => ({ ...row }));
+      assert.deepEqual(indexed, [
+        { entry_id: "e1", parent_entry_id: null, entry_type: "thinking_level_change" },
+        { entry_id: "e2", parent_entry_id: "e1", entry_type: "message" },
+        { entry_id: "e3", parent_entry_id: "e2", entry_type: "message" },
+        { entry_id: "e4", parent_entry_id: "e3", entry_type: "compaction" },
+        { entry_id: "e5", parent_entry_id: "e4", entry_type: "message" },
+      ]);
+    } finally {
+      raw.close();
+    }
+
+    const audit = db.loadPiSession(sessionId, "audit")!;
+    const resumed = db.loadPiSession(sessionId, "resume")!;
+    assert.ok(resumed.entries.length < audit.entries.length, "backfilled blob compaction enables tail-only resume");
+    const auditProj = projectSavedPi(dir, sessionId, audit);
+    const resumeProj = projectSavedPi(dir, sessionId, resumed);
+    assert.deepEqual(resumeProj.messages, auditProj.messages);
+    assert.equal(resumeProj.thinkingLevel, "high");
+    assert.equal(resumeProj.thinkingLevel, auditProj.thinkingLevel);
+  } finally {
+    db.close();
+  }
+
+  // Simulate an older binary inserting a row without parent_entry_id/entry_type after rollback, then reopening.
+  const rollbackWriter = new DatabaseSync(dbPath);
+  try {
+    const e6 = { type: "message", id: "e6", parentId: "e5", timestamp: "2026-12-01T00:00:06.000Z", message: { role: "user", content: "Rollback msg", timestamp: 4 } };
+    rollbackWriter.prepare("INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, 6, 'e6', ?)")
+      .run(sessionId, JSON.stringify(e6));
+    rollbackWriter.prepare("UPDATE pi_session_meta SET active_leaf_id = 'e6' WHERE session_id = ?").run(sessionId);
+  } finally {
+    rollbackWriter.close();
+  }
+  const reopened = new StateDb(dbPath);
+  try {
+    const auditProj = projectSavedPi(dir, sessionId, reopened.loadPiSession(sessionId, "audit")!);
+    const resumeProj = projectSavedPi(dir, sessionId, reopened.loadPiSession(sessionId, "resume")!);
+    assert.deepEqual(resumeProj.messages, auditProj.messages);
+    assert.equal(resumeProj.thinkingLevel, "high");
+  } finally {
+    reopened.close();
+  }
+});
+
+test("copyPiFork, fork-base recovery, and appending new turns after a tail-only resume round-trip cleanly", (t) => {
+  const { db, dir } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const req: TurnCommitRequest = {
+    sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
+    agentId: "test-agent", runId: "parent-run", lane: "user", contextStrategy: "append",
+    systemPrompt: "", wakeContextBlocks: [],
+  };
+  const ts = 1_700_000_000_000;
+  const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const parentSm = SessionManager.inMemory(dir, { id: sessionId });
+  parentSm.appendThinkingLevelChange("high");
+  parentSm.appendModelChange("anthropic", "claude-opus-5-5");
+  parentSm.appendMessage({ role: "user", content: "Pre-compaction ask", timestamp: ts });
+  parentSm.appendMessage({
+    role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "claude-opus-5-5",
+    stopReason: "stop", timestamp: ts + 10, usage, content: [{ type: "text", text: "Pre-compaction answer" }],
+  });
+  const kept = parentSm.appendMessage({ role: "user", content: "Kept parent ask", timestamp: ts + 20 });
+  parentSm.appendCompaction("Parent summary", kept, 30_000);
+  const wakeId = parentSm.appendCustomMessageEntry("ooda-context", "ephemeral parent wake", false);
+  const forkLeaf = parentSm.appendMessage({ role: "user", content: "Fork point ask", timestamp: ts + 30 });
+
+  db.finishTurn(req, {
+    runId: req.runId, sessionId, text: "", model: "claude-opus-5-5", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
+  }, { header: parentSm.getHeader(), entries: parentSm.getEntries(), activeLeafId: forkLeaf });
+
+  const { session: child, forked } = db.createChildRun(
+    { sessionKey: "subagent:compacted-fork", lane: "subagent", principal: ingress.principal },
+    childRun("child-fork-run", sessionId),
+    false,
+    { leafId: forkLeaf },
+  );
+  assert.equal(forked, true);
+
+  // Verify copyPiFork preserved indexed metadata and converted stripped wake entry_type to 'custom'.
+  const raw = new DatabaseSync(db.dbPath, { readOnly: true });
+  t.after(() => raw.close());
+  const wakeRow = raw.prepare("SELECT parent_entry_id, entry_type FROM pi_entries WHERE session_id = ? AND entry_id = ?")
+    .get(child.sessionId, wakeId);
+  assert.equal(wakeRow?.entry_type, "custom");
+  assert.ok(typeof wakeRow?.parent_entry_id === "string");
+
+  // Resume the child from the compacted tail, append a new turn, and persist only the delta.
+  const childResumed = db.loadPiSession(child.sessionId, "resume")!;
+  const childAuditBefore = db.loadPiSession(child.sessionId, "audit")!;
+  assert.ok(childResumed.entries.length < childAuditBefore.entries.length);
+  const childSm = SessionManager.inMemory(dir, { id: child.sessionId }, [childResumed.header, ...childResumed.entries] as FileEntry[]);
+  childSm.branch(childResumed.activeLeafId!);
+  const persistedCount = childSm.getEntryCount();
+  const childUser = childSm.appendMessage({ role: "user", content: "Child resumed follow-up", timestamp: ts + 40 });
+  const childLeaf = childSm.appendMessage({
+    role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "claude-opus-5-5",
+    stopReason: "stop", timestamp: ts + 50, usage, content: [{ type: "text", text: "Child resumed reply" }],
+  });
+  const childDelta = childSm.getEntries().slice(persistedCount);
+  assert.equal(childDelta[0].parentId, forkLeaf, "new entry links directly to persisted activeLeafId");
+
+  const childReq: TurnCommitRequest = {
+    ...req, sessionId: child.sessionId, conversationId: child.conversationId, sessionKey: child.sessionKey, runId: "child-turn-2",
+  };
+  db.finishTurn(childReq, {
+    runId: childReq.runId, sessionId: child.sessionId, text: "Child resumed reply", model: "claude-opus-5-5",
+    runner: "pi", durationMs: 0, nativeHandleId: child.sessionId,
+  }, { header: childSm.getHeader(), entries: childDelta, activeLeafId: childLeaf });
+
+  // Both full audit and subsequent tail-only resume must agree identically and keep the full SQLite parent chain intact.
+  const childAuditAfter = db.loadPiSession(child.sessionId, "audit")!;
+  const childResumeAfter = db.loadPiSession(child.sessionId, "resume")!;
+  const auditProj = projectSavedPi(dir, child.sessionId, childAuditAfter);
+  const resumeProj = projectSavedPi(dir, child.sessionId, childResumeAfter);
+  assert.deepEqual(resumeProj.messages, auditProj.messages);
+  assert.deepEqual(resumeProj.model, auditProj.model);
+  assert.equal(resumeProj.thinkingLevel, "high");
+  assert.equal(resumeProj.thinkingLevel, auditProj.thinkingLevel);
+  assert.ok(childResumeAfter.entries.length < childAuditAfter.entries.length);
+
+  // Full audit still links unbroken from childLeaf all the way back to root.
+  const fullSm = SessionManager.inMemory(dir, { id: child.sessionId }, [childAuditAfter.header, ...childAuditAfter.entries] as FileEntry[]);
+  assert.equal(fullSm.getBranch(childLeaf).length, childAuditAfter.entries.length);
+
+  // fork-base mode still recovers the exact fork-base chain and leaves child-local rows as audit ID stubs.
+  const forkBase = db.loadPiSession(child.sessionId, "fork-base")!;
+  assert.equal(forkBase.forkBaseLeafId, forkLeaf);
+  assert.equal(forkBase.activeLeafId, childLeaf);
+  assert.deepEqual(forkBase.entries.slice(0, -2), childAuditBefore.entries);
+  assert.deepEqual(
+    (forkBase.entries.slice(-2) as Array<{ id: string; customType?: string }>).map(({ id, customType }) => ({ id, customType })),
+    [{ id: childUser, customType: "ooda-audit-id" }, { id: childLeaf, customType: "ooda-audit-id" }],
+  );
+
+  // H1: resume-full retains the complete active branch (required by shadow-notebook turn numbering).
+  const resumeFull = db.loadPiSession(child.sessionId, "resume-full")!;
+  assert.equal(resumeFull.entries.length, childAuditAfter.entries.length);
+
+  // H2: appending a new entry whose ID collides with an omitted pre-compaction row throws loudly instead of silently dropping.
+  const preCompactionId = (childAuditAfter.entries[0] as { id: string }).id;
+  const collidingEntry = {
+    type: "message" as const, id: preCompactionId, parentId: childLeaf,
+    timestamp: new Date(ts + 60).toISOString(),
+    message: { role: "user" as const, content: "colliding entry", timestamp: ts + 60 },
+  };
+  assert.throws(
+    () => db.journalPiStep(childReq, db.getSessionById(child.sessionId)!.rewriteGeneration, {
+      header: childSm.getHeader(), entries: [collidingEntry], events: [],
+    }),
+    /Pi entry ID collision/,
+  );
+
+  // Genuine idempotent replay of an identical existing entry still succeeds cleanly.
+  assert.doesNotThrow(() => db.journalPiStep(childReq, db.getSessionById(child.sessionId)!.rewriteGeneration, {
+    header: childSm.getHeader(), entries: [childDelta[0]], events: [],
+  }));
 });

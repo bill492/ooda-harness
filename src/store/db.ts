@@ -27,7 +27,7 @@ import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
   objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, piEntryBlobColumns, piEntryBlobDependents, piEntryBlobsAdditiveSchema,
-  resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
+  piEntryIndexColumns, piEntryIndexDependents, resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
 } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
@@ -150,7 +150,8 @@ function canonicalSchema() {
     };
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
     const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
-      group(observeAdditiveSchema, {}), group(notebookSchema, {}), group(piEntryBlobsAdditiveSchema, piEntryBlobColumns)];
+      group(observeAdditiveSchema, {}), group(notebookSchema, {}), group(piEntryBlobsAdditiveSchema, piEntryBlobColumns),
+      group("", piEntryIndexColumns)];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
 }
@@ -232,9 +233,9 @@ function piEntryFromRow(entry: string, body: string | null): unknown {
 function piAncestry(anchor: string): string {
   return `WITH RECURSIVE branch(id) AS (
     ${anchor} UNION
-    SELECT json_extract(e.entry_json, '$.parentId') FROM branch b
-      JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id
-    WHERE CASE WHEN json_valid(e.entry_json) THEN json_type(e.entry_json, '$.parentId') IN ('text', 'null') END
+    SELECT e.parent_entry_id FROM branch b
+      CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = ? AND e.entry_id = b.id
+    WHERE b.id IS NOT NULL
   )`;
 }
 
@@ -486,6 +487,35 @@ export class StateDb {
     this.db.exec(piEntryBlobsAdditiveSchema);
     this.addMissingColumns("pi_entries", piEntryBlobColumns.pi_entries);
     this.db.exec(piEntryBlobDependents);
+    const piColumns = this.addMissingColumns("pi_entries", piEntryIndexColumns.pi_entries);
+    const backfillPiIndex = (where: string) => this.db.exec(`
+      UPDATE pi_entries
+      SET
+        parent_entry_id = CASE
+          WHEN json_valid(entry_json) AND json_type(entry_json, '$.parentId') = 'text'
+          THEN json_extract(entry_json, '$.parentId')
+          ELSE NULL
+        END,
+        entry_type = COALESCE(
+          CASE WHEN blob_hash IS NOT NULL THEN (
+            SELECT CASE WHEN json_valid(pb.body_json) AND json_type(pb.body_json, '$.type') = 'text'
+              THEN json_extract(pb.body_json, '$.type') END
+            FROM pi_entry_blobs pb WHERE pb.sha256 = pi_entries.blob_hash
+          ) END,
+          CASE WHEN json_valid(entry_json) AND json_type(entry_json, '$.type') = 'text'
+            THEN json_extract(entry_json, '$.type')
+          END
+        )
+      ${where}`);
+    if (!piColumns.has("parent_entry_id") || !piColumns.has("entry_type")) backfillPiIndex("");
+    this.db.exec(piEntryIndexDependents);
+    if (piColumns.has("parent_entry_id") && piColumns.has("entry_type")) {
+      // Self-heal rows written by an older release after a rollback, via the sparse partial index (0 rows normally).
+      backfillPiIndex(`WHERE entry_type IS NULL
+        AND json_valid(entry_json)
+        AND (json_type(entry_json, '$.type') = 'text' OR blob_hash IS NOT NULL
+          OR (parent_entry_id IS NULL AND json_type(entry_json, '$.parentId') = 'text'))`);
+    }
   }
 
   private addMissingColumns(table: string, definitions: readonly (readonly [string, string])[]) {
@@ -898,16 +928,22 @@ export class StateDb {
     this.updateBackendHandle(sessionId, backend, null);
   }
 
-  loadPiSession(sessionId: string, mode: "audit" | "resume" | "ids" | "fork-base" = "audit") {
+  loadPiSession(sessionId: string, mode: "audit" | "resume" | "resume-full" | "ids" | "fork-base" = "audit") {
     const meta = this.db.prepare("SELECT header_json, active_leaf_id FROM pi_session_meta WHERE session_id = ?").get(sessionId);
     if (!meta) return null;
     const header = JSON.parse(String(meta.header_json)) as unknown;
     const forkBaseLeafId = header && typeof header === "object" && "forkBaseLeafId" in header && typeof header.forkBaseLeafId === "string"
       ? header.forkBaseLeafId : null;
     const activeLeafId = textOrNull(meta.active_leaf_id);
+    if (mode === "resume") {
+      return {
+        header, activeLeafId, forkBaseLeafId,
+        entries: activeLeafId === null ? [] : this.loadPiResumeTail(sessionId, activeLeafId),
+      };
+    }
     const leaf = mode === "fork-base" ? forkBaseLeafId : activeLeafId;
     // Walk only indexed parent lookups. Detached rows contribute IDs, not payloads.
-    const chain = leaf !== null && (mode === "resume" || mode === "fork-base") ? piAncestry("VALUES (?)") : "";
+    const chain = leaf !== null && (mode === "resume-full" || mode === "fork-base") ? piAncestry("VALUES (?)") : "";
     const included = mode === "audit" ? "1" : chain ? "e.entry_id IN branch" : "0";
     const rows = this.db.prepare(`${chain} SELECT e.entry_id, CASE WHEN ${included} THEN e.entry_json END AS entry,
       CASE WHEN ${included} THEN pb.body_json END AS body
@@ -920,10 +956,206 @@ export class StateDb {
     };
   }
 
+  private loadPiResumeTail(sessionId: string, activeLeafId: string): unknown[] {
+    type WalkNode = { id: string; parent_id: string | null; entry_type: string | null; entry_seq: number };
+    const suffix = this.db.prepare(`
+      WITH RECURSIVE tail(id, parent_id, entry_type, entry_seq) AS (
+        SELECT entry_id, parent_entry_id, entry_type, entry_seq
+        FROM pi_entries INDEXED BY idx_pi_entries_parent
+        WHERE session_id = ? AND entry_id = ?
+        UNION
+        SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq
+        FROM tail t
+        CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = ? AND e.entry_id = t.parent_id
+        WHERE t.parent_id IS NOT NULL
+          AND COALESCE(t.entry_type, '') <> 'compaction'
+      )
+      SELECT id, parent_id, entry_type, entry_seq FROM tail
+    `).all(sessionId, activeLeafId, sessionId) as unknown as WalkNode[];
+    if (!suffix.length) return [];
+
+    const fetchEntriesBySeq = (seqs: Iterable<number>): Record<string, unknown>[] => {
+      const sorted = [...new Set(seqs)].sort((a, b) => a - b);
+      if (!sorted.length) return [];
+      const rows = this.db.prepare(`
+        SELECT e.entry_json AS entry, pb.body_json AS body
+        FROM json_each(?) j
+        CROSS JOIN pi_entries e ON e.session_id = ? AND e.entry_seq = j.value
+        ${PI_BLOB_JOIN}
+        ORDER BY e.entry_seq
+      `).all(JSON.stringify(sorted), sessionId);
+      return rows.map(({ entry, body }) =>
+        piEntryFromRow(String(entry), body === null ? null : String(body)) as Record<string, unknown>);
+    };
+
+    const compactionNode = suffix.find((node) => node.entry_type === "compaction");
+    if (!compactionNode) {
+      return fetchEntriesBySeq(suffix.map((node) => node.entry_seq));
+    }
+
+    const compactionRow = this.db.prepare(`
+      SELECT e.entry_json AS entry, pb.body_json AS body
+      FROM pi_entries e ${PI_BLOB_JOIN}
+      WHERE e.session_id = ? AND e.entry_id = ?
+    `).get(sessionId, compactionNode.id);
+    if (!compactionRow) return [];
+    const compactionEntry = piEntryFromRow(
+      String(compactionRow.entry),
+      compactionRow.body === null ? null : String(compactionRow.body),
+    ) as Record<string, unknown>;
+    const firstKeptId = typeof compactionEntry.firstKeptEntryId === "string" ? compactionEntry.firstKeptEntryId : null;
+
+    let tailNodes: WalkNode[] = suffix;
+    let tailRootId = compactionNode.id;
+    let preTailParentId: string | null = compactionNode.parent_id;
+
+    if (firstKeptId && firstKeptId !== compactionNode.id && compactionNode.parent_id !== null) {
+      const kept = this.db.prepare(`
+        WITH RECURSIVE kept(id, parent_id, entry_type, entry_seq) AS (
+          SELECT entry_id, parent_entry_id, entry_type, entry_seq
+          FROM pi_entries INDEXED BY idx_pi_entries_parent
+          WHERE session_id = ? AND entry_id = ?
+          UNION
+          SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq
+          FROM kept k
+          CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = ? AND e.entry_id = k.parent_id
+          WHERE k.parent_id IS NOT NULL
+            AND k.id <> ?
+        )
+        SELECT id, parent_id, entry_type, entry_seq FROM kept
+      `).all(sessionId, compactionNode.parent_id, sessionId, firstKeptId) as unknown as WalkNode[];
+      const firstKeptNode = kept.find((node) => node.id === firstKeptId);
+      if (firstKeptNode) {
+        tailNodes = [...kept, ...suffix];
+        tailRootId = firstKeptNode.id;
+        preTailParentId = firstKeptNode.parent_id;
+      }
+    }
+
+    const tailEntries = fetchEntriesBySeq(tailNodes.map((node) => node.entry_seq));
+    if (preTailParentId === null) return tailEntries;
+
+    // Preserve latest thinking_level_change and model_change / assistant model from before the tail
+    // so Pi's getSessionContextSettings(path) matches full audit loads identically.
+    let hasThinkingLevel = false;
+    let hasModel = false;
+    for (const entry of tailEntries) {
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.type === "thinking_level_change") hasThinkingLevel = true;
+      else if (entry.type === "model_change") hasModel = true;
+      else if (entry.type === "message" && entry.message && typeof entry.message === "object"
+        && (entry.message as Record<string, unknown>).role === "assistant") {
+        hasModel = true;
+      }
+    }
+
+    const prefixItems: Array<{ seq: number; entry: Record<string, unknown> }> = [];
+    if (!hasThinkingLevel && this.db.prepare(
+      "SELECT 1 FROM pi_entries WHERE session_id = ? AND entry_type = 'thinking_level_change' LIMIT 1",
+    ).get(sessionId)) {
+      const row = this.db.prepare(`
+        WITH RECURSIVE walk(id, parent_id, entry_type, entry_seq) AS (
+          SELECT entry_id, parent_entry_id, entry_type, entry_seq
+          FROM pi_entries INDEXED BY idx_pi_entries_parent
+          WHERE session_id = ? AND entry_id = ?
+          UNION
+          SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq
+          FROM walk w
+          CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = ? AND e.entry_id = w.parent_id
+          WHERE w.parent_id IS NOT NULL
+            AND COALESCE(w.entry_type, '') <> 'thinking_level_change'
+        )
+        SELECT w.entry_seq, e.entry_json AS entry, pb.body_json AS body
+        FROM walk w
+        CROSS JOIN pi_entries e ON e.session_id = ? AND e.entry_id = w.id
+        ${PI_BLOB_JOIN}
+        WHERE w.entry_type = 'thinking_level_change'
+        LIMIT 1
+      `).get(sessionId, preTailParentId, sessionId, sessionId);
+      if (row) {
+        prefixItems.push({
+          seq: Number(row.entry_seq),
+          entry: piEntryFromRow(String(row.entry), row.body === null ? null : String(row.body)) as Record<string, unknown>,
+        });
+      }
+    }
+
+    if (!hasModel) {
+      const row = this.db.prepare(`
+        WITH RECURSIVE walk(id, parent_id, entry_type, entry_seq, is_model) AS (
+          SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq,
+            CASE
+              WHEN e.entry_type = 'model_change' THEN 1
+              WHEN e.entry_type = 'message' AND json_valid(${PI_ENTRY_BODY})
+                AND json_extract(${PI_ENTRY_BODY}, '$.message.role') = 'assistant' THEN 1
+              ELSE 0
+            END
+          FROM pi_entries e ${PI_BLOB_JOIN}
+          WHERE e.session_id = ? AND e.entry_id = ?
+          UNION
+          SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq,
+            CASE
+              WHEN e.entry_type = 'model_change' THEN 1
+              WHEN e.entry_type = 'message' AND json_valid(${PI_ENTRY_BODY})
+                AND json_extract(${PI_ENTRY_BODY}, '$.message.role') = 'assistant' THEN 1
+              ELSE 0
+            END
+          FROM walk w
+          CROSS JOIN pi_entries e ON e.session_id = ? AND e.entry_id = w.parent_id
+          ${PI_BLOB_JOIN}
+          WHERE w.parent_id IS NOT NULL AND w.is_model = 0
+        )
+        SELECT w.entry_seq, e.entry_json AS entry, pb.body_json AS body
+        FROM walk w
+        CROSS JOIN pi_entries e ON e.session_id = ? AND e.entry_id = w.id
+        ${PI_BLOB_JOIN}
+        WHERE w.is_model = 1
+        LIMIT 1
+      `).get(sessionId, preTailParentId, sessionId, sessionId);
+      if (row) {
+        const parsed = piEntryFromRow(String(row.entry), row.body === null ? null : String(row.body)) as Record<string, unknown>;
+        if (parsed.type === "model_change") {
+          prefixItems.push({ seq: Number(row.entry_seq), entry: parsed });
+        } else if (parsed.type === "message" && parsed.message && typeof parsed.message === "object") {
+          const msg = parsed.message as Record<string, unknown>;
+          prefixItems.push({
+            seq: Number(row.entry_seq),
+            entry: {
+              type: "model_change",
+              id: parsed.id,
+              parentId: null,
+              timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : "",
+              provider: msg.provider,
+              modelId: msg.model,
+            },
+          });
+        }
+      }
+    }
+
+    prefixItems.sort((a, b) => a.seq - b.seq);
+    let prevId: string | null = null;
+    const prefixEntries: Record<string, unknown>[] = [];
+    for (const item of prefixItems) {
+      prefixEntries.push({ ...item.entry, parentId: prevId });
+      prevId = String(item.entry.id);
+    }
+    const reParentedTail = tailEntries.map((entry) =>
+      entry.id === tailRootId ? { ...entry, parentId: prevId } : entry);
+    return [...prefixEntries, ...reParentedTail];
+  }
+
   private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt, tools }: PiFork, onCommit?: (fn: () => void) => void) {
     const ancestry = piAncestry("VALUES (?)");
     const parent = this.db.prepare(`${ancestry}
-      SELECT header_json FROM pi_session_meta WHERE session_id = ? AND EXISTS (SELECT 1 FROM branch WHERE id IS NULL)`)
+      SELECT m.header_json FROM pi_session_meta m
+      WHERE m.session_id = ? AND EXISTS (
+        SELECT 1 FROM branch b
+        JOIN pi_entries e ON e.session_id = m.session_id AND e.entry_id = b.id
+        WHERE e.parent_entry_id IS NULL
+          AND json_valid(e.entry_json)
+          AND json_type(e.entry_json, '$.parentId') = 'null'
+      )`)
       .get(leafId, parentSessionId, parentSessionId);
     if (!parent) return null;
 
@@ -937,16 +1169,19 @@ export class StateDb {
     // Retain audit bytes and compaction anchors, stripping the parent wake payloads.
     // A copied body shares the parent's blob row instead of duplicating it.
     this.db.prepare(`${ancestry}, copied AS (
-      SELECT e.entry_seq, e.entry_id, e.entry_json, e.blob_hash, ${PI_ENTRY_BODY} AS body,
+      SELECT e.entry_seq, e.entry_id, e.entry_json, e.blob_hash, e.parent_entry_id, e.entry_type, ${PI_ENTRY_BODY} AS body,
         json_extract(${PI_ENTRY_BODY}, '$.oodaInternalWake') = 1 OR (json_extract(${PI_ENTRY_BODY}, '$.type') = 'custom_message'
           AND json_extract(${PI_ENTRY_BODY}, '$.customType') = 'ooda-context') AS wake
       FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id ${PI_BLOB_JOIN})
-      INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json, blob_hash)
+      INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json, blob_hash, parent_entry_id, entry_type)
       SELECT ?, entry_seq, entry_id, CASE WHEN wake
-        THEN json_object('type', 'custom', 'id', entry_id, 'parentId', json_extract(entry_json, '$.parentId'),
+        THEN json_object('type', 'custom', 'id', entry_id, 'parentId', parent_entry_id,
           'timestamp', json_extract(entry_json, '$.timestamp'),
           'customType', COALESCE(json_extract(body, '$.customType'), 'ooda-internal-wake'))
-        ELSE entry_json END, CASE WHEN wake THEN NULL ELSE blob_hash END
+        ELSE entry_json END,
+        CASE WHEN wake THEN NULL ELSE blob_hash END,
+        parent_entry_id,
+        CASE WHEN wake THEN 'custom' ELSE entry_type END
       FROM copied`).run(leafId, parentSessionId, parentSessionId, childSessionId);
     this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(leafId, childSessionId);
     this.updateBackendHandle(childSessionId, "pi", childSessionId, 0);
@@ -1074,22 +1309,46 @@ export class StateDb {
       onCommit(() => this.knownPiMeta.add(sessionId));
     }
     let nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(sessionId)?.seq ?? 0) + 1;
-    const insert = this.db.prepare(`INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json, blob_hash) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(session_id, entry_id) DO NOTHING`);
+    const insert = this.db.prepare(`INSERT INTO pi_entries
+      (session_id, entry_seq, entry_id, entry_json, blob_hash, parent_entry_id, entry_type)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, entry_id) DO NOTHING`);
+    const findExisting = this.db.prepare(
+      "SELECT parent_entry_id, entry_type, blob_hash, entry_json FROM pi_entries WHERE session_id = ? AND entry_id = ?",
+    );
+    const assertSameExisting = (entryId: string, parentEntryId: string | null, entryType: string | null, hash: string | null, rawJson: string) => {
+      const existing = findExisting.get(sessionId, entryId);
+      if (!existing) return;
+      const existingParent = textOrNull(existing.parent_entry_id);
+      const existingType = textOrNull(existing.entry_type);
+      const existingHash = textOrNull(existing.blob_hash);
+      const sameBody = hash !== null
+        ? existingHash === hash || (existingHash === null && String(existing.entry_json) === rawJson)
+        : existingHash === null && String(existing.entry_json) === rawJson;
+      if (existingParent !== parentEntryId || existingType !== entryType || !sameBody) {
+        throw new Error(`Pi entry ID collision on ${entryId} in session ${sessionId}`);
+      }
+    };
     const insertBlob = this.db.prepare("INSERT INTO pi_entry_blobs (sha256, body_json) VALUES (?, ?) ON CONFLICT(sha256) DO NOTHING");
     for (const entry of entries) {
+      const record = entry as unknown as Record<string, unknown>;
+      const parentEntryId = typeof record.parentId === "string" ? record.parentId : null;
+      const entryType = typeof record.type === "string" ? record.type : null;
       const json = JSON.stringify(entry);
       if (Buffer.byteLength(json) < PI_BLOB_MIN_BYTES) {
-        if (insert.run(sessionId, nextSeq, entry.id, json, null).changes) nextSeq++;
+        if (insert.run(sessionId, nextSeq, entry.id, json, null, parentEntryId, entryType).changes) nextSeq++;
+        else assertSameExisting(entry.id, parentEntryId, entryType, null, json);
         continue;
       }
       // Fork copies and repeated prompt snapshots share content but not id/parentId/timestamp: hash and store the
       // content once, and keep the per-entry fields in a body-free `custom` stub that ancestry walks still parse.
-      const { id: _id, parentId: _parentId, timestamp: _timestamp, ...content } = entry as unknown as Record<string, unknown>;
+      const { id: _id, parentId: _parentId, timestamp: _timestamp, ...content } = record;
       const body = JSON.stringify(content);
       const hash = createHash("sha256").update(body).digest("hex");
-      const stub = JSON.stringify({ type: "custom", ...piEntryMeta(entry as unknown as Record<string, unknown>), customType: "ooda-pi-blob" });
-      if (!insert.run(sessionId, nextSeq, entry.id, stub, hash).changes) continue;
+      const stub = JSON.stringify({ type: "custom", ...piEntryMeta(record), customType: "ooda-pi-blob" });
+      if (!insert.run(sessionId, nextSeq, entry.id, stub, hash, parentEntryId, entryType).changes) {
+        assertSameExisting(entry.id, parentEntryId, entryType, hash, json);
+        continue;
+      }
       insertBlob.run(hash, body);
       nextSeq++;
     }

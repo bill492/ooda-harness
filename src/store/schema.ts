@@ -377,6 +377,22 @@ export const piEntryBlobDependents = `
   END;
 `;
 
+// Indexed parent/type metadata on Pi entries (additive v1). Lets ancestry walks and compacted tail
+// loads traverse the active chain via covering index instead of json_extract() over full payloads.
+export const piEntryIndexColumns = {
+  pi_entries: [["parent_entry_id", "TEXT"], ["entry_type", "TEXT"]],
+} as const satisfies Record<string, readonly (readonly [string, string])[]>;
+export const piEntryIndexDependents = `
+  CREATE INDEX IF NOT EXISTS idx_pi_entries_parent
+    ON pi_entries(session_id, entry_id, parent_entry_id, entry_type, entry_seq);
+  CREATE INDEX IF NOT EXISTS idx_pi_entries_thinking
+    ON pi_entries(session_id, entry_seq)
+    WHERE entry_type = 'thinking_level_change';
+  CREATE INDEX IF NOT EXISTS idx_pi_entries_untyped
+    ON pi_entries(session_id, entry_seq)
+    WHERE entry_type IS NULL;
+`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,

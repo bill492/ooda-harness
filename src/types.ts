@@ -15,6 +15,8 @@ export interface CodemodeConfig {
   defaultTimeoutMs?: number; // 0 = no script deadline
   maxTimeoutMs?: number; // 0 = unlimited
   models: boolean;
+  /** Durable canonical receipts for nested codemode tool calls (events-only, never added to Pi branch). */
+  journalNested?: "mutating" | "all" | "off";
   directTools?: string[];
   /** Added to `directTools` (never replaces it), e.g. node-specific tools. */
   extraDirectTools?: string[];
@@ -28,6 +30,9 @@ export interface ToolWhispererConfig {
   maxDescriptionChars: number; // 0 = unlimited
   lanes?: TurnLane[]; // absent = all active lanes
   namedToolFastPath?: boolean; // absent/true = 0ms fast path when prompt explicitly names tools
+  fallback?: "bm25" | "off"; // default "off"; when "bm25", falls back to local multi-field BM25 if scorer is unavailable/errors/times out
+  bm25FallbackTopK?: number; // 0 = unlimited (inherits maxTools when maxTools > 0)
+  bm25MinScore?: number; // 0 = any positive BM25 score (> 0)
 }
 
 export interface ShadowNotebookConfig {

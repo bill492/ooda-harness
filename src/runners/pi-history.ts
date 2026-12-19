@@ -52,9 +52,697 @@ const pinnedTools = [
 export const pinnedToolNames: ReadonlySet<string> = new Set(pinnedTools.map(([name]) => name));
 
 /**
- * One line run before the model's script (and one closing line after it). QuickJS `Error` fields are non-enumerable,
- * so `{ reason }` from `Promise.allSettled`, a caught error, or `JSON.stringify(err)` would otherwise serialize as `{}`.
- * The return value, `JSON.stringify`, and `text()` render errors as `{ name, message }` plus own enumerable fields.
+ * Self-contained lightweight Web globals polyfill injected into QuickJS codemode scripts when absent:
+ * `TextEncoder`, `TextDecoder`, `URLSearchParams`, `URL` (sandbox-grade, without full UTS-46 or legacy `http:/foo` quirks),
+ * and `structuredClone`. Each global is installed only if `typeof globalThis[name] === "undefined"`, so native
+ * implementations automatically win if upstream Pi adds them.
+ */
+const CODEMODE_WEB_GLOBALS_PRELUDE = `(function () {
+  const defineGlobal = (name, value) => {
+    if (typeof globalThis[name] === "undefined") {
+      Object.defineProperty(globalThis, name, { value, writable: true, enumerable: false, configurable: true });
+    }
+  };
+  const encodeUtf8Bytes = (str) => {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      let cp = str.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff) {
+        const lo = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); i++; }
+        else cp = 0xfffd;
+      } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+        cp = 0xfffd;
+      }
+      if (cp <= 0x7f) out.push(cp);
+      else if (cp <= 0x7ff) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else if (cp <= 0xffff) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+    return out;
+  };
+  const decodeUtf8Bytes = (bytes, fatal, ignoreBOM, state) => {
+    let out = "";
+    const fail = () => {
+      if (fatal) throw new TypeError("The encoded data was not valid for encoding utf-8");
+      out += "\\uFFFD";
+    };
+    const emit = (cp) => {
+      if (!state.bomSeen) {
+        state.bomSeen = true;
+        if (!ignoreBOM && cp === 0xfeff) return;
+      }
+      out += cp <= 0xffff ? String.fromCharCode(cp) : String.fromCodePoint(cp);
+    };
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      if (state.needed === 0) {
+        if (b <= 0x7f) emit(b);
+        else if (b >= 0xc2 && b <= 0xdf) { state.needed = 1; state.cp = b & 0x1f; }
+        else if (b >= 0xe0 && b <= 0xef) {
+          if (b === 0xe0) state.lower = 0xa0;
+          else if (b === 0xed) state.upper = 0x9f;
+          state.needed = 2; state.cp = b & 0x0f;
+        } else if (b >= 0xf0 && b <= 0xf4) {
+          if (b === 0xf0) state.lower = 0x90;
+          else if (b === 0xf4) state.upper = 0x8f;
+          state.needed = 3; state.cp = b & 0x07;
+        } else {
+          state.bomSeen = true;
+          fail();
+        }
+      } else if (b < state.lower || b > state.upper) {
+        state.cp = 0; state.needed = 0; state.seen = 0; state.lower = 0x80; state.upper = 0xbf;
+        state.bomSeen = true;
+        i--;
+        fail();
+      } else {
+        state.lower = 0x80; state.upper = 0xbf;
+        state.cp = (state.cp << 6) | (b & 0x3f);
+        if (++state.seen === state.needed) {
+          const cp = state.cp;
+          state.cp = 0; state.needed = 0; state.seen = 0;
+          emit(cp);
+        }
+      }
+    }
+    return out;
+  };
+  if (typeof globalThis.TextEncoder === "undefined") {
+    class TextEncoder {
+      get encoding() { return "utf-8"; }
+      encode(input = "") { return new Uint8Array(encodeUtf8Bytes(input === undefined ? "" : String(input))); }
+      encodeInto(source, destination) {
+        if (!(destination instanceof Uint8Array)) throw new TypeError("destination must be a Uint8Array");
+        const str = source === undefined ? "" : String(source);
+        let read = 0, written = 0;
+        const cap = destination.length;
+        for (let i = 0; i < str.length; i++) {
+          let cp = str.charCodeAt(i), step = 1;
+          if (cp >= 0xd800 && cp <= 0xdbff) {
+            const lo = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+            if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); step = 2; }
+            else cp = 0xfffd;
+          } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
+          const need = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+          if (written + need > cap) break;
+          if (need === 1) destination[written++] = cp;
+          else if (need === 2) { destination[written++] = 0xc0 | (cp >> 6); destination[written++] = 0x80 | (cp & 0x3f); }
+          else if (need === 3) {
+            destination[written++] = 0xe0 | (cp >> 12); destination[written++] = 0x80 | ((cp >> 6) & 0x3f);
+            destination[written++] = 0x80 | (cp & 0x3f);
+          } else {
+            destination[written++] = 0xf0 | (cp >> 18); destination[written++] = 0x80 | ((cp >> 12) & 0x3f);
+            destination[written++] = 0x80 | ((cp >> 6) & 0x3f); destination[written++] = 0x80 | (cp & 0x3f);
+          }
+          read += step;
+          if (step === 2) i++;
+        }
+        return { read, written };
+      }
+      get [Symbol.toStringTag]() { return "TextEncoder"; }
+    }
+    defineGlobal("TextEncoder", TextEncoder);
+  }
+  if (typeof globalThis.TextDecoder === "undefined") {
+    const UTF8_LABELS = new Set(["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]);
+    const decoderState = new WeakMap();
+    class TextDecoder {
+      constructor(label = "utf-8", options = {}) {
+        const norm = String(label).trim().toLowerCase();
+        if (!UTF8_LABELS.has(norm)) throw new RangeError("The encoding label provided ('" + label + "') is invalid.");
+        const opts = options ?? {};
+        decoderState.set(this, {
+          fatal: Boolean(opts.fatal), ignoreBOM: Boolean(opts.ignoreBOM),
+          cp: 0, needed: 0, seen: 0, lower: 0x80, upper: 0xbf, bomSeen: false,
+        });
+      }
+      get encoding() { return "utf-8"; }
+      get fatal() { return decoderState.get(this).fatal; }
+      get ignoreBOM() { return decoderState.get(this).ignoreBOM; }
+      decode(input, options = {}) {
+        const st = decoderState.get(this);
+        const stream = Boolean(options?.stream);
+        let bytes;
+        if (input === undefined) bytes = new Uint8Array(0);
+        else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+        else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        else throw new TypeError("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView");
+        let out = decodeUtf8Bytes(bytes, st.fatal, st.ignoreBOM, st);
+        if (!stream) {
+          const incomplete = st.needed > 0;
+          st.cp = 0; st.needed = 0; st.seen = 0; st.lower = 0x80; st.upper = 0xbf; st.bomSeen = false;
+          if (incomplete) {
+            if (st.fatal) throw new TypeError("The encoded data was not valid for encoding utf-8");
+            out += "\\uFFFD";
+          }
+        }
+        return out;
+      }
+      get [Symbol.toStringTag]() { return "TextDecoder"; }
+    }
+    defineGlobal("TextDecoder", TextDecoder);
+  }
+  const spData = new WeakMap();
+  const formEncode = (str) => {
+    const bytes = encodeUtf8Bytes(String(str));
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      if (b === 0x20) out += "+";
+      else if (b === 0x2a || b === 0x2d || b === 0x2e || b === 0x5f ||
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)) out += String.fromCharCode(b);
+      else out += "%" + b.toString(16).toUpperCase().padStart(2, "0");
+    }
+    return out;
+  };
+  const hexVal = (c) => c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1;
+  const percentDecode = (str, plusAsSpace) => {
+    const bytes = [];
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      if (plusAsSpace && ch === 0x2b) { bytes.push(0x20); continue; }
+      if (ch === 0x25 && i + 2 < str.length) {
+        const hi = hexVal(str.charCodeAt(i + 1)), lo = hexVal(str.charCodeAt(i + 2));
+        if (hi >= 0 && lo >= 0) { bytes.push((hi << 4) | lo); i += 2; continue; }
+      }
+      if (ch < 0x80) bytes.push(ch);
+      else {
+        const isPair = ch >= 0xd800 && ch <= 0xdbff && i + 1 < str.length &&
+          str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff;
+        const sub = encodeUtf8Bytes(isPair ? str.slice(i, i + 2) : str[i]);
+        if (isPair) i++;
+        for (let j = 0; j < sub.length; j++) bytes.push(sub[j]);
+      }
+    }
+    const st = { cp: 0, needed: 0, seen: 0, lower: 0x80, upper: 0xbf, bomSeen: true };
+    const text = decodeUtf8Bytes(bytes, false, true, st);
+    return st.needed > 0 ? text + "\\uFFFD" : text;
+  };
+  const parseQueryEntries = (raw) => {
+    const entries = [];
+    const s = raw.startsWith("?") ? raw.slice(1) : raw;
+    if (!s) return entries;
+    for (const part of s.split("&")) {
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      const k = eq < 0 ? part : part.slice(0, eq);
+      const v = eq < 0 ? "" : part.slice(eq + 1);
+      entries.push([percentDecode(k, true), percentDecode(v, true)]);
+    }
+    return entries;
+  };
+  if (typeof globalThis.URLSearchParams === "undefined") {
+    class URLSearchParams {
+      constructor(init = "") {
+        const entries = [];
+        if (init instanceof URLSearchParams) {
+          for (const [k, v] of spData.get(init).entries) entries.push([k, v]);
+        } else if (typeof init === "string") {
+          entries.push(...parseQueryEntries(init));
+        } else if (init != null && typeof init === "object") {
+          if (typeof init[Symbol.iterator] === "function") {
+            for (const pair of init) {
+              const items = Array.from(pair);
+              if (items.length !== 2) throw new TypeError("URLSearchParams entry must be a [key, value] pair");
+              entries.push([String(items[0]), String(items[1])]);
+            }
+          } else {
+            for (const [k, v] of Object.entries(init)) entries.push([String(k), String(v)]);
+          }
+        }
+        spData.set(this, { entries, onChange: null });
+      }
+      get size() { return spData.get(this).entries.length; }
+      append(name, value) {
+        const st = spData.get(this);
+        st.entries.push([String(name), String(value)]);
+        st.onChange?.();
+      }
+      delete(name, value) {
+        const st = spData.get(this);
+        const k = String(name), hasVal = value !== undefined, v = hasVal ? String(value) : "";
+        st.entries = st.entries.filter(([ek, ev]) => ek !== k || (hasVal && ev !== v));
+        st.onChange?.();
+      }
+      get(name) {
+        const k = String(name);
+        const found = spData.get(this).entries.find(([ek]) => ek === k);
+        return found ? found[1] : null;
+      }
+      getAll(name) {
+        const k = String(name);
+        return spData.get(this).entries.filter(([ek]) => ek === k).map(([, ev]) => ev);
+      }
+      has(name, value) {
+        const k = String(name), hasVal = value !== undefined, v = hasVal ? String(value) : "";
+        return spData.get(this).entries.some(([ek, ev]) => ek === k && (!hasVal || ev === v));
+      }
+      set(name, value) {
+        const st = spData.get(this);
+        const k = String(name), v = String(value);
+        let replaced = false;
+        const next = [];
+        for (const entry of st.entries) {
+          if (entry[0] === k) {
+            if (!replaced) { next.push([k, v]); replaced = true; }
+          } else next.push(entry);
+        }
+        if (!replaced) next.push([k, v]);
+        st.entries = next;
+        st.onChange?.();
+      }
+      sort() {
+        const st = spData.get(this);
+        st.entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+        st.onChange?.();
+      }
+      entries() { return spData.get(this).entries.map(([k, v]) => [k, v])[Symbol.iterator](); }
+      keys() { return spData.get(this).entries.map(([k]) => k)[Symbol.iterator](); }
+      values() { return spData.get(this).entries.map(([, v]) => v)[Symbol.iterator](); }
+      [Symbol.iterator]() { return this.entries(); }
+      forEach(cb, thisArg) {
+        for (const [k, v] of spData.get(this).entries.slice()) cb.call(thisArg, v, k, this);
+      }
+      toString() { return spData.get(this).entries.map(([k, v]) => formEncode(k) + "=" + formEncode(v)).join("&"); }
+      get [Symbol.toStringTag]() { return "URLSearchParams"; }
+    }
+    defineGlobal("URLSearchParams", URLSearchParams);
+  }
+  if (typeof globalThis.URL === "undefined") {
+    const SPECIAL_PORTS = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" };
+    const isSpecial = (proto) => Object.prototype.hasOwnProperty.call(SPECIAL_PORTS, proto) || proto === "file:";
+    const encodeChars = (str, predicate) => {
+      let out = "";
+      for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        if (ch < 0x80 && !predicate(ch)) { out += str[i]; continue; }
+        const slice = ch >= 0xd800 && ch <= 0xdbff && i + 1 < str.length && str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff
+          ? (i++, str.slice(i - 1, i + 1)) : str[i];
+        for (const b of encodeUtf8Bytes(slice)) out += "%" + b.toString(16).toUpperCase().padStart(2, "0");
+      }
+      return out;
+    };
+    const encUserinfo = (s) => encodeChars(s, (c) => c <= 0x20 || c > 0x7e || ' "#<>?\`{}/:;=@[\\\\]^|'.includes(String.fromCharCode(c)));
+    const encPath = (s) => encodeChars(s, (c) => c <= 0x20 || c > 0x7e || ' "#<>?\`{}'.includes(String.fromCharCode(c)));
+    const encQuery = (s) => encodeChars(s, (c) => c <= 0x20 || c > 0x7e || ' "#<>'.includes(String.fromCharCode(c)));
+    const encHash = (s) => encodeChars(s, (c) => c <= 0x20 || c > 0x7e || ' "<>\`'.includes(String.fromCharCode(c)));
+    const normalizePath = (raw) => {
+      const segs = [];
+      const parts = raw.split("/");
+      let trailing = false;
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        if (seg === "" && i === 0) continue;
+        if (seg === "." || seg.toLowerCase() === "%2e") { trailing = i === parts.length - 1; continue; }
+        if (seg === ".." || seg.toLowerCase() === "%2e%2e" || seg.toLowerCase() === ".%2e" || seg.toLowerCase() === "%2e.") {
+          segs.pop();
+          trailing = i === parts.length - 1;
+          continue;
+        }
+        trailing = false;
+        segs.push(seg);
+      }
+      return "/" + segs.join("/") + (trailing && segs.length ? "/" : "");
+    };
+    const parseAuthority = (auth, protocol) => {
+      let userinfo = "", hostport = auth;
+      const at = auth.lastIndexOf("@");
+      if (at >= 0) { userinfo = auth.slice(0, at); hostport = auth.slice(at + 1); }
+      let username = "", password = "";
+      if (userinfo) {
+        const colon = userinfo.indexOf(":");
+        if (colon < 0) username = encUserinfo(userinfo);
+        else { username = encUserinfo(userinfo.slice(0, colon)); password = encUserinfo(userinfo.slice(colon + 1)); }
+      }
+      let hostname = "", port = "";
+      const punyDigit = (d) => d + 22 + 75 * (d < 26);
+      const punyAdapt = (delta, numPoints, firstTime) => {
+        delta = firstTime ? Math.floor(delta / 700) : delta >> 1;
+        delta += Math.floor(delta / numPoints);
+        let k = 0;
+        for (; delta > 455; k += 36) delta = Math.floor(delta / 35);
+        return Math.floor(k + (36 * delta) / (delta + 38));
+      };
+      const punyEncode = (label) => {
+        const cps = [];
+        for (let i = 0; i < label.length; i++) {
+          const c = label.codePointAt(i);
+          cps.push(c);
+          if (c > 0xffff) i++;
+        }
+        const out = [];
+        for (let i = 0; i < cps.length; i++) if (cps[i] < 0x80) out.push(cps[i]);
+        const basicLen = out.length;
+        let handled = basicLen;
+        if (basicLen > 0) out.push(0x2d);
+        let n = 128, delta = 0, bias = 72;
+        while (handled < cps.length) {
+          let m = 0x110000;
+          for (let i = 0; i < cps.length; i++) if (cps[i] >= n && cps[i] < m) m = cps[i];
+          delta += (m - n) * (handled + 1);
+          n = m;
+          for (let i = 0; i < cps.length; i++) {
+            const c = cps[i];
+            if (c < n) delta++;
+            else if (c === n) {
+              let q = delta;
+              for (let k = 36; ; k += 36) {
+                const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+                if (q < t) break;
+                out.push(punyDigit(t + ((q - t) % (36 - t))));
+                q = Math.floor((q - t) / (36 - t));
+              }
+              out.push(punyDigit(q));
+              bias = punyAdapt(delta, handled + 1, handled === basicLen);
+              delta = 0;
+              handled++;
+            }
+          }
+          delta++; n++;
+        }
+        return "xn--" + String.fromCharCode(...out);
+      };
+      const toAsciiHostname = (rawHost) => {
+        const lower = rawHost.toLowerCase();
+        if (!/[^\\x00-\\x7f]/.test(lower)) return lower;
+        return lower.split(".").map((label) => /[^\\x00-\\x7f]/.test(label) ? punyEncode(label) : label).join(".");
+      };
+      if (hostport.startsWith("[")) {
+        const close = hostport.indexOf("]");
+        if (close < 0) throw new TypeError("Invalid URL");
+        hostname = hostport.slice(0, close + 1).toLowerCase();
+        const rest = hostport.slice(close + 1);
+        if (rest) {
+          if (!rest.startsWith(":")) throw new TypeError("Invalid URL");
+          port = rest.slice(1);
+        }
+      } else {
+        const colon = hostport.indexOf(":");
+        if (colon < 0) hostname = toAsciiHostname(hostport);
+        else { hostname = toAsciiHostname(hostport.slice(0, colon)); port = hostport.slice(colon + 1); }
+      }
+      if (port) {
+        if (!/^\\d+$/.test(port) || Number(port) > 65535) throw new TypeError("Invalid URL");
+        port = String(Number(port));
+      }
+      if (protocol === "file:" && hostname === "localhost") hostname = "";
+      if (SPECIAL_PORTS[protocol] && !hostname) throw new TypeError("Invalid URL");
+      if (SPECIAL_PORTS[protocol] === port) port = "";
+      if (hostname && /[\\s/?#@]/.test(hostname)) throw new TypeError("Invalid URL");
+      return { username, password, hostname, port };
+    };
+    const parseUrlParts = (input, base) => {
+      const cleaned = String(input).replace(/^[\\u0000-\\u0020]+|[\\u0000-\\u0020]+$/g, "").replace(/[\\t\\r\\n]/g, "");
+      const baseParts = base === undefined ? null : (base instanceof URL ? { ...urlData.get(base) } : parseUrlParts(base));
+      const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(cleaned);
+      if (schemeMatch) {
+        const protocol = schemeMatch[1].toLowerCase() + ":";
+        let rest = cleaned.slice(schemeMatch[0].length);
+        const special = isSpecial(protocol);
+        if (special && baseParts && baseParts.protocol === protocol && !rest.startsWith("//") && !rest.startsWith("\\\\")) {
+          return parseUrlParts(rest, formatHref(baseParts));
+        }
+        let hash = "", search = "";
+        const hIdx = rest.indexOf("#");
+        if (hIdx >= 0) { hash = rest.slice(hIdx); rest = rest.slice(0, hIdx); }
+        const qIdx = rest.indexOf("?");
+        if (qIdx >= 0) { search = rest.slice(qIdx); rest = rest.slice(0, qIdx); }
+        if (protocol === "file:") {
+          rest = rest.replace(/\\\\/g, "/");
+        } else if (special) {
+          rest = rest.replace(/^[/\\\\]+/, (m) => m.length >= 2 ? "//" : "/");
+        }
+        let hasAuthority = false, username = "", password = "", hostname = "", port = "", pathname = "";
+        if (protocol === "file:") {
+          hasAuthority = true;
+          if (rest.startsWith("///")) {
+            pathname = normalizePath(rest.slice(2));
+          } else if (rest.startsWith("//")) {
+            const after = rest.slice(2);
+            const slash = after.indexOf("/");
+            const auth = slash < 0 ? after : after.slice(0, slash);
+            const rawPath = slash < 0 ? "" : after.slice(slash);
+            ({ username, password, hostname, port } = parseAuthority(auth, protocol));
+            pathname = normalizePath(rawPath || "/");
+          } else {
+            pathname = normalizePath(rest || "/");
+          }
+        } else if (rest.startsWith("//")) {
+          hasAuthority = true;
+          const after = rest.slice(2);
+          const slash = special ? after.search(/[/\\\\]/) : after.indexOf("/");
+          const auth = slash < 0 ? after : after.slice(0, slash);
+          const rawPath = slash < 0 ? "" : after.slice(slash);
+          ({ username, password, hostname, port } = parseAuthority(auth, protocol));
+          pathname = special ? normalizePath(rawPath.replace(/\\\\/g, "/") || "/") : (rawPath ? normalizePath(rawPath) : "");
+        } else if (special) {
+          if (protocol !== "file:") throw new TypeError("Invalid URL");
+          hasAuthority = true;
+          pathname = normalizePath(rest.replace(/\\\\/g, "/") || "/");
+        } else {
+          pathname = rest;
+        }
+        return {
+          protocol, hasAuthority, username, password, hostname, port,
+          pathname: encPath(pathname),
+          search: search === "?" ? "" : encQuery(search),
+          hash: hash === "#" ? "" : encHash(hash),
+        };
+      }
+      if (!baseParts) throw new TypeError("Invalid URL");
+      if (!cleaned) return { ...baseParts };
+      if (cleaned.startsWith("#")) return { ...baseParts, hash: cleaned === "#" ? "" : encHash(cleaned) };
+      const special = isSpecial(baseParts.protocol);
+      let rest = cleaned, hash = "", search = "";
+      const hIdx = rest.indexOf("#");
+      if (hIdx >= 0) { hash = rest.slice(hIdx); rest = rest.slice(0, hIdx); }
+      const qIdx = rest.indexOf("?");
+      if (qIdx >= 0) { search = rest.slice(qIdx); rest = rest.slice(0, qIdx); }
+      if (rest === "" && search) {
+        return { ...baseParts, search: search === "?" ? "" : encQuery(search), hash: hash === "#" ? "" : encHash(hash) };
+      }
+      if (rest.startsWith("//") || (special && rest.startsWith("\\\\"))) {
+        const after = rest.slice(2);
+        const slash = special ? after.search(/[/\\\\]/) : after.indexOf("/");
+        const auth = slash < 0 ? after : after.slice(0, slash);
+        const rawPath = slash < 0 ? "" : after.slice(slash);
+        const { username, password, hostname, port } = parseAuthority(auth, baseParts.protocol);
+        return {
+          protocol: baseParts.protocol, hasAuthority: true, username, password, hostname, port,
+          pathname: encPath(special ? normalizePath(rawPath.replace(/\\\\/g, "/") || "/") : (rawPath ? normalizePath(rawPath) : "")),
+          search: search === "?" ? "" : encQuery(search),
+          hash: hash === "#" ? "" : encHash(hash),
+        };
+      }
+      if (!baseParts.hasAuthority) throw new TypeError("Invalid URL");
+      const normRest = special ? rest.replace(/\\\\/g, "/") : rest;
+      const merged = normRest.startsWith("/") ? normRest
+        : baseParts.pathname.slice(0, baseParts.pathname.lastIndexOf("/") + 1) + normRest;
+      return {
+        ...baseParts,
+        pathname: encPath(normalizePath(merged)),
+        search: search === "?" ? "" : encQuery(search),
+        hash: hash === "#" ? "" : encHash(hash),
+      };
+    };
+    const formatHref = (st) => {
+      const auth = st.hasAuthority
+        ? "//" + (st.username || st.password ? st.username + (st.password ? ":" + st.password : "") + "@" : "") +
+          st.hostname + (st.port ? ":" + st.port : "")
+        : "";
+      return st.protocol + auth + st.pathname + st.search + st.hash;
+    };
+    const urlData = new WeakMap();
+    const syncParams = (st, sp) => {
+      const data = spData.get(sp);
+      if (data) data.entries = parseQueryEntries(st.search);
+    };
+    class URL {
+      constructor(url, base) {
+        if (arguments.length === 0) throw new TypeError("URL constructor requires at least 1 argument");
+        let parsed;
+        try { parsed = parseUrlParts(url, base); }
+        catch (err) { throw new TypeError(base !== undefined ? "Invalid URL" : err.message); }
+        const sp = new globalThis.URLSearchParams(parsed.search);
+        const st = { ...parsed, sp };
+        const data = spData.get(sp);
+        if (data) data.onChange = () => { const s = sp.toString(); st.search = s ? "?" + s : ""; };
+        urlData.set(this, st);
+      }
+      static canParse(url, base) {
+        try { new URL(url, base); return true; } catch { return false; }
+      }
+      static parse(url, base) {
+        try { return new URL(url, base); } catch { return null; }
+      }
+      get href() { return formatHref(urlData.get(this)); }
+      set href(value) {
+        const st = urlData.get(this);
+        Object.assign(st, parseUrlParts(value));
+        syncParams(st, st.sp);
+      }
+      get origin() {
+        const st = urlData.get(this);
+        return SPECIAL_PORTS[st.protocol] ? st.protocol + "//" + st.hostname + (st.port ? ":" + st.port : "") : "null";
+      }
+      get protocol() { return urlData.get(this).protocol; }
+      set protocol(value) {
+        const m = /^([A-Za-z][A-Za-z0-9+.-]*):?/.exec(String(value));
+        if (!m) return;
+        const st = urlData.get(this);
+        const next = m[1].toLowerCase() + ":";
+        if (isSpecial(next) !== isSpecial(st.protocol)) return;
+        st.protocol = next;
+        if (SPECIAL_PORTS[next] === st.port) st.port = "";
+      }
+      get username() { return urlData.get(this).username; }
+      set username(value) {
+        const st = urlData.get(this);
+        if (st.hasAuthority && st.hostname) st.username = encUserinfo(String(value));
+      }
+      get password() { return urlData.get(this).password; }
+      set password(value) {
+        const st = urlData.get(this);
+        if (st.hasAuthority && st.hostname) st.password = encUserinfo(String(value));
+      }
+      get host() {
+        const st = urlData.get(this);
+        return st.hostname + (st.port ? ":" + st.port : "");
+      }
+      set host(value) {
+        const st = urlData.get(this);
+        if (!st.hasAuthority) return;
+        try {
+          const { hostname, port } = parseAuthority(String(value), st.protocol);
+          st.hostname = hostname; st.port = port;
+        } catch { /* Invalid host assignment is ignored per WHATWG URL spec. */ }
+      }
+      get hostname() { return urlData.get(this).hostname; }
+      set hostname(value) {
+        const st = urlData.get(this);
+        if (!st.hasAuthority) return;
+        const raw = String(value);
+        if (raw.includes(":") && !(raw.startsWith("[") && raw.endsWith("]"))) return;
+        try {
+          st.hostname = parseAuthority(raw, st.protocol).hostname;
+        } catch { /* Invalid hostname assignment is ignored per WHATWG URL spec. */ }
+      }
+      get port() { return urlData.get(this).port; }
+      set port(value) {
+        const st = urlData.get(this);
+        if (!st.hasAuthority || !st.hostname || st.protocol === "file:") return;
+        const raw = String(value).trim();
+        if (!raw) { st.port = ""; return; }
+        const m = /^(\\d+)/.exec(raw);
+        if (!m || Number(m[1]) > 65535) return;
+        const num = String(Number(m[1]));
+        st.port = SPECIAL_PORTS[st.protocol] === num ? "" : num;
+      }
+      get pathname() { return urlData.get(this).pathname; }
+      set pathname(value) {
+        const st = urlData.get(this);
+        if (!st.hasAuthority) return;
+        const raw = String(value);
+        st.pathname = encPath(normalizePath(isSpecial(st.protocol) ? raw.replace(/\\\\/g, "/") : raw));
+      }
+      get search() { return urlData.get(this).search; }
+      set search(value) {
+        const st = urlData.get(this);
+        const raw = String(value);
+        st.search = !raw || raw === "?" ? "" : encQuery(raw.startsWith("?") ? raw : "?" + raw);
+        syncParams(st, st.sp);
+      }
+      get searchParams() { return urlData.get(this).sp; }
+      get hash() { return urlData.get(this).hash; }
+      set hash(value) {
+        const st = urlData.get(this);
+        const raw = String(value);
+        st.hash = !raw || raw === "#" ? "" : encHash(raw.startsWith("#") ? raw : "#" + raw);
+      }
+      toString() { return this.href; }
+      toJSON() { return this.href; }
+      get [Symbol.toStringTag]() { return "URL"; }
+    }
+    defineGlobal("URL", URL);
+  }
+  if (typeof globalThis.structuredClone === "undefined") {
+    const ERROR_CTORS = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+    const dataCloneError = (msg) => Object.assign(new Error(msg), { name: "DataCloneError" });
+    const cloneValue = (value, seen) => {
+      if (value === null || typeof value !== "object") {
+        if (typeof value === "function" || typeof value === "symbol") {
+          throw dataCloneError("Value of type " + typeof value + " could not be cloned");
+        }
+        return value;
+      }
+      if (seen.has(value)) return seen.get(value);
+      const tag = Object.prototype.toString.call(value);
+      if (tag === "[object Date]") { const c = new Date(value.getTime()); seen.set(value, c); return c; }
+      if (tag === "[object RegExp]") { const c = new RegExp(value.source, value.flags); seen.set(value, c); return c; }
+      if (tag === "[object Boolean]") { const c = new Boolean(value.valueOf()); seen.set(value, c); return c; }
+      if (tag === "[object Number]") { const c = new Number(value.valueOf()); seen.set(value, c); return c; }
+      if (tag === "[object String]") { const c = new String(value.valueOf()); seen.set(value, c); return c; }
+      if (value instanceof ArrayBuffer) { const c = value.slice(0); seen.set(value, c); return c; }
+      if (ArrayBuffer.isView(value)) {
+        const buf = cloneValue(value.buffer, seen);
+        const c = value instanceof DataView
+          ? new DataView(buf, value.byteOffset, value.byteLength)
+          : new value.constructor(buf, value.byteOffset, value.length);
+        seen.set(value, c);
+        return c;
+      }
+      if (value instanceof Map) {
+        const c = new Map();
+        seen.set(value, c);
+        for (const [k, v] of value.entries()) c.set(cloneValue(k, seen), cloneValue(v, seen));
+        return c;
+      }
+      if (value instanceof Set) {
+        const c = new Set();
+        seen.set(value, c);
+        for (const v of value.values()) c.add(cloneValue(v, seen));
+        return c;
+      }
+      if (value instanceof Error) {
+        const Ctor = ERROR_CTORS[value.name] ?? Error;
+        const c = typeof AggregateError === "function" && value instanceof AggregateError
+          ? new AggregateError([], value.message) : new Ctor(value.message);
+        seen.set(value, c);
+        if (value.name !== c.name) c.name = value.name;
+        if (typeof value.stack === "string") c.stack = value.stack;
+        if (typeof AggregateError === "function" && value instanceof AggregateError && Array.isArray(value.errors)) {
+          c.errors = cloneValue(value.errors, seen);
+        }
+        if ("cause" in value) Object.defineProperty(c, "cause", { value: cloneValue(value.cause, seen), writable: true, enumerable: false, configurable: true });
+        for (const k of Object.keys(value)) c[k] = cloneValue(value[k], seen);
+        return c;
+      }
+      if (Array.isArray(value)) {
+        const c = new Array(value.length);
+        seen.set(value, c);
+        for (const k of Object.keys(value)) c[k] = cloneValue(value[k], seen);
+        return c;
+      }
+      if (tag === "[object Promise]" || tag === "[object WeakMap]" || tag === "[object WeakSet]" ||
+          tag === "[object WeakRef]" || tag === "[object FinalizationRegistry]" ||
+          tag === "[object Generator]" || tag === "[object AsyncGenerator]" || tag === "[object Module]") {
+        throw dataCloneError(tag.slice(8, -1) + " object could not be cloned");
+      }
+      const c = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+      seen.set(value, c);
+      for (const k of Object.keys(value)) c[k] = cloneValue(value[k], seen);
+      return c;
+    };
+    defineGlobal("structuredClone", function structuredClone(value) { return cloneValue(value, new Map()); });
+  }
+})();`;
+
+/**
+ * Wraps the model's script with Web globals and Error-friendly JSON serialization. QuickJS `Error` fields are
+ * non-enumerable, so `{ reason }` from `Promise.allSettled`, a caught error, or `JSON.stringify(err)` would
+ * otherwise serialize as `{}`. The return value, `JSON.stringify`, and `text()` render errors as `{ name, message }`
+ * plus own enumerable fields.
  */
 const CODEMODE_ERROR_JSON_PRELUDE = "const __oodaJson = globalThis.JSON, __oodaText = globalThis.text;" +
   " const __oodaError = (key, value) => value instanceof Error ? { ...value, name: value.name, message: value.message } : value;" +
@@ -64,6 +752,8 @@ const CODEMODE_ERROR_JSON_PRELUDE = "const __oodaJson = globalThis.JSON, __oodaT
   " : Array.isArray(replacer) ? replacer : __oodaError, space) });" +
   " const text = (value) => __oodaText(value !== null && typeof value === \"object\" ? __oodaPlain(value) : value);" +
   " return __oodaPlain(await (async () => {";
+const CODEMODE_PRELUDE = `${CODEMODE_WEB_GLOBALS_PRELUDE}\n${CODEMODE_ERROR_JSON_PRELUDE}`;
+const CODEMODE_PRELUDE_LINES = CODEMODE_PRELUDE.split("\n").length;
 const CODEMODE_ERROR_JSON_SUFFIX = "})());";
 
 const PI_RECEIVED_ARGUMENTS = "\n\nReceived arguments:\n";
@@ -336,10 +1026,11 @@ export function codemodeExtension(
             beforeExecute();
             // The same deadline covers both profile admission and Pi's worker pool.
             const directive = JSON.stringify({ max_output_tokens: budget });
-            // The directive replaces the model's own @options line, or else is one extra line above its code; the
-            // Error-serialization prelude adds one more line, and its closing suffix follows the model's last line.
-            const shift = code.startsWith("\n") ? 1 : 2;
-            const script = `// @options: ${directive}\n${CODEMODE_ERROR_JSON_PRELUDE}${shift === 2 ? "\n" : ""}${code}\n${CODEMODE_ERROR_JSON_SUFFIX}`;
+            // Line 1 is the directive (replacing any model @options line), followed by CODEMODE_PRELUDE_LINES
+            // lines of prelude, then the model's code, and finally the closing suffix line.
+            const firstUserLine = CODEMODE_PRELUDE_LINES + 2;
+            const shift = CODEMODE_PRELUDE_LINES + (code.startsWith("\n") ? 0 : 1);
+            const script = `// @options: ${directive}\n${CODEMODE_PRELUDE}${code.startsWith("\n") ? "" : "\n"}${code}\n${CODEMODE_ERROR_JSON_SUFFIX}`;
             // Scripts see (in ALL_TOOLS, searchTools, describeTool, describeNamespace) and call only the
             // tools the run allows now, so a tool revoked mid-run cannot be discovered from a script.
             // Copy the descriptors: Pi's context getters must stay lazy.
@@ -351,7 +1042,7 @@ export function codemodeExtension(
             const output = withNestedImages(await tool.execute(id, { ...params, code: script }, scriptSignal, update, scoped), nestedImages?.(id));
             const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
               directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
-            const hinted = unwrapToolEnvelopes(withSyntaxErrorHint(output, script, shift, fileTools ?? []));
+            const hinted = unwrapToolEnvelopes(withSyntaxErrorHint(output, script, shift, firstUserLine, fileTools ?? []));
             const shielded = transformResult && !hinted.isError && !fullOutputPath(hinted.details)
               ? await transformResult(id, code, hinted) : hinted;
             const scrubbed = hasOversizedInlineBase64(shielded.content, inlineBase64MaxChars)
@@ -440,7 +1131,7 @@ function sourceSnippet(line: string, column?: number): string {
  * literal. `fileTools` are the direct file tools the run can use instead for multi-line content.
  * Everything else in the result, including its structure, is unchanged.
  */
-function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shift: number,
+function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shift: number, firstUserLine: number,
   fileTools: readonly string[]): AgentToolResult<T> {
   if (!output.isError) return output;
   const index = output.content.findLastIndex((part) => part.type === "text" && part.text.includes(SCRIPT_ERROR));
@@ -451,9 +1142,9 @@ function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shif
   const lastLine = script.split("\n").length - 1;
   const error = part.text.slice(at)
     .replace(/\n[ \t]+at [^\n]*\(codemode\.js:(\d+)(?::\d+)?\)(?=\n|$)/g, (frame, line: string) =>
-      Number(line) > shift && Number(line) <= lastLine ? frame : "")
+      Number(line) >= firstUserLine && Number(line) <= lastLine ? frame : "")
     .replace(/\bcodemode\.js:(\d+)/g, (match, line: string) =>
-      Number(line) > shift ? `codemode.js:${Number(line) - shift}` : match);
+      Number(line) >= firstUserLine ? `codemode.js:${Number(line) - shift}` : match);
   let hint = "";
   if (error.startsWith("SyntaxError")) {
     // A parse failure's first frame is the script itself; a runtime one (JSON.parse) is called from it.
@@ -654,7 +1345,11 @@ export function recoveredPiToolContext(events: readonly CanonicalEvent[]): strin
   const receipts = new Set(events.filter(({ kind }) => kind === "tool_result").map(key));
   const lines = events.map((event) => {
     const { kind, payload, eventId, runId } = event;
-    const ids = { eventId, runId, toolCallId: payload.toolCallId, toolName: payload.toolName };
+    const ids = {
+      eventId, runId, toolCallId: payload.toolCallId,
+      ...(typeof payload.parentToolCallId === "string" && { parentToolCallId: payload.parentToolCallId }),
+      toolName: payload.toolName,
+    };
     return JSON.stringify(kind === "tool_call"
       ? { ...ids, kind, arguments: payload.args, outcome: receipts.has(key(event)) ? "receipt recorded" : "outcome unknown" }
       : { ...ids, kind, receipt: payload.text, isError: payload.isError });
@@ -725,12 +1420,48 @@ const clip = (text: string, max: number) => {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 };
 
+function clipNestedArgs(args: unknown, maxChars: number): unknown {
+  const sanitized = omitImageBlocks(args);
+  if (!(maxChars > 0)) return sanitized;
+  const clipValue = (value: unknown, depth: number): unknown => {
+    if (typeof value === "string") {
+      if (value.length <= maxChars) return value;
+      const head = clip(value, maxChars);
+      return `${head}\n[… ${value.length - head.length} more characters truncated]`;
+    }
+    if (!value || typeof value !== "object" || depth > 8) return value;
+    if (Array.isArray(value)) return value.map((item) => clipValue(item, depth + 1));
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, clipValue(v, depth + 1)]));
+  };
+  const clipped = clipValue(sanitized, 0);
+  const encoded = JSON.stringify(clipped);
+  if (encoded !== undefined && encoded.length > maxChars * 2) {
+    const head = clip(encoded, maxChars);
+    return { _truncated: true, preview: head, argsChars: encoded.length };
+  }
+  return clipped;
+}
+
+export function piNestedToolCallEvent(
+  toolCallId: string, parentToolCallId: string, toolName: string, args: unknown,
+  req: RunnerTurnRequest, idempotencyKey: string, limits?: ToolResultEventLimits, occurredAt = Date.now(),
+): CanonicalEventInput {
+  return {
+    kind: "tool_call", role: "assistant", trustTier: "internal", runId: req.runId,
+    // Hidden so nested script receipts never crowd recentEventLimit (forContext) or user-facing transcript views;
+    // readUncoveredPiTools still reads them by `pi:*` key for crash recovery.
+    occurredAt, idempotencyKey, visibility: { sourceTool: toolName, isHidden: true }, searchableText: "",
+    payload: { toolCallId, parentToolCallId, toolName, args: clipNestedArgs(args, limits?.toolResultEventMaxChars ?? 0) },
+  };
+}
+
 /**
  * Pi's full result already lives in `pi_entries`, so its event keeps a bounded preview plus the metadata readers use
  * (`message` stays a content-free marker so readers still tell Pi's own results from foreign ones).
  */
 export function piToolResultEvent(
-  message: ToolResultMessage, req: RunnerTurnRequest, idempotencyKey: string, limits?: ToolResultEventLimits,
+  message: Omit<ToolResultMessage, "details"> & { details?: unknown }, req: RunnerTurnRequest, idempotencyKey: string, limits?: ToolResultEventLimits,
+  parentToolCallId?: string,
 ): CanonicalEventInput {
   const images = message.content.filter((part) => part.type === "image").length;
   const full = contentText(message.content) || (images ? `[${images > 1 ? `${images} images` : "image"} omitted]` : "");
@@ -740,10 +1471,13 @@ export function piToolResultEvent(
     .flatMap(([key, value]) => value === null || typeof value !== "object" ? [[key, typeof value === "string" ? clip(value, maxChars) : value]] : []))
     : undefined;
   const { role, toolCallId, toolName, isError, timestamp } = message;
+  const nested = parentToolCallId !== undefined;
   return { kind: "tool_result", role: "tool", trustTier: "tool_output", runId: req.runId,
-    occurredAt: timestamp, idempotencyKey, visibility: { sourceTool: toolName },
-    searchableText: clip(full, limits?.toolResultSearchMaxChars ?? 0),
-    payload: { toolCallId, toolName, isError,
+    occurredAt: timestamp, idempotencyKey,
+    visibility: nested ? { sourceTool: toolName, isHidden: true } : { sourceTool: toolName },
+    // Keep nested codemode outputs out of FTS so data the script intentionally filtered out never bloats events_fts.
+    searchableText: nested ? "" : clip(full, limits?.toolResultSearchMaxChars ?? 0),
+    payload: { toolCallId, ...(nested && { parentToolCallId }), toolName, isError,
       text: text === full ? full : `${text}\n[… ${full.length - text.length} more characters truncated]`,
       ...(text !== full && { textChars: full.length }),
       message: { role, toolCallId, toolName, isError, timestamp, ...(details && Object.keys(details).length && { details }) } } };

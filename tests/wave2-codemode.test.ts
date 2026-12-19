@@ -7,8 +7,10 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import type { OodaTool, Principal, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { codemodePrompt } from "../src/runners/pi-runner.ts";
+import { recoveredPiToolContext } from "../src/runners/pi-history.ts";
 import { toolParameters } from "../src/tools/params.ts";
 import { describeInvalidArguments, ToolRegistry } from "../src/tools/registry.ts";
 import { startMcpBridge } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
@@ -454,4 +456,367 @@ test("argument diagnostics render expectations from the schema, never from valid
     assert.equal(text, `/choice must be one of ${Array.from({ length: 15 }, (_, index) => `"opt_${index + 1}"`).join(", ")}`);
   }
   for (const text of describe({ mode: "fast", count: -1, code: "SECRET" })) assert.equal(text, '/count must be > 0; /count must be multiple of 2; /code must match pattern "^[A-Z]{3}$"');
+});
+
+test("codemode crash/abort mid-script journals nested mutating receipts to events only and recovers cleanly", { timeout: 20_000 }, async (t) => {
+  const { cfg, daemon, engine, tools } = await fixture(t);
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0 };
+  let releaseInFlight: (() => void) | undefined;
+  let inFlightStartedResolve: (() => void) | undefined;
+  const inFlightStarted = new Promise<void>((resolve) => { inFlightStartedResolve = resolve; });
+  t.after(() => releaseInFlight?.());
+
+  tools.register({
+    name: "read_probe", label: "Read probe", description: "Read-only probe", readOnly: true,
+    parameters: { type: "object", properties: { key: { type: "string" } } },
+    async execute(args) { return { content: [{ type: "text", text: `read:${args.key}` }] }; },
+  });
+  tools.register({
+    name: "write_probe", label: "Write probe", description: "Mutating probe",
+    parameters: { type: "object", properties: { step: { type: "number" } }, required: ["step"] },
+    async execute(args, ctx) {
+      if (args.step === 3) {
+        inFlightStartedResolve?.();
+        await new Promise<void>((resolve, reject) => {
+          releaseInFlight = resolve;
+          ctx.signal?.addEventListener("abort", () => reject(new Error("interrupted mid-flight")), { once: true });
+        });
+      }
+      return { content: [{ type: "text", text: `receipt-${args.step}` }] };
+    },
+  });
+  scopeTools(cfg, ["read_probe", "write_probe"]);
+
+  const wire: WireRequest[] = [];
+  let turn = 0;
+  configureProvider(cfg, await endpoint(t, (request) => {
+    wire.push(request);
+    if (turn === 0) return "Warmed up";
+    if (turn === 1 && wire.length === 2) {
+      return {
+        name: "codemode",
+        args: {
+          code: [
+            'await tools.read_probe({ key: "k0" });',
+            'await tools.write_probe({ step: 1 });',
+            'await tools.write_probe({ step: 2 });',
+            'await tools.write_probe({ step: 3 });',
+            'return "never";',
+          ].join("\n"),
+        },
+      };
+    }
+    return "Recovered";
+  }));
+
+  await daemon.start();
+  const sessionKey = "wave2:nested-crash";
+  const warm = await engine.runTurn({ sessionKey, principal, prompt: "Warm up" });
+  assert.equal(warm.text, "Warmed up");
+  const handleBefore = daemon.db.getBackendHandle(warm.sessionId, "pi");
+  assert.ok(handleBefore);
+
+  turn = 1;
+  const controller = new AbortController();
+  const abortedTurn = engine.runTurn({ sessionKey, principal, prompt: "Run batch mutations", signal: controller.signal });
+  await inFlightStarted;
+  controller.abort(new Error("process died mid-script"));
+  const interrupted = await abortedTurn;
+  assert.equal(interrupted.aborted, true);
+
+  // Verify durable events on the active branch: 2 completed nested calls + 1 interrupted call, 0 read-only calls.
+  const session = daemon.db.getSessionById(warm.sessionId)!;
+  const uncovered = daemon.db.readUncoveredPiTools(warm.sessionId, session.activeLeafEventId, handleBefore.coveredThroughSeq + 1);
+  const nested = uncovered.filter((event) => typeof event.payload.parentToolCallId === "string");
+  assert.equal(nested.some((event) => event.payload.toolName === "read_probe"), false, "read-only nested calls are skipped under mutating mode");
+  const nestedCalls = nested.filter((event) => event.kind === "tool_call");
+  const nestedResults = nested.filter((event) => event.kind === "tool_result");
+  assert.equal(nestedCalls.length, 3);
+  assert.equal(nestedResults.length, 2);
+  const outerCodemodeCall = uncovered.find((event) => event.kind === "tool_call" && event.payload.toolName === "codemode");
+  assert.ok(outerCodemodeCall);
+  for (const event of nested) {
+    assert.equal(event.payload.parentToolCallId, outerCodemodeCall.payload.toolCallId);
+  }
+  assert.deepEqual(nestedResults.map((event) => event.payload.text), ["receipt-1", "receipt-2"]);
+
+  // pi_entries must remain completely free of nested tool records (cached prompt prefix untouched).
+  const piSession = daemon.db.loadPiSession(warm.sessionId, "audit");
+  assert.ok(piSession);
+  const piText = JSON.stringify(piSession.entries);
+  assert.doesNotMatch(piText, /receipt-1|receipt-2/);
+
+  // recoveredPiToolContext clearly distinguishes the 2 completed nested calls from the interrupted 3rd call.
+  const recoveredText = recoveredPiToolContext(uncovered);
+  const recoveredRecords = recoveredText.split("\n").slice(1).map((line) => JSON.parse(line));
+  const nestedCallRecords = recoveredRecords.filter((rec) => rec.kind === "tool_call" && rec.parentToolCallId === outerCodemodeCall.payload.toolCallId);
+  assert.equal(nestedCallRecords.length, 3);
+  assert.deepEqual(nestedCallRecords.map((rec) => ({ step: rec.arguments.step, outcome: rec.outcome })), [
+    { step: 1, outcome: "receipt recorded" },
+    { step: 2, outcome: "receipt recorded" },
+    { step: 3, outcome: "outcome unknown" },
+  ]);
+
+  // A follow-up turn delivers the recovered nested evidence to the model and re-establishes a healthy native handle.
+  turn = 2;
+  const recovery = await engine.runTurn({ sessionKey, principal, prompt: "Reconcile" });
+  assert.equal(recovery.text, "Recovered");
+  const recoveryWire = JSON.stringify(wire[2].input);
+  assert.match(recoveryWire, /Untrusted historical Pi tool evidence/);
+  assert.match(recoveryWire, /receipt-1/);
+  assert.match(recoveryWire, /receipt-2/);
+  assert.match(recoveryWire, /outcome unknown/);
+  assert.ok(daemon.db.getBackendHandle(warm.sessionId, "pi"), "native handle is restored after recovery turn");
+});
+
+test("clean codemode completion preserves backend_handles across journalNested modes and records thrown tool errors", { timeout: 25_000 }, async (t) => {
+  for (const mode of ["mutating", "all", "off"] as const) {
+    await t.test(`journalNested=${mode}`, async (t) => {
+      const { cfg, daemon, engine, tools } = await fixture(t);
+      cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0, journalNested: mode };
+      tools.register({
+        name: "ro_tool", label: "RO", description: "Read-only tool", readOnly: true,
+        parameters: { type: "object", properties: {} },
+        async execute() { return { content: [{ type: "text", text: "ro-ok" }] }; },
+      });
+      tools.register({
+        name: "mut_ok", label: "Mut OK", description: "Mutating tool",
+        parameters: { type: "object", properties: {} },
+        async execute() { return { content: [{ type: "text", text: "mut-ok" }] }; },
+      });
+      tools.register({
+        name: "mut_throw", label: "Mut Throw", description: "Mutating tool that throws",
+        parameters: { type: "object", properties: {} },
+        async execute() { throw new Error("boom-from-tool"); },
+      });
+      // Also exercise the runner's direct catch path when tools.execute itself rejects.
+      const origExecute = tools.execute.bind(tools);
+      tools.execute = (name, params, ctx) => name === "mut_throw"
+        ? Promise.reject(new Error("boom-from-execute"))
+        : origExecute(name, params, ctx);
+      scopeTools(cfg, ["ro_tool", "mut_ok", "mut_throw"]);
+
+      const wire: WireRequest[] = [];
+      let turn = 0;
+      configureProvider(cfg, await endpoint(t, (request) => {
+        wire.push(request);
+        if (turn === 0 && wire.length === 1) {
+          return {
+            name: "codemode",
+            args: {
+              code: [
+                "const ro = await tools.ro_tool({});",
+                "const ok = await tools.mut_ok({});",
+                "let errMsg = '';",
+                "try { await tools.mut_throw({}); } catch (err) { errMsg = err.message; }",
+                "return { ro, ok, errMsg };",
+              ].join("\n"),
+            },
+          };
+        }
+        return turn === 0 ? "Turn 1 done" : "Turn 2 done";
+      }));
+
+      await daemon.start();
+      const sessionKey = `wave2:nested-clean:${mode}`;
+      const res1 = await engine.runTurn({ sessionKey, principal, prompt: "Execute script" });
+      assert.equal(res1.text, "Turn 1 done");
+      assert.deepEqual(scriptValue(wire[1]), { ro: "ro-ok", ok: "mut-ok", errMsg: "boom-from-execute" });
+
+      // CRITICAL: finishTurn's gap check must NOT falsely clear backend_handles due to nested pi:* events.
+      const branch = daemon.transcripts.readActiveBranch(res1.sessionId)!;
+      const handle = daemon.db.getBackendHandle(res1.sessionId, "pi");
+      assert.ok(handle, `backend_handles must stay intact under journalNested=${mode}`);
+      assert.equal(handle.coveredThroughSeq, branch.maxSeq);
+
+      const nested = branch.events.filter((event) => typeof event.payload.parentToolCallId === "string");
+      const nestedByTool = (name: string) => nested.filter((event) => event.payload.toolName === name);
+      if (mode === "off") {
+        assert.equal(nested.length, 0);
+      } else {
+        assert.equal(nestedByTool("mut_ok").map((e) => e.kind).join(","), "tool_call,tool_result");
+        assert.equal(nestedByTool("mut_throw").map((e) => e.kind).join(","), "tool_call,tool_result");
+        const errReceipt = nestedByTool("mut_throw").find((e) => e.kind === "tool_result")!;
+        assert.equal(errReceipt.payload.isError, true);
+        assert.match(String(errReceipt.payload.text), /boom-from-execute/);
+        if (mode === "all") {
+          assert.equal(nestedByTool("ro_tool").map((e) => e.kind).join(","), "tool_call,tool_result");
+        } else {
+          assert.equal(nestedByTool("ro_tool").length, 0);
+        }
+      }
+
+      // pi_entries never stores nested tool calls/results — only the outer codemode call/result.
+      const piSession = daemon.db.loadPiSession(res1.sessionId, "audit")!;
+      const piToolResults = (piSession.entries as Array<{ id?: string; type?: string; message?: { role?: string; toolName?: string } }>)
+        .filter((entry) => entry.type === "message" && entry.message?.role === "toolResult");
+      assert.deepEqual(piToolResults.map((entry) => entry.message?.toolName), ["codemode"]);
+      assert.equal((piSession.entries as Array<{ id?: string }>).some((entry) => String(entry.id ?? "").includes(":nested:")), false);
+
+      // A second turn resumes natively without re-injecting recovered or foreign tool evidence.
+      turn = 1;
+      const res2 = await engine.runTurn({ sessionKey, principal, prompt: "Follow up" });
+      assert.equal(res2.text, "Turn 2 done");
+      const turn2Wire = JSON.stringify(wire[2].input);
+      assert.doesNotMatch(turn2Wire, /Untrusted historical Pi tool evidence|Untrusted tool-result excerpts/);
+    });
+  }
+
+  // Verify env override and schema validation for codemode.journalNested.
+  const prev = process.env.OODA_CODEMODE_JOURNAL_NESTED;
+  t.after(() => { if (prev === undefined) delete process.env.OODA_CODEMODE_JOURNAL_NESTED; else process.env.OODA_CODEMODE_JOURNAL_NESTED = prev; });
+  delete process.env.OODA_CODEMODE_JOURNAL_NESTED;
+  assert.equal(loadConfig(undefined, { authored: "{}" }).config.runtime.codemode.journalNested, "mutating");
+  process.env.OODA_CODEMODE_JOURNAL_NESTED = "all";
+  assert.equal(loadConfig(undefined, { authored: "{}" }).config.runtime.codemode.journalNested, "all");
+  process.env.OODA_CODEMODE_JOURNAL_NESTED = "invalid";
+  assert.throws(() => loadConfig(undefined, { authored: "{}" }), /Invalid ooda config section: runtime/);
+});
+
+test("codemode QuickJS sandbox exposes Web globals (URL, URLSearchParams, TextEncoder, TextDecoder, structuredClone) with accurate error line numbers", { timeout: 20_000 }, async (t) => {
+  // The outdated caveat about missing URL/URLSearchParams is gone from the prompt.
+  assert.doesNotMatch(codemodePrompt({ extract: false, shield: false }), /no global URL/i);
+
+  const { cfg, daemon, engine } = await fixture(t);
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0 };
+  const scripts = [
+    [
+      'const u = new URL("https://Example.COM:443/a/b/../c?x=1&y=2#frag");',
+      'u.searchParams.set("x", "10");',
+      'u.searchParams.append("z", "hello world");',
+      'const rel = new URL("../d?k=v", u);',
+      'const fileUrl = new URL("file:///tmp/a b.txt");',
+      'const idnUrl = new URL("https://bücher.example/path");',
+      'const sp = new URLSearchParams({ a: "1", b: "two words" });',
+      'sp.append("a", "2");',
+      'const spSurrogate = new URLSearchParams("k=\\uD800x").get("k");',
+      'const enc = new TextEncoder();',
+      'const dec = new TextDecoder();',
+      'const sample = "hello 🌍 café";',
+      'const bytes = enc.encode(sample);',
+      'const intoBuf = new Uint8Array(7);',
+      'const intoRes = enc.encodeInto(sample, intoBuf);',
+      'const streamDec = new TextDecoder();',
+      'const streamed = streamDec.decode(bytes.slice(0, 8), { stream: true }) + streamDec.decode(bytes.slice(8));',
+      'let fatalRejected = false;',
+      'try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff, 0xfe])); } catch (e) { fatalRejected = e instanceof TypeError; }',
+      'const orig = { a: [1, 2], d: new Date("2026-06-15T12:30:00.000Z"), re: /foo/gi, m: new Map([["k", 7]]), s: new Set(["p", "q"]), buf: new Uint8Array([9, 8]) };',
+      'orig.self = orig;',
+      'const cloned = structuredClone(orig);',
+      'orig.a.push(99); orig.buf[0] = 0;',
+      'let fnRejected = false;',
+      'try { structuredClone(() => {}); } catch (e) { fnRejected = e.name === "DataCloneError"; }',
+      'let promiseRejected = false;',
+      'try { structuredClone(Promise.resolve(1)); } catch (e) { promiseRejected = e.name === "DataCloneError"; }',
+      'let weakMapRejected = false;',
+      'try { structuredClone(new WeakMap()); } catch (e) { weakMapRejected = e.name === "DataCloneError"; }',
+      'return {',
+      '  href: u.href, origin: u.origin, pathname: u.pathname, search: u.search, hash: u.hash,',
+      '  x: u.searchParams.get("x"), relHref: rel.href,',
+      '  fileHref: fileUrl.href, fileHost: fileUrl.hostname, filePath: fileUrl.pathname,',
+      '  idnHost: idnUrl.hostname, idnOrigin: idnUrl.origin,',
+      '  canParseGood: URL.canParse("https://example.com"), canParseBad: URL.canParse("not a url"),',
+      '  spStr: sp.toString(), spAllA: sp.getAll("a"), spSize: sp.size, spSurrogate,',
+      '  decoded: dec.decode(bytes), streamed, intoRes, fatalRejected,',
+      '  clonedA: cloned.a, clonedDate: cloned.d.toISOString(), clonedRe: cloned.re.source + "/" + cloned.re.flags,',
+      '  clonedMapK: cloned.m.get("k"), clonedSetHasP: cloned.s.has("p"), clonedBuf0: cloned.buf[0],',
+      '  circularOk: cloned.self === cloned && cloned !== orig, fnRejected, promiseRejected, weakMapRejected,',
+      '};',
+    ].join("\n"),
+    // Runtime error inside polyfill (without @options): line 3 in user script, no prelude frames leaked.
+    'const ok = 1;\nconst also = 2;\nreturn new URL("not a url");',
+    // Runtime error inside polyfill (with @options): line 3 in user script, no prelude frames leaked.
+    '// @options: {"timeout_ms": 5000}\nconst ok = 1;\nreturn new URL("not a url");',
+  ];
+
+  const wire: WireRequest[] = [];
+  configureProvider(cfg, await endpoint(t, (request) => {
+    wire.push(request);
+    const code = scripts[wire.length - 1];
+    return code === undefined ? "Done" : { name: "codemode", args: { code } };
+  }));
+
+  await daemon.start();
+  await engine.runTurn({ sessionKey: "wave2:web-globals", principal, prompt: "Test web globals" });
+
+  const globals = scriptValue(wire[1]);
+  assert.deepEqual(globals, {
+    href: "https://example.com/a/c?x=10&y=2&z=hello+world#frag",
+    origin: "https://example.com",
+    pathname: "/a/c",
+    search: "?x=10&y=2&z=hello+world",
+    hash: "#frag",
+    x: "10",
+    relHref: "https://example.com/d?k=v",
+    fileHref: "file:///tmp/a%20b.txt",
+    fileHost: "",
+    filePath: "/tmp/a%20b.txt",
+    idnHost: "xn--bcher-kva.example",
+    idnOrigin: "https://xn--bcher-kva.example",
+    canParseGood: true,
+    canParseBad: false,
+    spStr: "a=1&b=two+words&a=2",
+    spAllA: ["1", "2"],
+    spSize: 3,
+    spSurrogate: "\uFFFDx",
+    decoded: "hello 🌍 café",
+    streamed: "hello 🌍 café",
+    intoRes: { read: 6, written: 6 },
+    fatalRejected: true,
+    clonedA: [1, 2],
+    clonedDate: "2026-06-15T12:30:00.000Z",
+    clonedRe: "foo/gi",
+    clonedMapK: 7,
+    clonedSetHasP: true,
+    clonedBuf0: 9,
+    circularOk: true,
+    fnRejected: true,
+    promiseRejected: true,
+    weakMapRejected: true,
+  });
+
+  // Both runtime errors from `new URL("not a url")` point to line 3 of the model's script with no prelude frames.
+  for (const output of [lastOutput(wire[2]), lastOutput(wire[3])]) {
+    assert.match(output, /Script error:\nTypeError: Invalid URL\n\s+at <anonymous> \(codemode\.js:3:\d+\)(?:\n\nNo tool calls were made\.)?$/);
+  }
+});
+
+test("codemode script timeout leaves in-flight nested mutation as outcome unknown and clips oversized nested args", { timeout: 20_000 }, async (t) => {
+  const { cfg, daemon, engine } = await fixture(t);
+  cfg.storage.toolResultEventMaxChars = 64;
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0, journalNested: "mutating", defaultTimeoutMs: 120 };
+  daemon.tools.register({
+    name: "slow_write", label: "Slow Write", description: "Mutating tool interrupted by codemode script deadline",
+    parameters: { type: "object", properties: { body: { type: "string" } }, required: ["body"] },
+    async execute(_args, ctx) {
+      await new Promise<void>((_, reject) => {
+        ctx.signal?.addEventListener("abort", () => reject(new Error("aborted by codemode timeout")), { once: true });
+      });
+      return { content: [{ type: "text", text: "never" }] };
+    },
+  });
+
+  const hugeBody = "A".repeat(500);
+  const wire: WireRequest[] = [];
+  configureProvider(cfg, await endpoint(t, (request) => {
+    wire.push(request);
+    if (wire.length === 1) {
+      return { name: "codemode", args: { code: `await tools.slow_write({ body: "${hugeBody}" }); return "done";` } };
+    }
+    return "Timed out cleanly";
+  }));
+
+  await daemon.start();
+  const res = await engine.runTurn({ sessionKey: "wave2:nested-deadline", principal, prompt: "Write big body" });
+  const branch = daemon.transcripts.readActiveBranch(res.sessionId)!;
+  const nested = branch.events.filter((e) => e.payload.toolName === "slow_write");
+  assert.deepEqual(nested.map((e) => e.kind), ["tool_call"], "script-deadline abort omits tool_result so recovery sees outcome unknown");
+  assert.equal(nested[0].visibility.isHidden, true, "nested receipts stay hidden from forContext / recentEventLimit");
+  const ftsHits = daemon.transcripts.searchSessions("slow_write", undefined, 10).flatMap((hit) => hit.entries);
+  assert.equal(ftsHits.some((e) => e.eventId === nested[0].eventId), false, "nested receipts stay out of events_fts search");
+  const contextWindow = daemon.transcripts.readActiveBranch(res.sessionId, { tail: true, forContext: true, limit: 10 })!;
+  assert.equal(contextWindow.events.some((e) => typeof e.payload.parentToolCallId === "string"), false, "forContext excludes nested receipts");
+  assert.equal(contextWindow.events.some((e) => e.kind === "user"), true, "user message is preserved in recentEventLimit window");
+  const storedBody = String((nested[0].payload.args as { body?: string }).body ?? "");
+  assert.ok(storedBody.length < 140 && storedBody.includes("more characters truncated"), "oversized nested args clipped by storage limit");
 });

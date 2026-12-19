@@ -151,10 +151,14 @@ export function defaultConfig(): OodaConfig {
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 0, models: false,
+        journalNested: "mutating",
         defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: defaultCodemodeMaxResultChars,
         spillRetentionSec: defaultCodemodeSpillRetentionSec,
         directTools: [...codemodeDirectTools] },
-      toolWhisperer: { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 200 },
+      toolWhisperer: {
+        enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 200,
+        fallback: "off", bm25FallbackTopK: 5, bm25MinScore: 0,
+      },
       compaction: { thresholdRatio: 0.8, thresholdTokens: 0, keepRecentTokens: 20_000 },
       cacheWarming: "off",
       toolResultPruning: { enabled: true, minAgeTurns: 6, minChars: 2000, cacheTtlSec: 300 },
@@ -448,7 +452,8 @@ const codemodeSchema = Type.Object({
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
   defaultTimeoutMs: Type.Optional(nonnegativeInt), maxTimeoutMs: Type.Optional(nonnegativeInt),
   maxResultChars: Type.Optional(nonnegativeInt),
-  models: Type.Boolean(), directTools: Type.Optional(strings), extraDirectTools: Type.Optional(strings),
+  models: Type.Boolean(), journalNested: Type.Optional(literals(["mutating", "all", "off"])),
+  directTools: Type.Optional(strings), extraDirectTools: Type.Optional(strings),
 }, { additionalProperties: false });
 /** Pi requires provider + model; CLI runners forbid provider and may pin a model. */
 const fallbackTargetSchema = Type.Union([
@@ -528,6 +533,9 @@ const reloadableSchemas = {
       enabled: Type.Boolean(), minScore: Type.Number({ minimum: 0, maximum: 1 }), maxTools: nonnegativeInt,
       timeoutMs: nonnegativeInt, maxDescriptionChars: nonnegativeInt, lanes: Type.Optional(Type.Array(turnLane)),
       namedToolFastPath: Type.Optional(Type.Boolean()),
+      fallback: Type.Optional(literals(["bm25", "off"])),
+      bm25FallbackTopK: Type.Optional(nonnegativeInt),
+      bm25MinScore: Type.Optional(Type.Number({ minimum: 0 })),
     }, { additionalProperties: false }),
     compaction: Type.Optional(Type.Object({
       strategy: Type.Optional(literals(["pi", "shadow-notebook"])),
@@ -773,6 +781,7 @@ function applyEnv(config: OodaConfig): void {
         directTools: toolListEnv(env.OODA_CODEMODE_DIRECT_TOOLS),
         extraDirectTools: toolListEnv(env.OODA_CODEMODE_EXTRA_DIRECT_TOOLS),
         models: boolEnv(env.OODA_CODEMODE_MODELS),
+        journalNested: env.OODA_CODEMODE_JOURNAL_NESTED,
       },
     },
     prompt: {

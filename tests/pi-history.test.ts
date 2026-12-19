@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
-import { isCacheCold, projectImages, type ImageRetention } from "../src/runners/pi-history.ts";
+import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
+import { isCacheCold, projectImages, recoveredPiToolContext, type ImageRetention } from "../src/runners/pi-history.ts";
 
 const image = (name: string): ImageContent => ({ type: "image", mimeType: "image/png", data: Buffer.from(name).toString("base64") });
 const result = (toolCallId: string, ...content: ImageContent[]): ToolResultMessage => ({
@@ -118,4 +119,32 @@ test("maxRetainedImages = 0 never evicts, and maxWarmImages = 0 never evicts whi
   assert.equal(evicted.size, 0);
   projectImages(conversation(100, NOW - 999_000), { ...warm, maxWarmImages: 0 }, evicted, NOW);
   assert.equal(evicted.size, 92);
+});
+
+test("recoveredPiToolContext preserves parentToolCallId on nested codemode calls and distinguishes receipts from unknown outcomes", () => {
+  const base = { sessionId: "s1", parentEventId: null, runId: "run-1", trustTier: "internal" as const,
+    senderId: null, senderName: null, visibility: {}, occurredAt: NOW, observedAt: NOW, idempotencyKey: null };
+  const events: CanonicalEvent[] = [
+    { ...base, eventId: "e1", seq: 1, kind: "tool_call", role: "assistant",
+      payload: { toolCallId: "cm-1", toolName: "codemode", args: { code: "..." } } },
+    { ...base, eventId: "e2", seq: 2, kind: "tool_call", role: "assistant",
+      payload: { toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "write_item", args: { id: 1 } } },
+    { ...base, eventId: "e3", seq: 3, kind: "tool_result", role: "tool", trustTier: "tool_output",
+      payload: { toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "write_item", text: "ok-1", isError: false } },
+    { ...base, eventId: "e4", seq: 4, kind: "tool_call", role: "assistant",
+      payload: { toolCallId: "cm-1/2", parentToolCallId: "cm-1", toolName: "write_item", args: { id: 2 } } },
+  ];
+  const lines = recoveredPiToolContext(events).split("\n").slice(1).map((line) => JSON.parse(line));
+  assert.equal(lines.length, 4);
+  // Top-level call omits parentToolCallId and has no receipt (codemode crashed before completing).
+  assert.equal("parentToolCallId" in lines[0], false);
+  assert.equal(lines[0].outcome, "outcome unknown");
+  // Completed nested call carries parentToolCallId and shows "receipt recorded".
+  assert.equal(lines[1].parentToolCallId, "cm-1");
+  assert.equal(lines[1].outcome, "receipt recorded");
+  assert.equal(lines[2].parentToolCallId, "cm-1");
+  assert.equal(lines[2].receipt, "ok-1");
+  // Interrupted nested call carries parentToolCallId and shows "outcome unknown".
+  assert.equal(lines[3].parentToolCallId, "cm-1");
+  assert.equal(lines[3].outcome, "outcome unknown");
 });

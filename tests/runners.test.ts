@@ -1804,7 +1804,7 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
     const { cfg, db, engine, tools, start, transcripts } = await fixture(t, "pi");
     const nestedContexts: ToolCallContext[] = [];
     tools.register({
-      name: "facts", label: "Facts", description: "Retrieve facts",
+      name: "facts", label: "Facts", description: "Retrieve facts", readOnly: true,
       parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
       outputSchema: { type: "object", properties: { answer: { type: "integer" }, raw: { type: "string" } }, required: ["answer", "raw"] },
       async execute(_args, ctx) {
