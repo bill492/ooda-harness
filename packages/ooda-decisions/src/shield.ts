@@ -129,16 +129,79 @@ export function resolveOutputShieldConfig(config: unknown = {}): OutputShieldCon
 const regex = (source: string, flags = "u") => source ? new RegExp(source, flags) : undefined;
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-/** A test/build runner, a `process` log poll (direct or via Codemode `tools.process`), or a `process` call with no command. */
-export function hasLogIntent(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): boolean {
-  const call = input.hint ?? "";
-  if (regex(config.runnerPattern, "mu")?.test(call)) return true;
-  const { action, command } = input.params ?? {};
-  if (input.toolName === "process" && input.params) {
-    return config.processLogActions.includes(String(action)) || typeof command !== "string" || !command.trim();
+interface CompiledShieldConfig {
+  runnerPattern: string;
+  readIntentPattern: string;
+  anchorPattern: string;
+  processLogActions: readonly string[];
+  processLogActionsLen: number;
+  bypassTools: readonly string[];
+  bypassToolsLen: number;
+  eligibleTools: readonly string[];
+  eligibleToolsLen: number;
+  runnerRe?: RegExp;
+  readIntentRe?: RegExp;
+  anchorRe?: RegExp;
+  processLogActionSet: ReadonlySet<string>;
+  processLogCallRe?: RegExp;
+  bypassToolSet: ReadonlySet<string>;
+  eligibleAll: boolean;
+  eligibleToolSet: ReadonlySet<string>;
+}
+
+const compiledShieldCache = new WeakMap<OutputShieldConfig, CompiledShieldConfig>();
+
+function compiledShield(config: OutputShieldConfig): CompiledShieldConfig {
+  const cached = compiledShieldCache.get(config);
+  if (
+    cached &&
+    cached.runnerPattern === config.runnerPattern &&
+    cached.readIntentPattern === config.readIntentPattern &&
+    cached.anchorPattern === config.anchorPattern &&
+    cached.processLogActions === config.processLogActions &&
+    cached.processLogActionsLen === config.processLogActions.length &&
+    cached.bypassTools === config.bypassTools &&
+    cached.bypassToolsLen === config.bypassTools.length &&
+    cached.eligibleTools === config.eligibleTools &&
+    cached.eligibleToolsLen === config.eligibleTools.length
+  ) {
+    return cached;
   }
   const actions = config.processLogActions.map(escapeRegex).join("|");
-  return Boolean(actions) && new RegExp(String.raw`\bprocess\s*\(\s*\{[^}]*\baction\s*:\s*["'\x60](?:${actions})["'\x60]`, "u").test(call);
+  const eligibleToolSet = new Set(config.eligibleTools);
+  const compiled: CompiledShieldConfig = {
+    runnerPattern: config.runnerPattern,
+    readIntentPattern: config.readIntentPattern,
+    anchorPattern: config.anchorPattern,
+    processLogActions: config.processLogActions,
+    processLogActionsLen: config.processLogActions.length,
+    bypassTools: config.bypassTools,
+    bypassToolsLen: config.bypassTools.length,
+    eligibleTools: config.eligibleTools,
+    eligibleToolsLen: config.eligibleTools.length,
+    runnerRe: regex(config.runnerPattern, "mu"),
+    readIntentRe: regex(config.readIntentPattern),
+    anchorRe: regex(config.anchorPattern, "iu"),
+    processLogActionSet: new Set(config.processLogActions),
+    processLogCallRe: actions ? new RegExp(String.raw`\bprocess\s*\(\s*\{[^}]*\baction\s*:\s*["'\x60](?:${actions})["'\x60]`, "u") : undefined,
+    bypassToolSet: new Set(config.bypassTools),
+    eligibleAll: eligibleToolSet.has("*"),
+    eligibleToolSet,
+  };
+  compiledShieldCache.set(config, compiled);
+  return compiled;
+}
+
+/** A test/build runner, a `process` log poll (direct or via Codemode `tools.process`), or a `process` call with no command. */
+export function hasLogIntent(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): boolean {
+  const compiled = compiledShield(config);
+  const call = input.hint ?? "";
+  if (compiled.runnerRe?.test(call)) return true;
+  const { action, command } = input.params ?? {};
+  if (input.toolName === "process" && input.params) {
+    return compiled.processLogActionSet.has(String(action)) || typeof command !== "string" || !command.trim();
+  }
+  return Boolean(compiled.processLogCallRe?.test(call));
 }
 
 /** Size above which an eligible output is shielded for this call. */
@@ -170,9 +233,10 @@ function shieldRequest(
 
 /** A deliberate read without an explicit focus, unless the same call also runs a test/build runner. */
 function isReadIntent(config: OutputShieldConfig, input: ShieldInput): boolean {
+  if (!config.skipReadIntents || input.focus?.trim()) return false;
+  const compiled = compiledShield(config);
   const call = input.hint ?? "";
-  return config.skipReadIntents && !input.focus?.trim() && Boolean(regex(config.readIntentPattern)?.test(call)) &&
-    !regex(config.runnerPattern, "mu")?.test(call);
+  return Boolean(compiled.readIntentRe?.test(call)) && !compiled.runnerRe?.test(call);
 }
 
 /**
@@ -299,9 +363,9 @@ export async function pruneExpiredSpills(stateDir: string, retentionSec: number,
 }
 
 export function isShieldEligible(config: OutputShieldConfig, toolName: string, isCodemodeNested?: boolean): boolean {
-  return config.enabled && config.thresholdChars !== 0 &&
-    !(isCodemodeNested && config.bypassInsideCodemode) && !config.bypassTools.includes(toolName) &&
-    (config.eligibleTools.includes("*") || config.eligibleTools.includes(toolName));
+  if (!config.enabled || config.thresholdChars === 0 || (isCodemodeNested && config.bypassInsideCodemode)) return false;
+  const compiled = compiledShield(config);
+  return !compiled.bypassToolSet.has(toolName) && (compiled.eligibleAll || compiled.eligibleToolSet.has(toolName));
 }
 
 /** Standalone entry point. Bypasses do no IO. */
@@ -316,11 +380,11 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
  * inline limits are enabled, falling back to the raw output if the spill fails.
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
-  canPublish?: () => boolean): Promise<ShieldResult> {
+  canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
   const { toolName } = input;
   const { contextLines } = config;
   const raw = input.text;
-  const threshold = shieldThreshold(config, input);
+  const threshold = precomputedThreshold ?? shieldThreshold(config, input);
   if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted || raw.length <= threshold) {
     return { text: raw, strategy: "passthrough" };
   }
@@ -356,7 +420,7 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
       () => { timedOut = true; return new DOMException("Shield timed out", "TimeoutError"); },
       async (signal): Promise<{ preview: string; adequacy: number } | { reason: string; adequacy?: number }> => {
         const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
-        const anchor = regex(config.anchorPattern, "iu");
+        const anchor = compiledShield(config).anchorRe;
         if (anchor) for (let line = 0; line < starts.length; line++) {
           if (anchor.test(masked.slice(starts[line], starts[line + 1] ?? masked.length).replace(/(?:\r\n|\n|\r)$/u, ""))) ranges.push([line, line]);
         }

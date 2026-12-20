@@ -84,23 +84,21 @@ function extractNormalizedIdentifiers(query: string): Set<string> {
   return identifiers;
 }
 
-function isExactNameMatch(exactQuery: string, queryIdentifiers: Set<string>, toolName: string): boolean {
-  const normalized = normalizeName(toolName);
-  if (!normalized) return false;
-  if (normalized === exactQuery || normalized.endsWith(`__${exactQuery}`)) return true;
-  const isCompound = normalized.includes("_") || /[a-z0-9][A-Z]/u.test(toolName);
-  if (isCompound && queryIdentifiers.has(normalized)) return true;
-  const sepIdx = normalized.lastIndexOf("__");
-  if (sepIdx !== -1) {
-    const local = normalized.slice(sepIdx + 2);
-    const rawLocal = toolName.slice(toolName.lastIndexOf("__") + 2);
-    if ((local.includes("_") || /[a-z0-9][A-Z]/u.test(rawLocal)) && queryIdentifiers.has(local)) return true;
-  }
+function isExactNameMatch(exactQuery: string, queryIdentifiers: Set<string>, doc: IndexedDocument): boolean {
+  const { normalizedName, isCompound, localName, isLocalCompound } = doc;
+  if (!normalizedName) return false;
+  if (normalizedName === exactQuery || normalizedName.endsWith(`__${exactQuery}`)) return true;
+  if (isCompound && queryIdentifiers.has(normalizedName)) return true;
+  if (localName !== undefined && isLocalCompound && queryIdentifiers.has(localName)) return true;
   return false;
 }
 
 interface IndexedDocument {
   name: string;
+  normalizedName: string;
+  isCompound: boolean;
+  localName?: string;
+  isLocalCompound: boolean;
   nameTerms: Set<string>;
   localNameTerms: string[];
   namespaceTerms: Set<string>;
@@ -108,7 +106,14 @@ interface IndexedDocument {
   descriptionLength: number;
 }
 
+const MAX_INDEXED_DOC_CACHE = 4_096;
+const indexedDocCache = new Map<string, IndexedDocument>();
+
 function indexDocument(doc: Bm25Document): IndexedDocument {
+  const key = `${doc.name}\0${doc.namespace ?? ""}\0${doc.description}`;
+  const cached = indexedDocCache.get(key);
+  if (cached) return cached;
+
   const descriptionCounts = new Map<string, number>();
   let descriptionLength = 0;
   for (const term of tokenize(doc.description)) {
@@ -117,14 +122,28 @@ function indexDocument(doc: Bm25Document): IndexedDocument {
   }
   const segments = doc.name.split("__");
   const localSegment = segments[segments.length - 1] ?? doc.name;
-  return {
+  const normalizedName = normalizeName(doc.name);
+  const isCompound = normalizedName.includes("_") || /[a-z0-9][A-Z]/u.test(doc.name);
+  const sepIdx = normalizedName.lastIndexOf("__");
+  const localName = sepIdx !== -1 ? normalizedName.slice(sepIdx + 2) : undefined;
+  const rawLocal = sepIdx !== -1 ? doc.name.slice(doc.name.lastIndexOf("__") + 2) : "";
+  const isLocalCompound = localName !== undefined && (localName.includes("_") || /[a-z0-9][A-Z]/u.test(rawLocal));
+
+  const indexed: IndexedDocument = {
     name: doc.name,
+    normalizedName,
+    isCompound,
+    localName,
+    isLocalCompound,
     nameTerms: new Set(tokenize(doc.name)),
     localNameTerms: [...new Set(tokenize(localSegment))],
     namespaceTerms: new Set(tokenize(doc.namespace ?? "")),
     descriptionCounts,
     descriptionLength,
   };
+  if (indexedDocCache.size >= MAX_INDEXED_DOC_CACHE) indexedDocCache.clear();
+  indexedDocCache.set(key, indexed);
+  return indexed;
 }
 
 export class Bm25Ranker {
@@ -194,7 +213,7 @@ export class Bm25Ranker {
         name: doc.name,
         score,
         covered,
-        exact: isExactNameMatch(exactQuery, queryIdentifiers, doc.name),
+        exact: isExactNameMatch(exactQuery, queryIdentifiers, doc),
       });
     }
 

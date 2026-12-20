@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
-import { isCacheCold, projectImages, recoveredPiToolContext, type ImageRetention } from "../src/runners/pi-history.ts";
+import { collapseErrorDetails, isCacheCold, projectImages, recoveredPiToolContext, type ImageRetention } from "../src/runners/pi-history.ts";
 
 const image = (name: string): ImageContent => ({ type: "image", mimeType: "image/png", data: Buffer.from(name).toString("base64") });
 const result = (toolCallId: string, ...content: ImageContent[]): ToolResultMessage => ({
@@ -147,4 +147,23 @@ test("recoveredPiToolContext preserves parentToolCallId on nested codemode calls
   // Interrupted nested call carries parentToolCallId and shows "outcome unknown".
   assert.equal(lines[3].parentToolCallId, "cm-1");
   assert.equal(lines[3].outcome, "outcome unknown");
+});
+
+test("projectImages distinguishes equal-length distinct images, groups structuredClone duplicates, and collapseErrorDetails avoids cloning clean objects", () => {
+  const imgA: ImageContent = { type: "image", mimeType: "image/png", data: "A".repeat(256) };
+  const imgB: ImageContent = { type: "image", mimeType: "image/png", data: "B".repeat(256) };
+  const strict: ImageRetention = { maxRetainedImages: 2, maxWarmImages: 2, cacheTtlSec: 300 };
+  const evicted = new Set<string>();
+  const clonedMessages = structuredClone([result("c1", imgA, imgB), result("c2", imgA)]);
+  const projected = projectImages(clonedMessages, strict, evicted, NOW);
+  const kept = projected.flatMap((m) => m.role === "toolResult" ? m.content.filter((p) => p.type === "image").map((p) => p.data[0]) : []);
+  assert.deepEqual(kept, ["A", "B"], "equal-length distinct images must not collide; adjacent duplicate A keeps first copy and deduplicates second");
+  assert.equal(evicted.size, 0, "adjacent duplicate is deduplicated, not evicted");
+
+  const cleanDetails = { exitCode: 1, command: "npm test", meta: { nested: ["ok"] } };
+  assert.equal(collapseErrorDetails(cleanDetails, 4000), undefined, "clean in-budget details returns undefined without cloning");
+  const oversized = { exitCode: 1, output: "X".repeat(5000) };
+  const collapsed = collapseErrorDetails(oversized, 128) as Record<string, unknown>;
+  assert.notEqual(collapsed, oversized);
+  assert.ok(String(collapsed.output).length < 5000);
 });

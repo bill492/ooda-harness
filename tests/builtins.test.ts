@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { createBuiltinTools, ProcessManager } from "../src/tools/builtins.ts";
+import { appendProcessOutput, closeProcessOutput, type ProcessOutput } from "../src/tools/shell.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
 async function fixture(t: TestContext) {
@@ -339,4 +340,40 @@ test("process keeps at most tools.maxExitedProcesses finished records (oldest fi
   cfg.tools.maxExitedProcesses = 0;
   for (const id of ["d", "e"]) await finish(id);
   assert.deepEqual(await ids(), ["b", "c", "d", "e", "live"]);
+});
+
+test("skills_search invalidates cached SKILL.md metadata on in-place edits and matches sorted token prefixes", async (t) => {
+  const { workspace, call } = await fixture(t);
+  const skillDir = join(workspace, "skills", "deploy-ops");
+  await mkdir(skillDir, { recursive: true });
+  const file = join(skillDir, "SKILL.md");
+  const textOf = (res: Awaited<ReturnType<typeof call>>) => {
+    const item = res.content[0];
+    assert.equal(item?.type, "text");
+    return item.text;
+  };
+  await writeFile(file, "---\nname: deploy-ops\ndescription: Initial canary rollouts\n---\nalpha checklist\n");
+  const first = JSON.parse(textOf(await call("skills_search", { query: "canar" }))) as { name: string; description: string }[];
+  assert.deepEqual(first.map((r) => [r.name, r.description]), [["deploy-ops", "Initial canary rollouts"]]);
+
+  await writeFile(file, "---\nname: deploy-ops\ndescription: Updated bluegreen migrations\n---\nzebra checklist\n");
+  const updated = JSON.parse(textOf(await call("skills_search", { query: "bluegr" }))) as { name: string; description: string }[];
+  assert.deepEqual(updated.map((r) => [r.name, r.description]), [["deploy-ops", "Updated bluegreen migrations"]]);
+  const stale = JSON.parse(textOf(await call("skills_search", { query: "canary" }))) as unknown[];
+  assert.deepEqual(stale, []);
+});
+
+test("appendProcessOutput ring buffer preserves exact tail retention, droppedChars, and first-overflow spill file", async (t) => {
+  const dir = await mkdtemp(join(os.tmpdir(), "ooda-tail-buf-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const spillPath = join(dir, "full.log");
+  const tail: ProcessOutput = { output: "", droppedChars: 0 };
+  const chunks = Array.from({ length: 120 }, (_, i) => `[${String(i).padStart(3, "0")}]payload\n`);
+  const full = chunks.join("");
+  for (const chunk of chunks) appendProcessOutput(tail, chunk, 100, () => spillPath);
+  closeProcessOutput(tail);
+  assert.equal(tail.output, full.slice(-100));
+  assert.equal(tail.droppedChars, full.length - 100);
+  assert.equal(tail.fullOutputPath, spillPath);
+  assert.equal(await readFile(spillPath, "utf8"), full);
 });

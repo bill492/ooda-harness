@@ -138,7 +138,8 @@ export class LoggieSocket {
     let stale: NodeJS.Timeout | undefined;
     let openedAt = 0;
     let received = BigInt(initial);
-    const queue: Array<() => void | Promise<void>> = [];
+    const queue: Array<(() => void | Promise<void>) | undefined> = [];
+    let queueHead = 0;
     const stop = (message?: string) => {
       if (stopped) return;
       stopped = true;
@@ -160,10 +161,16 @@ export class LoggieSocket {
     // Its replacement can receive control pushes before the active turn ends.
     const drain = () => {
       if (stopped || signal.aborted || progress.busy) return;
-      const task = queue.shift();
-      if (!task) {
+      if (queueHead >= queue.length) {
         if (overloaded) stop("Loggie event queue was full; reconnecting.");
         return;
+      }
+      const task = queue[queueHead]!;
+      queue[queueHead] = undefined;
+      queueHead++;
+      if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+        queue.splice(0, queueHead);
+        queueHead = 0;
       }
       progress.busy = true;
       void Promise.resolve().then(() => {
@@ -178,7 +185,7 @@ export class LoggieSocket {
     progress.drain = drain;
     const enqueue = (task: () => void | Promise<void>) => {
       if (overloaded) return;
-      if (config.maxPendingMessages && queue.length + Number(progress.busy) >= config.maxPendingMessages) {
+      if (config.maxPendingMessages && (queue.length - queueHead) + Number(progress.busy) >= config.maxPendingMessages) {
         // Keep pushes live while the admitted prefix drains. The rest replays.
         overloaded = true;
       } else {
@@ -191,6 +198,7 @@ export class LoggieSocket {
       if (!stopped && !signal.aborted) this.#logger.warn("Loggie event socket disconnected; reconnecting.");
       stopped = true;
       queue.length = 0;
+      queueHead = 0;
       progress.drain = undefined;
       clearTimeout(stale);
       clearInterval(ping);

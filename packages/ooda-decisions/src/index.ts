@@ -6,7 +6,7 @@ import {
   type DecisionClient, type DecisionModelConfig, type ExtractionAsset, type ExtractionField, type QuestionMap,
 } from "@unblocklabs/decisions";
 import {
-  ATTENTION_GATE_CAPABILITY, defineOodaPlugin, maskSecretText, MAX_TIMER_MS, OBJECTIVE_JUDGE_CAPABILITY, textResult, withTimeoutSignal,
+  ATTENTION_GATE_CAPABILITY, defineOodaPlugin, MAX_TIMER_MS, OBJECTIVE_JUDGE_CAPABILITY, textResult, withTimeoutSignal,
   TURN_COMPLETION_GATE_CAPABILITY, WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
 } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
@@ -277,8 +277,9 @@ const adequacyQuestion = noul(
 function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extractionConfig }: ModelConfigs): ShieldRunner {
   const extraction = { ...extractionConfig, model: shield.extractionModel ?? shield.model ?? extractionConfig.model };
   const decision = { ...decisionConfig, model: shield.decisionModel ?? shield.model ?? decisionConfig.model };
-  // The shield masks secret patterns; also mask our own key, same length, wherever it is echoed.
-  const maskKey = (text: string, apiKey?: string) => apiKey ? maskSecretText(text, { credential: apiKey }) : text;
+  // `shieldResolvedOutput` already ran `maskSecretText`; only mask our own API key (same length) if echoed.
+  const maskKey = (text: string, apiKey?: string) =>
+    apiKey && text.includes(apiKey) ? text.replaceAll(apiKey, "*".repeat(apiKey.length)) : text;
   return {
     timeoutMs: decisionConfig.timeoutMs,
     async extract(text, { toolName, request }, signal) {
@@ -297,7 +298,8 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
 
 function configuredShield(shieldConfig: OutputShieldConfig, models: ModelConfigs) {
   const runner = createShieldRunner(shieldConfig, models);
-  return (input: ShieldInput, canPublish?: () => boolean) => shieldResolvedOutput(input, shieldConfig, runner, canPublish);
+  return (input: ShieldInput, canPublish?: () => boolean, precomputedThreshold?: number) =>
+    shieldResolvedOutput(input, shieldConfig, runner, canPublish, precomputedThreshold);
 }
 
 /** For hosts with their own direct-output hook. Creating it performs no IO. */
@@ -331,7 +333,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       const shielded = await applyShield({
         text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
         focus, objective, hint, params, signal: ctx.signal,
-      }, canPublish);
+      }, canPublish, threshold);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
       if (shielded.reason || shielded.strategy !== "passthrough") logger?.debug?.("ooda-decisions shield", {

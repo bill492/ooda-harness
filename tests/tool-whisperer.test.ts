@@ -678,3 +678,15 @@ test("multi-field BM25 ranker tokenizes identifiers, weights name and namespace 
   )[0]!.score;
   assert.equal(paddedScore, shortScore);
 });
+
+test("BM25 per-document cache recomputes corpus-dependent IDF and averageLength per authorized candidate slice", () => {
+  const target = { name: "audit_ledger", namespace: "finance", description: "Inspect ledger entries and anomalies" };
+  const distractor = { name: "ledger_export", namespace: "finance", description: "Export ledger reports" };
+  const unrelated = { name: "weather_now", namespace: "misc", description: "Current temperature forecast" };
+  const ranker = new Bm25Ranker();
+  // First call caches target & distractor; in slice1 "ledger" appears in 2/2 docs (lower IDF).
+  const slice1 = ranker.rank("ledger", [target, distractor]);
+  // Second call reuses cached IndexedDocument for target, but in slice2 "ledger" appears in 1/2 docs (higher IDF).
+  const slice2 = ranker.rank("ledger", [target, unrelated]);
+  assert.ok(slice2[0]!.score > slice1[0]!.score, "IDF must reflect the current authorized candidate slice, not a prior corpus");
+});

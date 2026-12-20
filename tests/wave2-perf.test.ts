@@ -12,13 +12,15 @@ import { createStreamIdleWatchdog } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
-import { observeFirst, workDiscipline, replyStyle } from "../src/core/prompt.ts";
+import { observeFirst, SessionPromptSnapshots, workDiscipline, replyStyle } from "../src/core/prompt.ts";
 import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
+import { loadIdentities } from "../src/identities.ts";
 import { WATCH_CONSUMER, WatchRuntime } from "../src/signals/watches.ts";
 import { StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
 import { SubagentManager } from "../src/subagents/manager.ts";
+import { ToolPolicyResolver } from "../src/tool-policy.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
 const principal: Principal = {
@@ -1066,4 +1068,129 @@ test("createStreamIdleWatchdog shortens earlier deadlines after compaction, re-a
   t.mock.timers.tick(55);
   assert.equal(stalls2, 1);
   wd2.stop();
+});
+
+test("SessionPromptSnapshots interns identical prompt strings across sessions and frees on forget/pruneStorage", async (t) => {
+  const { dir, db } = storeFixture(t);
+  const cfg = defaultConfig();
+  cfg.agent.workspace = dir;
+  cfg.agent.stateDir = dir;
+  cfg.agent.systemPrompt = `STATIC_SYSTEM_PROMPT_${"X".repeat(4096)}`;
+  const snapshots = new SessionPromptSnapshots();
+  const s1 = await snapshots.build("sess-1", cfg, principal, "user");
+  const s2 = await snapshots.build("sess-2", cfg, principal, "user");
+  assert.equal(s1.text, s2.text);
+  assert.equal(snapshots.has("sess-1"), true);
+  assert.equal(snapshots.has("sess-2"), true);
+  const pool = (snapshots as unknown as { textPool: Map<string, { refs: number }> }).textPool;
+  assert.equal(pool.size, 1, "identical prompts share one interned pool entry");
+  assert.equal([...pool.values()][0]?.refs, 2);
+  snapshots.forget("sess-1");
+  assert.equal(snapshots.has("sess-1"), false);
+  assert.equal(pool.size, 1);
+  assert.equal([...pool.values()][0]?.refs, 1);
+  // Session 2 remains frozen with the shared interned text even if workspace files change.
+  writeFileSync(path.join(dir, "SOUL.md"), "LATER_EDIT");
+  const s2Frozen = await snapshots.build("sess-2", cfg, principal, "user");
+  assert.equal(s2Frozen.text, s2.text);
+  snapshots.forget("sess-2");
+  assert.equal(snapshots.has("sess-2"), false);
+  assert.equal(pool.size, 0, "pool releases entry once all referencing sessions are forgotten");
+
+  // Verify StateDb.pruneStorage invokes onSessionPruned for pruned sessions without altering return shape.
+  const now = 2_000_000_000_000;
+  const old = now - 30 * 86_400_000;
+  const ephemeral = db.commitIngress({
+    eventKey: "ev-eph-prune", sessionKey: "cron:ephemeral:run-1", lane: "cron",
+    prompt: "old cron", principal, occurredAt: old,
+  });
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  sql.prepare("UPDATE sessions SET updated_at = ? WHERE session_id = ?").run(old, ephemeral.sessionId);
+  sql.prepare("DELETE FROM ingress_dispatches WHERE session_id = ?").run(ephemeral.sessionId);
+  const prunedIds: string[] = [];
+  const res = db.pruneStorage(defaultConfig().storage, { now, onSessionPruned: (sid) => prunedIds.push(sid) });
+  assert.deepEqual(prunedIds, [ephemeral.sessionId]);
+  assert.deepEqual(Object.keys(res).sort(), ["deletedCronRuns", "deletedEvents", "deletedPiEntries", "prunedSessions", "vacuumedPages"]);
+});
+
+test("ToolPolicyResolver compiled selectors and ToolRegistry compiled validators preserve exact policy and redacted error parity", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-policy-compiled-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfg = defaultConfig();
+  cfg.agent.workspace = dir;
+  cfg.agent.stateDir = dir;
+  cfg.plugins = [{ id: "alpha", package: "alpha", enabled: true }];
+  cfg.toolPolicies = {
+    scoped: {
+      allow: ["plugin:alpha", "mcp:github", "billing__*", "read_file"],
+      deny: ["github__delete_repo", "billing__refund"],
+      guard: ["billing__charge"],
+    },
+  };
+  const tools = new ToolRegistry(cfg);
+  const reg = (name: string, source: { pluginId: string; mcpServer?: string }, parameters: Record<string, unknown> = { type: "object", required: ["id"], properties: { id: { type: "string" } } }) =>
+    tools.register({ name, label: name, description: name, parameters, async execute() { return { content: [{ type: "text", text: "ok" }] }; } }, source);
+  reg("read_file", { pluginId: "core" });
+  reg("alpha_tool", { pluginId: "alpha" });
+  reg("github__list_prs", { pluginId: "ooda-mcp", mcpServer: "github" });
+  reg("github__delete_repo", { pluginId: "ooda-mcp", mcpServer: "github" });
+  reg("billing__charge", { pluginId: "core" });
+  reg("billing__refund", { pluginId: "core" });
+  reg("other_tool", { pluginId: "core" });
+
+  const resolver = new ToolPolicyResolver(cfg, loadIdentities(cfg), () => tools.catalog());
+  const grant = resolver.resolve(principal, "user", { policyName: "scoped" });
+  assert.deepEqual([...grant.allowed].sort(), ["alpha_tool", "billing__charge", "github__list_prs", "read_file"]);
+  assert.deepEqual([...grant.guarded], ["billing__charge"]);
+
+  // In-place selector mutation must invalidate the compiled selector cache (never fail open).
+  cfg.toolPolicies.scoped.deny!.push("read_file");
+  const mutatedGrant = resolver.resolve(principal, "user", { policyName: "scoped" });
+  assert.equal(mutatedGrant.allowed.has("read_file"), false, "in-place deny.push must be enforced immediately");
+
+  // Compiled validator accepts valid args and rejects invalid args with redacted diagnostics (never echoing secret value).
+  const ctx = { agentId: cfg.agent.id, sessionId: "s1", sessionKey: "k1", conversationId: "c1", runId: "r1", lane: "cli" as const, principal: { medium: "cli", chatType: "internal" as const }, workspace: dir };
+  const ok = await tools.execute("read_file", { id: "abc" }, ctx);
+  assert.equal(ok.isError, undefined);
+  const bad = await tools.execute("read_file", { id: 12345, secretKey: "SUPER_SECRET_VALUE" }, ctx);
+  assert.equal(bad.isError, true);
+  const badText = bad.content[0]?.type === "text" ? bad.content[0].text : "";
+  assert.match(badText, /Invalid arguments for read_file/);
+  assert.doesNotMatch(badText, /SUPER_SECRET_VALUE/);
+});
+
+test("resilience SQL helpers (activeOnly incidents, countPendingDeliveries, nextPendingDeliveryAt) match full-table scans", (t) => {
+  const { db } = storeFixture(t);
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  const now = 1_700_000_000_000;
+  sql.exec("BEGIN");
+  const insInc = sql.prepare(`INSERT INTO health_incidents (scope_key, episode, component, state, reason, failures, first_failure_at, last_failure_at, opened_at, closed_at, updated_at)
+    VALUES (?, 1, 'mcp:x', ?, 'err', 2, ?, ?, ?, ?, ?)`);
+  for (let i = 0; i < 50; i++) insInc.run(`mcp:closed-${i}`, "closed", now - i, now - i, now - i, now - i, now - i);
+  insInc.run("mcp:open-1", "open", now, now, now, null, now);
+  insInc.run("mcp:obs-1", "observing", now, now, null, null, now);
+  const insDel = sql.prepare(`INSERT INTO pending_deliveries (operation_id, session_id, run_id, event_id, medium, target_json, payload_json, state, attempts, next_at, created_at, updated_at)
+    VALUES (?, 's1', 'r1', 'e1', 'slack', '{"channelId":"C1"}', '{"kind":"reply","text":"hi"}', ?, 1, ?, ?, ?)`);
+  for (let i = 0; i < 30; i++) insDel.run(`done-${i}`, "delivered", null, now - i, now - i);
+  insDel.run("p-late", "pending", now + 5000, now, now);
+  insDel.run("p-soon", "pending", now + 1000, now, now);
+  insDel.run("p-past", "pending", now - 500, now, now);
+  insDel.run("p-null", "pending", null, now, now);
+  insDel.run("p-unk", "unknown", now + 2000, now, now);
+  sql.exec("COMMIT");
+
+  assert.deepEqual(
+    db.listHealthIncidents({ activeOnly: true }),
+    db.listHealthIncidents().filter(({ state }) => state !== "closed"),
+  );
+  assert.deepEqual(
+    db.listHealthIncidents({ openOnly: true, activeOnly: true }).map((i) => i.scopeKey),
+    ["mcp:open-1"],
+    "openOnly must take precedence over activeOnly",
+  );
+  assert.equal(db.countPendingDeliveries(["pending", "delivering"]), 4);
+  assert.equal(db.countPendingDeliveries(["unknown"]), 1);
+  assert.equal(db.nextPendingDeliveryAt(now), now - 500);
 });

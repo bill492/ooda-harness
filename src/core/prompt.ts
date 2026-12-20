@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { isPathInside } from "./paths.ts";
@@ -149,28 +150,63 @@ type BuiltPrompt = Awaited<ReturnType<typeof buildSystemPrompt>>;
  * snapshots on config reload, so new sessions and intentional reloads pick up edits. A failed fleet fetch is never
  * frozen into a snapshot.
  */
+type StoredPromptSnapshot = { text: string; textHash?: string; bootstrapPaths: string[] };
+
 export class SessionPromptSnapshots {
-  private readonly sessions = new Map<string, Map<string, BuiltPrompt>>();
+  private readonly sessions = new Map<string, Map<string, StoredPromptSnapshot>>();
+  // Reference-counted interning pool so thousands of sessions sharing the same static prompt keep 1 string copy.
+  private readonly textPool = new Map<string, { text: string; refs: number }>();
+
+  private intern(text: string): { text: string; textHash?: string } {
+    const hash = createHash("sha256").update(text).digest("hex");
+    const existing = this.textPool.get(hash);
+    if (existing) {
+      if (existing.text !== text) return { text };
+      existing.refs++;
+      return { text: existing.text, textHash: hash };
+    }
+    this.textPool.set(hash, { text, refs: 1 });
+    return { text, textHash: hash };
+  }
+
+  private release(textHash?: string): void {
+    if (!textHash) return;
+    const entry = this.textPool.get(textHash);
+    if (!entry) return;
+    if (--entry.refs <= 0) this.textPool.delete(textHash);
+  }
 
   async build(sessionId: string, cfg: OodaConfig, principal: Principal, lane: TurnLane = "user", signal?: AbortSignal,
     extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false): Promise<BuiltPrompt> {
     const { systemPrompt, workspace, fleetPromptUrl } = cfg.agent;
-    const key = JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null, isSharedAudience(principal.chatType), lane,
-      bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield]);
+    const key = createHash("sha256").update(JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null,
+      isSharedAudience(principal.chatType), lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield])).digest("hex");
     const hit = this.sessions.get(sessionId)?.get(key);
     if (hit) return { text: hit.text, bootstrapPaths: [...hit.bootstrapPaths] };
     const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield);
     if (fleetPromptSettled(cfg)) {
       let snapshots = this.sessions.get(sessionId);
       if (!snapshots) this.sessions.set(sessionId, snapshots = new Map());
-      snapshots.set(key, { text: built.text, bootstrapPaths: [...built.bootstrapPaths] });
+      const prev = snapshots.get(key);
+      if (prev) this.release(prev.textHash);
+      const interned = this.intern(built.text);
+      snapshots.set(key, { text: interned.text, textHash: interned.textHash, bootstrapPaths: [...built.bootstrapPaths] });
+      return { text: interned.text, bootstrapPaths: [...built.bootstrapPaths] };
     }
     return built;
   }
 
-  forget(sessionId: string): void { this.sessions.delete(sessionId); }
+  forget(sessionId: string): void {
+    const snapshots = this.sessions.get(sessionId);
+    if (!snapshots) return;
+    for (const snap of snapshots.values()) this.release(snap.textHash);
+    this.sessions.delete(sessionId);
+  }
 
-  clear(): void { this.sessions.clear(); }
+  clear(): void {
+    this.sessions.clear();
+    this.textPool.clear();
+  }
 
   has(sessionId: string): boolean { return this.sessions.has(sessionId); }
 }

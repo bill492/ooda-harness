@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -212,4 +214,27 @@ test("a payload rejection after a 401 proves the credential and restores full up
   for (const name of ["a", "b", "c", "d", "e", "f"]) logs.offer(blocked(name));
   await waitUntil(() => requests >= 5 && concurrentWithFirst > 0);
   assert.equal(concurrentWithFirst, 3, "not stuck at the single-probe concurrency until the next 2xx");
+});
+
+test("offer() coalesces synchronous bursts into a single append write and stop() flushes pending batches to disk", { timeout: 5_000 }, async t => {
+  const { queueFile, start } = await listen(t, async (_req, res) => { res.writeHead(503).end(); });
+  const logs = await start(credential, { flushIntervalMs: 60_000, maxQueueEntries: 25 });
+  const origOpen = fs.open;
+  let appendOpens = 0;
+  const openMock = t.mock.method(fs, "open", async (...args: Parameters<typeof origOpen>) => {
+    if (args[0] === queueFile) appendOpens++;
+    return origOpen(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 30; i++) logs.offer(blocked(`burst_${i}`));
+    await logs.stop();
+  } finally {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(appendOpens, 1, "30 synchronous offers must coalesce into 1 disk append/fsync");
+  const lines = (await readFile(queueFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { entry: { toolName: string } });
+  assert.equal(lines.length, 25, "respects maxQueueEntries across a coalesced burst");
+  assert.deepEqual(lines.map(({ entry }) => entry.toolName), Array.from({ length: 25 }, (_, i) => `burst_${i}`), "preserves exact FIFO order");
 });

@@ -64,26 +64,114 @@ function writeSpill(tail: ProcessOutput, text: string): void {
   }
 }
 
+class TailBuffer {
+  private chunks: string[] = [];
+  private head = 0;
+  private totalLen = 0;
+  private cached?: string;
+
+  constructor(initial = "") {
+    if (initial) {
+      this.chunks.push(initial);
+      this.totalLen = initial.length;
+      this.cached = initial;
+    }
+  }
+
+  get length(): number {
+    return this.totalLen;
+  }
+
+  append(chunk: string): void {
+    if (!chunk) return;
+    this.chunks.push(chunk);
+    this.totalLen += chunk.length;
+    this.cached = undefined;
+  }
+
+  set(value: string): void {
+    this.chunks = value ? [value] : [];
+    this.head = 0;
+    this.totalLen = value.length;
+    this.cached = value;
+  }
+
+  trimTo(max: number): number {
+    if (!(max > 0) || this.totalLen <= max) return 0;
+    const excess = this.totalLen - max;
+    let toDrop = excess;
+    while (toDrop > 0 && this.head < this.chunks.length) {
+      const first = this.chunks[this.head];
+      if (first.length <= toDrop) {
+        toDrop -= first.length;
+        this.chunks[this.head] = "";
+        this.head++;
+      } else {
+        this.chunks[this.head] = first.slice(toDrop);
+        toDrop = 0;
+      }
+    }
+    this.totalLen = max;
+    this.cached = undefined;
+    if (this.head >= 64 && this.head * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+    return excess;
+  }
+
+  toString(): string {
+    if (this.cached !== undefined) return this.cached;
+    if (this.head >= this.chunks.length) {
+      this.cached = "";
+      return "";
+    }
+    const text = this.head === 0 && this.chunks.length === 1
+      ? this.chunks[0]
+      : this.chunks.slice(this.head).join("");
+    this.chunks = text ? [text] : [];
+    this.head = 0;
+    this.cached = text;
+    return text;
+  }
+}
+
+const outputBuffers = new WeakMap<ProcessOutput, TailBuffer>();
+
+function getTailBuffer(tail: ProcessOutput): TailBuffer {
+  let buf = outputBuffers.get(tail);
+  if (buf) return buf;
+  buf = new TailBuffer(tail.output);
+  outputBuffers.set(tail, buf);
+  Object.defineProperty(tail, "output", {
+    enumerable: true,
+    configurable: true,
+    get: () => buf!.toString(),
+    set: (value: string) => { buf!.set(value); },
+  });
+  return buf;
+}
+
 /**
  * Retention is measured in UTF-16 code units; zero keeps all output. When `spill` is given and retention first drops
  * text, the full output so far and every later chunk also stream to the file `spill()` names.
  */
 export function appendProcessOutput(tail: ProcessOutput, chunk: string, max: number, spill?: () => string): void {
   if (tail.spillFd !== undefined) writeSpill(tail, chunk);
-  tail.output += chunk;
-  if (max > 0 && tail.output.length > max) {
+  const buf = getTailBuffer(tail);
+  buf.append(chunk);
+  if (max > 0 && buf.length > max) {
     if (spill && !tail.droppedChars) {
       try {
         tail.fullOutputPath = spill();
         tail.spillFd = fs.openSync(tail.fullOutputPath, "wx", 0o600);
-        writeSpill(tail, tail.output);
+        writeSpill(tail, buf.toString());
       } catch (error) {
         console.warn("[process output spill]", error);
         tail.fullOutputPath = undefined;
       }
     }
-    tail.droppedChars += tail.output.length - max;
-    tail.output = tail.output.slice(-max);
+    tail.droppedChars += buf.trimTo(max);
   }
 }
 
@@ -115,8 +203,8 @@ export function sliceProcessOutput(text: string, maxChars: number): { output: st
 }
 
 export function runShell(command: string, cwd: string, signal: AbortSignal,
-  { maxOutputChars, killGraceMs, spill, envStrip, input }:
-    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string },
+  { maxOutputChars, killGraceMs, spill, envStrip, input, captureStreams = true }:
+    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string; captureStreams?: boolean },
 ) {
   signal.throwIfAborted();
   if (!fs.existsSync(cwd)) return Promise.reject(new Error(`Working directory does not exist: ${cwd}`));
@@ -134,16 +222,21 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
       child.stdin.write(input);
       child.stdin.end();
     }
-    let stdout = "";
-    let stderr = "";
+    const stdoutBuf = captureStreams ? new TailBuffer() : undefined;
+    const stderrBuf = captureStreams ? new TailBuffer() : undefined;
     const tail: ProcessOutput = { output: "", droppedChars: 0 };
-    const retain = (text: string) => maxOutputChars > 0 ? text.slice(-maxOutputChars) : text;
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout = retain(stdout + chunk);
+      if (stdoutBuf) {
+        stdoutBuf.append(chunk);
+        if (maxOutputChars > 0) stdoutBuf.trimTo(maxOutputChars);
+      }
       appendProcessOutput(tail, chunk, maxOutputChars, spill);
     });
     child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr = retain(stderr + chunk);
+      if (stderrBuf) {
+        stderrBuf.append(chunk);
+        if (maxOutputChars > 0) stderrBuf.trimTo(maxOutputChars);
+      }
       appendProcessOutput(tail, chunk, maxOutputChars, spill);
     });
     let termination: Promise<void> | undefined;
@@ -158,7 +251,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
       closeProcessOutput(tail);
       // Clean up descendants that redirected their pipes and outlived the shell.
       void (termination ??= terminateProcessGroup(child, killGraceMs, true)).then(
-        () => resolve({ stdout, stderr, output: tail.output, truncated: tail.droppedChars > 0,
+        () => resolve({ stdout: stdoutBuf?.toString() ?? "", stderr: stderrBuf?.toString() ?? "", output: tail.output, truncated: tail.droppedChars > 0,
           droppedChars: tail.droppedChars, ...(tail.fullOutputPath && { fullOutputPath: tail.fullOutputPath }),
           exitCode, signal: childSignal }), reject,
       );

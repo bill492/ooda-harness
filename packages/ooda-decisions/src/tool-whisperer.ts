@@ -14,22 +14,32 @@ export const toolWhispererOptions = z.object({
 });
 export type ToolWhispererScorerConfig = z.infer<typeof toolWhispererOptions>;
 
+const MAX_QUESTION_CACHE = 2_048;
+
 function buildBatchQuestions(
   batch: readonly ToolRelevanceCandidate[],
+  questionCache: Map<string, NoulQuestion>,
   apiKey?: string,
 ): Record<string, NoulQuestion> {
   const questions: Record<string, NoulQuestion> = {};
   for (let i = 0; i < batch.length; i++) {
     const candidate = batch[i]!;
-    const desc = redactText(candidate.description, apiKey).replace(/\s+/gu, " ").trim();
-    const detail = desc ? `${candidate.namespace}: ${desc}` : candidate.namespace;
-    questions[`t${i}`] = noul(
-      `Would calling tool "${candidate.name}" (${detail}) likely be needed or directly useful to fulfill this user request?`,
-      {
-        true: "Tool is directly relevant or likely needed for the request",
-        false: "Tool is unrelated or unnecessary for the request",
-      },
-    );
+    const cacheKey = `${candidate.name}\0${candidate.namespace}\0${candidate.description}`;
+    let question = questionCache.get(cacheKey);
+    if (!question) {
+      const desc = redactText(candidate.description, apiKey).replace(/\s+/gu, " ").trim();
+      const detail = desc ? `${candidate.namespace}: ${desc}` : candidate.namespace;
+      question = Object.freeze(noul(
+        `Would calling tool "${candidate.name}" (${detail}) likely be needed or directly useful to fulfill this user request?`,
+        {
+          true: "Tool is directly relevant or likely needed for the request",
+          false: "Tool is unrelated or unnecessary for the request",
+        },
+      ));
+      if (questionCache.size >= MAX_QUESTION_CACHE) questionCache.clear();
+      questionCache.set(cacheKey, question);
+    }
+    questions[`t${i}`] = question;
   }
   return questions;
 }
@@ -39,6 +49,7 @@ export function createToolWhispererScorer(
   options: Partial<ToolWhispererScorerConfig> = {},
 ): ToolRelevanceScorer {
   const resolved = toolWhispererOptions.parse(options);
+  const questionCache = new Map<string, NoulQuestion>();
   return {
     id: TOOL_WHISPERER_SCORER_ID,
     async score(input, ctx): Promise<readonly ToolRelevanceScore[]> {
@@ -52,7 +63,7 @@ export function createToolWhispererScorer(
           batches.push(input.candidates.slice(i, i + MAX_QUESTIONS_PER_BATCH));
         }
         const results = await Promise.allSettled(batches.map(async (batch) => {
-          const { answers } = await client.decide(state, buildBatchQuestions(batch, config.apiKey), { signal });
+          const { answers } = await client.decide(state, buildBatchQuestions(batch, questionCache, config.apiKey), { signal });
           return batch.map((candidate, index): ToolRelevanceScore => ({
             name: candidate.name,
             score: answers[`t${index}`]!.noul,

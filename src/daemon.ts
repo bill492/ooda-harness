@@ -427,7 +427,48 @@ export class OodaDaemon {
     return replies;
   }
 
+  private cachedPolicy?: {
+    identities: IdentitySnapshot;
+    toolPolicies: OodaConfig["toolPolicies"];
+    toolAccess: OodaConfig["toolAccess"];
+    surfaceCeilings: OodaConfig["surfaceCeilings"];
+    subagents: OodaConfig["subagents"];
+    cron: OodaConfig["cron"];
+    api: OodaConfig["api"];
+    plugins: OodaConfig["plugins"];
+    resolver: ToolPolicyResolver;
+  };
+
   private policyResolver(cfg = this.cfg, identities = this.identities): ToolPolicyResolver {
+    if (cfg === this.cfg && identities === this.identities) {
+      const cached = this.cachedPolicy;
+      if (
+        cached &&
+        cached.identities === identities &&
+        cached.toolPolicies === cfg.toolPolicies &&
+        cached.toolAccess === cfg.toolAccess &&
+        cached.surfaceCeilings === cfg.surfaceCeilings &&
+        cached.subagents === cfg.subagents &&
+        cached.cron === cfg.cron &&
+        cached.api === cfg.api &&
+        cached.plugins === cfg.plugins
+      ) {
+        return cached.resolver;
+      }
+      const resolver = new ToolPolicyResolver(cfg, identities, () => this.tools.catalog());
+      this.cachedPolicy = {
+        identities,
+        toolPolicies: cfg.toolPolicies,
+        toolAccess: cfg.toolAccess,
+        surfaceCeilings: cfg.surfaceCeilings,
+        subagents: cfg.subagents,
+        cron: cfg.cron,
+        api: cfg.api,
+        plugins: cfg.plugins,
+        resolver,
+      };
+      return resolver;
+    }
     return new ToolPolicyResolver(cfg, identities, () => this.tools.catalog());
   }
 
@@ -485,9 +526,9 @@ export class OodaDaemon {
         ({ scopeKey, episode, component, reason, failures, openedAt })),
       pendingTurnRecoveries: recoveries.filter(({ state }) => state !== "needs_review").length,
       turnRecoveriesNeedingReview: recoveries.filter(({ state }) => state === "needs_review").length,
-      pendingDeliveries: this.db.listPendingDeliveries({ states: ["pending", "delivering"] }).length,
+      pendingDeliveries: this.db.countPendingDeliveries(["pending", "delivering"]),
       // Ambiguous sends on non-idempotent media: never retried (a retry could double-post); reconcile out of band.
-      unknownDeliveries: this.db.listPendingDeliveries({ states: ["unknown"] }).length,
+      unknownDeliveries: this.db.countPendingDeliveries(["unknown"]),
       heartbeatStatus: this.cron.heartbeatStatus(),
     };
   }
@@ -496,7 +537,7 @@ export class OodaDaemon {
     const routes = this.db.listRouteHealth({ unhealthyOnly: true }).map(({ scopeKey, reason, firstFailureAt }) =>
       ({ component: scopeKey, scopeKey, reason, since: firstFailureAt }));
     const mcp = this.mcpHealth()?.degradedNamespaces() ?? [];
-    const incidents = new Map(this.db.listHealthIncidents().filter(({ state }) => state !== "closed")
+    const incidents = new Map(this.db.listHealthIncidents({ activeOnly: true })
       .map((incident) => [incident.scopeKey, incident]));
     // MCP errors can carry server output: report a fixed reason, never the raw text.
     return [...routes, ...mcp.map(({ namespace }) => ({
@@ -1029,6 +1070,7 @@ export class OodaDaemon {
     const stewardChanged = cfg.objectives.enabled !== applied.objectives.enabled
       || !isDeepStrictEqual(cfg.objectives.steward, applied.objectives.steward);
     Object.assign(cfg, applied);
+    this.cachedPolicy = undefined;
     this.retireUnconfiguredEndpoints();
     // An intentional reload is the one point where live sessions pick up bootstrap and fleet prompt edits.
     this.engine.clearPromptSnapshots();
@@ -1248,7 +1290,7 @@ export class OodaDaemon {
     try {
       const configured = configuredEndpointScopes(this.cfg);
       const scopes = new Set([
-        ...this.db.listHealthIncidents().filter(({ state }) => state !== "closed").map(({ scopeKey }) => scopeKey),
+        ...this.db.listHealthIncidents({ activeOnly: true }).map(({ scopeKey }) => scopeKey),
         ...this.db.listRouteHealth().map(({ scopeKey }) => scopeKey),
       ].filter((scopeKey) => scopeKey.startsWith("endpoint:") && !configured.has(scopeKey)));
       for (const scopeKey of scopes) {
@@ -1319,7 +1361,11 @@ export class OodaDaemon {
             incrementalVacuumPages: Math.max(0, vacuumBudget - totalVacuumedPages),
           };
           firstChunk = false;
-          const result = this.db.pruneStorage(chunkCfg, { now, activeSessionIds });
+          const result = this.db.pruneStorage(chunkCfg, {
+            now,
+            activeSessionIds,
+            onSessionPruned: (sid) => this.forgetSessionCaches(sid),
+          });
           totalPruned += result.prunedSessions;
           totalPiEntries += result.deletedPiEntries;
           totalEvents += result.deletedEvents;
@@ -1377,9 +1423,9 @@ export class OodaDaemon {
       for (const namespace of degraded) {
         this.recordHealth({ scopeKey: `mcp:${namespace}`, component: `mcp:${namespace}`, ok: false, reason: "mcp_unreachable" }, now);
       }
-      for (const { scopeKey, component, state } of this.db.listHealthIncidents()) {
+      for (const { scopeKey, component } of this.db.listHealthIncidents({ activeOnly: true })) {
         const namespace = scopeKey.startsWith("mcp:") ? scopeKey.slice(4) : undefined;
-        if (namespace === undefined || state === "closed" || degraded.has(namespace)) continue;
+        if (namespace === undefined || degraded.has(namespace)) continue;
         const status = !health ? undefined : statuses ? statuses.get(namespace) : "healthy";
         // pending / registration_error: neither a failure nor a recovery yet.
         if (status === "healthy" || status === undefined) this.recordHealth({ scopeKey, component, ok: true }, now, { quiet: status === undefined });
@@ -1525,11 +1571,7 @@ export class OodaDaemon {
 
   private scheduleDeliveries(now = Date.now()): void {
     if (!this.workersRunning) return;
-    let next: number | null = null;
-    for (const { nextAt } of this.db.listPendingDeliveries({ states: ["pending"] })) {
-      const at = nextAt ?? now;
-      if (next === null || at < next) next = at;
-    }
+    const next = this.db.nextPendingDeliveryAt(now);
     if (next === null) return;
     this.armAt("deliveryTimer", next, () => void this.processDueDeliveries());
   }

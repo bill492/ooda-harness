@@ -882,6 +882,7 @@ export class PiRunner implements OodaRunner {
         epoch++;
         const resourceLoader = new DefaultResourceLoader({
           cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noSkills: true,
+          noPromptTemplates: true, noThemes: true,
           disabledBuiltinExtensions: ["mcp", "codemode", "tool_search"],
           extensionFactories: codemodeFactory ? [turnExtension, codemodeFactory] : [turnExtension],
         });
@@ -891,7 +892,7 @@ export class PiRunner implements OodaRunner {
           cwd: workspace, agentDir, modelRuntime: runtime, model, settingsManager, sessionManager, resourceLoader,
           noTools: "builtin",
           thinkingLevel: req.thinkingLevel ?? settings.thinkingLevel,
-          sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
+          sessionStartEvent: { type: "session_start", reason: sessionManager.getEntryCount() ? "resume" : "startup" },
         });
         if (codemodeFactory) {
           configurePiCodemodeWorkers(settings.codemode.maxWorkers);

@@ -50,20 +50,57 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
+const MAX_WHISPERER_REGEX_CACHE = 4_096;
+
+interface ToolNamePatterns {
+  readonly backtick: RegExp;
+  readonly toolsDot: RegExp;
+  readonly bare?: RegExp;
+}
+
+const toolNamePatternCache = new Map<string, ToolNamePatterns>();
+const stemPatternCache = new Map<string, RegExp>();
+const candidateStemsCache = new Map<string, readonly { stem: string; re: RegExp }[]>();
+
+function getToolNamePatterns(toolName: string): ToolNamePatterns {
+  const cached = toolNamePatternCache.get(toolName);
+  if (cached) return cached;
+  const escaped = escapeRegex(toolName);
+  const patterns: ToolNamePatterns = {
+    backtick: new RegExp("`" + escaped + "`", "iu"),
+    toolsDot: new RegExp(`(?<![A-Za-z0-9_])tools\\.${escaped}(?![A-Za-z0-9_\\-/]|\\.\\w)`, "iu"),
+    // Exclude file paths and extensions like "/tmp/stripe_invoices.csv" or "send_email.py".
+    ...(toolName.includes("_") || toolName.includes("-")
+      ? { bare: new RegExp(`(?<![A-Za-z0-9_\\-/.])${escaped}(?![A-Za-z0-9_\\-/]|\\.\\w)`, "iu") }
+      : {}),
+  };
+  if (toolNamePatternCache.size >= MAX_WHISPERER_REGEX_CACHE) toolNamePatternCache.clear();
+  toolNamePatternCache.set(toolName, patterns);
+  return patterns;
+}
+
+function getStemPattern(stem: string): RegExp {
+  const cached = stemPatternCache.get(stem);
+  if (cached) return cached;
+  const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(stem)}(?![A-Za-z0-9_])`, "iu");
+  if (stemPatternCache.size >= MAX_WHISPERER_REGEX_CACHE) stemPatternCache.clear();
+  stemPatternCache.set(stem, re);
+  return re;
+}
+
 /** True when the prompt explicitly references a tool by exact identifier (underscored/hyphenated, backticked, or tools.<name>). */
 function promptExplicitlyNamesTool(prompt: string, toolName: string): boolean {
-  const escaped = escapeRegex(toolName);
-  if (new RegExp("`" + escaped + "`", "iu").test(prompt)) return true;
-  if (new RegExp(`(?<![A-Za-z0-9_])tools\\.${escaped}(?![A-Za-z0-9_\\-/]|\\.\\w)`, "iu").test(prompt)) return true;
-  // Exclude file paths and extensions like "/tmp/stripe_invoices.csv" or "send_email.py".
-  if ((toolName.includes("_") || toolName.includes("-"))
-    && new RegExp(`(?<![A-Za-z0-9_\\-/.])${escaped}(?![A-Za-z0-9_\\-/]|\\.\\w)`, "iu").test(prompt)) {
-    return true;
-  }
+  const patterns = getToolNamePatterns(toolName);
+  if (patterns.backtick.test(prompt)) return true;
+  if (patterns.toolsDot.test(prompt)) return true;
+  if (patterns.bare?.test(prompt)) return true;
   return false;
 }
 
-function candidateDomainStems(candidate: ToolRelevanceCandidate): string[] {
+function candidateDomainStemEntries(candidate: ToolRelevanceCandidate): readonly { stem: string; re: RegExp }[] {
+  const key = `${candidate.name}\0${candidate.namespace ?? ""}`;
+  const cached = candidateStemsCache.get(key);
+  if (cached) return cached;
   const stems = new Set<string>();
   const lowerName = candidate.name.toLowerCase();
   const sep = lowerName.search(/[_-]/u);
@@ -83,7 +120,10 @@ function candidateDomainStems(candidate: ToolRelevanceCandidate): string[] {
     if (nsFirst.length >= 3 && !GENERIC_TOOL_STEMS.has(nsFirst)) stems.add(nsFirst);
     if (ns.length >= 3 && !ns.includes("-") && !GENERIC_TOOL_STEMS.has(ns)) stems.add(ns);
   }
-  return [...stems];
+  const entries = [...stems].map((stem) => ({ stem, re: getStemPattern(stem) }));
+  if (candidateStemsCache.size >= MAX_WHISPERER_REGEX_CACHE) candidateStemsCache.clear();
+  candidateStemsCache.set(key, entries);
+  return entries;
 }
 
 function promptHintsOtherHiddenCandidate(
@@ -94,10 +134,10 @@ function promptHintsOtherHiddenCandidate(
   const checked = new Set<string>();
   for (const candidate of candidates) {
     if (excludedNames.has(candidate.name)) continue;
-    for (const stem of candidateDomainStems(candidate)) {
+    for (const { stem, re } of candidateDomainStemEntries(candidate)) {
       if (checked.has(stem)) continue;
       checked.add(stem);
-      if (new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(stem)}(?![A-Za-z0-9_])`, "iu").test(prompt)) {
+      if (re.test(prompt)) {
         return true;
       }
     }

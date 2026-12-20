@@ -302,10 +302,13 @@ export function recordHealthObservation(db: DatabaseSync, input: HealthObservati
   return opens ? { opened: row, incident: row } : { incident: row };
 }
 
-export function listHealthIncidents(db: DatabaseSync, opts: { openOnly?: boolean; scopeKey?: string; limit?: number } = {}): HealthIncidentRecord[] {
+export function listHealthIncidents(
+  db: DatabaseSync, opts: { openOnly?: boolean; activeOnly?: boolean; scopeKey?: string; limit?: number } = {},
+): HealthIncidentRecord[] {
   const where: string[] = [];
   const args: SQLInputValue[] = [];
   if (opts.openOnly) where.push("state = 'open'");
+  else if (opts.activeOnly) where.push("state <> 'closed'");
   if (opts.scopeKey !== undefined) { where.push("scope_key = ?"); args.push(opts.scopeKey); }
   return db.prepare(`SELECT * FROM health_incidents ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
     ORDER BY updated_at DESC, scope_key, episode DESC LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapIncident);
@@ -415,6 +418,19 @@ export function listPendingDeliveries(db: DatabaseSync, opts: { states?: readonl
   const { where, args } = stateSessionFilter(opts);
   return db.prepare(`SELECT * FROM pending_deliveries ${where}
     ORDER BY created_at, operation_id LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapPendingDelivery);
+}
+
+/** Count pending_deliveries rows matching `states` without reading or JSON-parsing target/payload blobs. */
+export function countPendingDeliveries(db: DatabaseSync, states: readonly PendingDeliveryState[]): number {
+  if (!states.length) return 0;
+  return Number(db.prepare(`SELECT COUNT(*) AS count FROM pending_deliveries WHERE state IN (${states.map(() => "?").join(", ")})`)
+    .get(...states)?.count ?? 0);
+}
+
+/** Earliest scheduled `next_at` among `pending` deliveries (using `idx_pending_deliveries_due`), or null if none. */
+export function nextPendingDeliveryAt(db: DatabaseSync, now: number): number | null {
+  const row = db.prepare(`SELECT MIN(COALESCE(next_at, ?)) AS next_at FROM pending_deliveries WHERE state = 'pending'`).get(now);
+  return numberOrNull(row?.next_at);
 }
 
 /**

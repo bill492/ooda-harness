@@ -1928,6 +1928,8 @@ export class StateDb {
     return this.write(() => resilience.settlePendingDelivery(this.db, operationId, status, nextAt, opts));
   }
   listPendingDeliveries(opts?: Parameters<typeof resilience.listPendingDeliveries>[1]) { return resilience.listPendingDeliveries(this.db, opts); }
+  countPendingDeliveries(states: readonly resilience.PendingDeliveryState[]) { return resilience.countPendingDeliveries(this.db, states); }
+  nextPendingDeliveryAt(now = Date.now()) { return resilience.nextPendingDeliveryAt(this.db, now); }
   resolvePendingDelivery(operationId: string, resolution: Parameters<typeof resilience.resolvePendingDelivery>[2],
     opts: Parameters<typeof resilience.resolvePendingDelivery>[3]) {
     return this.write(() => resilience.resolvePendingDelivery(this.db, operationId, resolution, opts));
@@ -1964,7 +1966,7 @@ export class StateDb {
    */
   pruneStorage(
     cfg: StorageConfig,
-    opts: { now?: number; activeSessionIds?: ReadonlySet<string> } = {},
+    opts: { now?: number; activeSessionIds?: ReadonlySet<string>; onSessionPruned?: (sessionId: string) => void } = {},
   ): { prunedSessions: number; deletedPiEntries: number; deletedEvents: number; deletedCronRuns: number; vacuumedPages: number } {
     const now = opts.now ?? Date.now();
     const ephemeralCutoff = cfg.ephemeralSessionRetentionDays > 0 ? now - cfg.ephemeralSessionRetentionDays * 86_400_000 : -1;
@@ -1976,6 +1978,7 @@ export class StateDb {
     const activeJson = JSON.stringify([...(opts.activeSessionIds ?? [])]);
     const stats = this.write((_committed, onCommit) => {
       let prunedSessions = 0;
+      const prunedSessionIds: string[] = [];
       let deletedPiEntries = 0;
       let deletedEvents = 0;
       let deletedCronRuns = 0;
@@ -2041,7 +2044,6 @@ export class StateDb {
         const delDispatches = this.db.prepare("DELETE FROM ingress_dispatches WHERE session_id = ?");
         const delEvents = this.db.prepare("DELETE FROM events WHERE session_id = ?");
 
-        const prunedIds: string[] = [];
         for (const { session_id: sid } of rows) {
           delPiMeta.run(sid);
           deletedPiEntries += Number(delPiEntries.run(sid).changes);
@@ -2051,12 +2053,18 @@ export class StateDb {
           unlinkDedupe.run(sid, sid);
           delDispatches.run(sid);
           deletedEvents += Number(delEvents.run(sid).changes);
-          prunedIds.push(sid);
+          prunedSessionIds.push(sid);
           prunedSessions += 1;
         }
-        if (prunedIds.length) {
+        if (prunedSessionIds.length) {
           onCommit(() => {
-            for (const sid of prunedIds) this.knownPiMeta.delete(sid);
+            for (const sid of prunedSessionIds) this.knownPiMeta.delete(sid);
+            if (opts.onSessionPruned) {
+              for (const sid of prunedSessionIds) {
+                try { opts.onSessionPruned(sid); }
+                catch (err) { console.warn("[storage] onSessionPruned callback failed:", err); }
+              }
+            }
           });
         }
       }

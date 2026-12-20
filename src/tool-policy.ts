@@ -18,6 +18,7 @@ function clampGuarded(grant: Pick<RunToolGrant, "allowed" | "guarded">): void {
 }
 
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
+const wildcardAllow: readonly string[] = ["*"];
 const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
 const toolName = /^[A-Za-z0-9_-]{1,64}$/;
 const namespace = /^[A-Za-z0-9_-]+__\*$/;
@@ -35,16 +36,63 @@ export function requireToolPolicy(cfg: OodaConfig, name: string, source: string)
   return policy;
 }
 
-function matchesToolSelector(selector: string, tool: ToolCatalogEntry): boolean {
-  if (selector === "*") return true;
-  if (selector.startsWith("plugin:")) return tool.pluginId === selector.slice(7);
-  if (selector.startsWith("mcp:")) return tool.mcpServer === selector.slice(4);
-  if (selector.endsWith("__*")) return tool.name.startsWith(selector.slice(0, -1));
-  return tool.name === selector;
+interface CompiledSelectors {
+  readonly source: readonly string[];
+  readonly wildcard: boolean;
+  readonly exact: ReadonlySet<string>;
+  readonly plugins: ReadonlySet<string>;
+  readonly mcpServers: ReadonlySet<string>;
+  readonly prefixes: readonly string[];
+}
+
+const selectorCache = new WeakMap<readonly string[], CompiledSelectors>();
+
+function sameSelectorList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function compileSelectors(selectors: readonly string[] | undefined): CompiledSelectors | undefined {
+  if (!selectors || selectors.length === 0) return undefined;
+  const cached = selectorCache.get(selectors);
+  if (cached && sameSelectorList(cached.source, selectors)) return cached;
+  let wildcard = false;
+  const exact = new Set<string>();
+  const plugins = new Set<string>();
+  const mcpServers = new Set<string>();
+  const prefixes: string[] = [];
+  for (const selector of selectors) {
+    if (selector === "*") {
+      wildcard = true;
+      break;
+    }
+    if (selector.startsWith("plugin:")) plugins.add(selector.slice(7));
+    else if (selector.startsWith("mcp:")) mcpServers.add(selector.slice(4));
+    else if (selector.endsWith("__*")) prefixes.push(selector.slice(0, -1));
+    else exact.add(selector);
+  }
+  const compiled: CompiledSelectors = { source: selectors.slice(), wildcard, exact, plugins, mcpServers, prefixes };
+  selectorCache.set(selectors, compiled);
+  return compiled;
+}
+
+function matchesCompiled(compiled: CompiledSelectors | undefined, tool: ToolCatalogEntry): boolean {
+  if (!compiled) return false;
+  if (compiled.wildcard) return true;
+  if (compiled.exact.has(tool.name)) return true;
+  if (compiled.plugins.size > 0 && compiled.plugins.has(tool.pluginId)) return true;
+  if (compiled.mcpServers.size > 0 && tool.mcpServer !== undefined && compiled.mcpServers.has(tool.mcpServer)) return true;
+  for (let i = 0; i < compiled.prefixes.length; i++) {
+    if (tool.name.startsWith(compiled.prefixes[i])) return true;
+  }
+  return false;
 }
 
 function selected(selectors: readonly string[] | undefined, tool: ToolCatalogEntry): boolean {
-  return selectors?.some((selector) => matchesToolSelector(selector, tool)) ?? false;
+  return matchesCompiled(compileSelectors(selectors), tool);
 }
 
 function toolSelectors(cfg: OodaConfig) {
@@ -121,9 +169,13 @@ export function validateToolPolicyConfig(cfg: OodaConfig): void {
 }
 
 function applyPolicy(grant: RunToolGrant, policy: ToolPolicyConfig, catalog: readonly ToolCatalogEntry[]): void {
+  const allow = compileSelectors(policy.allow);
+  const deny = compileSelectors(policy.deny);
+  const guard = compileSelectors(policy.guard);
+  if (allow?.wildcard && !deny && !guard) return;
   for (const tool of catalog) {
-    if (!selected(policy.allow, tool) || selected(policy.deny, tool)) grant.allowed.delete(tool.name);
-    if (selected(policy.guard, tool)) grant.guarded.add(tool.name);
+    if (!matchesCompiled(allow, tool) || matchesCompiled(deny, tool)) grant.allowed.delete(tool.name);
+    if (matchesCompiled(guard, tool)) grant.guarded.add(tool.name);
   }
 }
 
@@ -138,7 +190,7 @@ function applyToolProfile(
     next.allowUnenforcedRunners = (grant.policyName === undefined || grant.allowUnenforcedRunners === true) && policy.allowUnenforcedRunners === true;
     next.policyName ??= profile.toolPolicy;
   }
-  applyPolicy(next, { allow: profile.toolsAllow ?? ["*"], deny: profile.toolsDeny, guard: profile.toolsGuard }, catalog);
+  applyPolicy(next, { allow: profile.toolsAllow ?? (wildcardAllow as string[]), deny: profile.toolsDeny, guard: profile.toolsGuard }, catalog);
   clampGuarded(next);
   return next;
 }
@@ -184,7 +236,13 @@ export class ToolPolicyResolver {
   }
 
   expandToolSelectors(selectors: readonly string[]): Set<string> {
-    return new Set(this.catalog().filter((tool) => selected(selectors, tool)).map(({ name }) => name));
+    const compiled = compileSelectors(selectors);
+    if (!compiled) return new Set();
+    const out = new Set<string>();
+    for (const tool of this.catalog()) {
+      if (matchesCompiled(compiled, tool)) out.add(tool.name);
+    }
+    return out;
   }
 
   /** The CLI may inspect a known person without fabricating a verified provider event. */
@@ -285,10 +343,11 @@ export class ToolPolicyResolver {
     checkIdentity("permissions.admin", cfg.permissions.admin);
     checkIdentity("permissions.deny", cfg.permissions.deny);
     for (const [name, list] of Object.entries(cfg.permissions.cron)) checkIdentity(`permissions.cron.${name}`, list);
+    const catalogNames = new Set(catalog.map(({ name }) => name));
     for (const { path, selectors, deny } of toolSelectors(cfg)) {
       if (catalogComplete && deny) continue;
       for (const selector of selectors) {
-        if (toolName.test(selector) && !catalog.some(({ name }) => name === selector)) {
+        if (toolName.test(selector) && !catalogNames.has(selector)) {
           warnings.push(`${path}: ${configuredPlugins && !catalogComplete ? "tool not in available catalog" : "unknown tool"} ${selector}` +
             (configuredPlugins && !catalogComplete ? " (plugin/MCP tools may register at service start)" : ""));
         }

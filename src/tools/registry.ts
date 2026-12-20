@@ -1,4 +1,5 @@
 import { isRecord, type ObservationSignal, type OodaTool, type Principal, type ToolAvailabilityContext, type ToolCallContext, type ToolExecutionResult, type ToolGuard, type ToolResultTransform } from "@unblocklabs/ooda-sdk";
+import { Compile } from "typebox/compile";
 import { Check, Errors } from "typebox/value";
 import { defaultInlineBase64MaxChars, matchesPrincipalList } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
@@ -279,9 +280,11 @@ export function describeInvalidArguments(schema: unknown, value: unknown): strin
 
 export class ToolRegistry {
   private readonly tools = new Map<string, RegisteredTool>();
+  private readonly validators = new Map<string, { schema: unknown; check: (value: unknown) => boolean }>();
   private readonly jobRuns = new Map<string, string>();
   private readonly runPolicies = new Map<string, RunPolicy>();
   private readonly provenance = new Map<string, Omit<ToolCatalogEntry, "name" | "scopedJobId">>();
+  private cachedCatalog?: ToolCatalogEntry[];
   private readonly resultTransforms = new Set<ToolResultTransform>();
   private readonly guards = new Set<ToolGuard>();
   private readonly effectFences = new Map<string, ToolEffectFence>();
@@ -298,6 +301,13 @@ export class ToolRegistry {
     if (this.tools.has(tool.name)) throw new Error(`Tool already registered: ${tool.name}`);
     this.tools.set(tool.name, tool);
     this.provenance.set(tool.name, { ...source });
+    this.cachedCatalog = undefined;
+    try {
+      const compiled = Compile(tool.parameters as Parameters<typeof Compile>[0]);
+      this.validators.set(tool.name, { schema: tool.parameters, check: (value) => compiled.Check(value) });
+    } catch {
+      this.validators.set(tool.name, { schema: tool.parameters, check: (value) => Check(tool.parameters, value) });
+    }
   }
 
   registerMany(tools: OodaTool[]): void {
@@ -342,13 +352,19 @@ export class ToolRegistry {
   }
 
   list(allowedNames?: string[]): OodaTool[] {
-    return [...this.tools.values()].filter((tool) => !allowedNames || allowedNames.includes(tool.name));
+    if (!allowedNames) return [...this.tools.values()];
+    const allowed = new Set(allowedNames);
+    const matched: OodaTool[] = [];
+    for (const tool of this.tools.values()) {
+      if (allowed.has(tool.name)) matched.push(tool);
+    }
+    return matched;
   }
 
   catalog(): ToolCatalogEntry[] {
-    return [...this.tools.values()].map(({ name, scopedJobId }) => ({
+    return (this.cachedCatalog ??= Object.freeze([...this.tools.values()].map(({ name, scopedJobId }) => Object.freeze({
       name, ...this.provenance.get(name)!, ...(scopedJobId && { scopedJobId }),
-    }));
+    }))) as ToolCatalogEntry[]);
   }
 
   source(name: string): string {
@@ -501,7 +517,11 @@ export class ToolRegistry {
     const observationContext = this.actionObserver && { ...ctx, principal: { ...ctx.principal } };
     try {
       if (!available(policy)) return denyByPolicy();
-      if (!Check(tool.parameters, params)) {
+      const cachedValidator = this.validators.get(name);
+      const valid = cachedValidator && cachedValidator.schema === tool.parameters
+        ? cachedValidator.check(params)
+        : Check(tool.parameters, params);
+      if (!valid) {
         // Only after authorization: the schema of a tool the caller may not use is not disclosed.
         const issues = describeInvalidArguments(tool.parameters, params);
         return failure(`Invalid arguments for ${name}${issues ? `: ${issues}` : ""}`);

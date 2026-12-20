@@ -21,6 +21,16 @@ export function contentText(parts: readonly { type: string }[]): string {
   return parts.flatMap((part) => isTextPart(part) ? [part.text] : []).join("");
 }
 
+/** Zero-allocation UTF-16 length of concatenated text parts (identical to `contentText(parts).length`). */
+function contentTextLength(parts: readonly { type: string }[]): number {
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (isTextPart(part)) total += part.text.length;
+  }
+  return total;
+}
+
 /** A user message's text, whether stored as a string or as content parts. */
 export function messageText(content: string | readonly { type: string }[]): string {
   return typeof content === "string" ? content : contentText(content);
@@ -839,7 +849,32 @@ export function collapseToolErrorContent<T extends { type: string }>(content: re
  */
 export function collapseErrorDetails(details: unknown, maxChars: number): unknown {
   if (details === null || typeof details !== "object") return;
-  // Every occurrence counts, as it would once serialized; only a cycle (unserializable) is cut.
+  const lengths: number[] = [];
+  let totalChars = 0;
+  let stripped = false;
+  // Pass 1: read-only measurement (zero array/object clones when already within budget and clean).
+  const measure = (value: unknown, path: Set<object>): void => {
+    if (typeof value === "string") {
+      const clean = stripPiReceivedArguments(value);
+      if (clean !== value) stripped = true;
+      lengths.push(clean.length);
+      totalChars += clean.length;
+      return;
+    }
+    if (!value || typeof value !== "object" || path.has(value)) return;
+    path.add(value);
+    try {
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) measure(value[i], path);
+      } else {
+        for (const child of Object.values(value)) measure(child, path);
+      }
+    } finally { path.delete(value); }
+  };
+  measure(details, new Set());
+  const overBudget = maxChars > 0 && totalChars > maxChars;
+  if (!overBudget && !stripped) return undefined;
+  // Pass 2: clone/rewrite only when stripping or collapsing actually changes something.
   const walk = (value: unknown, leaf: (text: string) => string, path: Set<object>): unknown => {
     if (typeof value === "string") return leaf(value);
     if (!value || typeof value !== "object") return value;
@@ -850,17 +885,7 @@ export function collapseErrorDetails(details: unknown, maxChars: number): unknow
         : Object.fromEntries(Object.entries(value).map(([key, child]) => [key, walk(child, leaf, path)]));
     } finally { path.delete(value); }
   };
-  const lengths: number[] = [];
-  let stripped = false;
-  walk(details, (text) => {
-    const clean = stripPiReceivedArguments(text);
-    if (clean !== text) stripped = true;
-    lengths.push(clean.length);
-    return text;
-  }, new Set());
-  if (!maxChars || lengths.reduce((total, length) => total + length, 0) <= maxChars) {
-    return stripped ? walk(details, stripPiReceivedArguments, new Set()) : undefined;
-  }
+  if (!overBudget) return walk(details, stripPiReceivedArguments, new Set());
   const allotted = shareBudget(lengths, maxChars);
   let next = 0;
   return walk(details, (text) => collapseInto(stripPiReceivedArguments(text), allotted[next++]), new Set());
@@ -1246,9 +1271,11 @@ export function pruneColdToolResults(messages: AgentMessage[], settings: ToolRes
     const message = out[i];
     if (message.role === "assistant") turnsAfter++;
     if (message.role !== "toolResult" || message.isError) continue;
-    const chars = contentText(message.content).length;
-    if (!pruned.has(message.toolCallId)) {
-      if (!cold || turnsAfter < settings.minAgeTurns || chars <= settings.minChars) continue;
+    const alreadyPruned = pruned.has(message.toolCallId);
+    if (!alreadyPruned && (!cold || turnsAfter < settings.minAgeTurns)) continue;
+    const chars = contentTextLength(message.content);
+    if (!alreadyPruned) {
+      if (chars <= settings.minChars) continue;
       pruned.add(message.toolCallId);
     }
     if (!chars) continue;
@@ -1285,7 +1312,24 @@ function imageKey(message: AgentMessage, part: number): string | undefined {
 export function projectImages(messages: AgentMessage[], retention: ImageRetention, evicted: Set<string>,
   now = Date.now()): AgentMessage[] {
   type ImageGroup = { keys: string[]; shownKey?: string; shownToolCallId?: string };
-  let previous = new Map<string, ImageGroup>();
+  type ImageBucket = Array<{ data: string; group: ImageGroup }>;
+  // Bucket by (mimeType, data.length) and compare exact `===` on length match: avoids multi-MB
+  // `${mimeType}:${data}` string concatenation/hashing on every request with zero collision risk.
+  const findIn = (map: Map<string, ImageBucket>, bucketKey: string, data: string): ImageGroup | undefined => {
+    const entries = map.get(bucketKey);
+    if (!entries) return undefined;
+    for (let i = 0; i < entries.length; i++) if (entries[i].data === data) return entries[i].group;
+    return undefined;
+  };
+  const putIn = (map: Map<string, ImageBucket>, bucketKey: string, data: string, group: ImageGroup): void => {
+    let entries = map.get(bucketKey);
+    if (!entries) map.set(bucketKey, entries = []);
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].data === data) { entries[i].group = group; return; }
+    }
+    entries.push({ data, group });
+  };
+  let previous = new Map<string, ImageBucket>();
   const recent = new Set<ImageGroup>();
   const groups = messages.map((message) => {
     if (message.role === "assistant" && message.content.some(({ type }) => type === "toolCall")) return;
@@ -1299,9 +1343,9 @@ export function projectImages(messages: AgentMessage[], retention: ImageRetentio
       const key = imageKey(message, imageOrdinal++)!;
       let group: ImageGroup = { keys: [] };
       if (message.role === "toolResult") {
-        const dedupe = `${part.mimeType}:${part.data}`;
-        group = previous.get(dedupe) ?? adjacent.get(dedupe) ?? group;
-        previous.set(dedupe, group);
+        const bucketKey = `${part.mimeType}:${part.data.length}`;
+        group = findIn(previous, bucketKey, part.data) ?? findIn(adjacent, bucketKey, part.data) ?? group;
+        putIn(previous, bucketKey, part.data, group);
       }
       group.keys.push(key);
       recent.delete(group);

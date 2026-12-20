@@ -78,6 +78,8 @@ export class ActionLogs {
   readonly #stop = new AbortController();
   readonly #signal: AbortSignal;
   #entries: QueueEntry[] = [];
+  #pendingAppend: QueueEntry[] = [];
+  #appendScheduled = false;
   #disk = Promise.resolve();
   #network?: Promise<void>;
   #timer?: ReturnType<typeof setTimeout>;
@@ -136,27 +138,49 @@ export class ActionLogs {
       }
       const item = { identity: this.#identity, entry: entryFor(signal, credentialValue(this.#client.headers)) };
       this.#size++;
-      void this.#mutate(async () => {
-        await openRegularFile(this.#config.queueFile, constants.O_WRONLY | constants.O_APPEND, async (handle, stat) => {
+      this.#pendingAppend.push(item);
+      if (!this.#appendScheduled) {
+        this.#appendScheduled = true;
+        let drained = false;
+        void this.#mutate(async () => {
+          drained = true;
+          const batch = this.#pendingAppend;
+          this.#pendingAppend = [];
+          this.#appendScheduled = false;
+          if (!batch.length) return;
+          let saved = false;
           try {
-            await handle.writeFile(queueJson([item]));
-            await handle.sync();
-          } catch (error) {
-            // Recover a partial write before allowing a subsequent complete
-            // record to be appended behind it.
-            try {
-              await handle.truncate(stat.size);
-            } catch {
-              this.#damaged = true;
-              this.#active = false;
-              this.#stop.abort();
-            }
-            throw error;
+            await openRegularFile(this.#config.queueFile, constants.O_WRONLY | constants.O_APPEND, async (handle, stat) => {
+              try {
+                await handle.writeFile(queueJson(batch));
+                await handle.sync();
+              } catch (error) {
+                // Recover a partial write before allowing a subsequent complete
+                // record to be appended behind it.
+                try {
+                  await handle.truncate(stat.size);
+                } catch {
+                  this.#damaged = true;
+                  this.#active = false;
+                  this.#stop.abort();
+                }
+                throw error;
+              }
+            }, "Invalid Loggie action queue");
+            saved = true;
+            this.#entries.push(...batch);
+            this.#schedule(this.#config.flushIntervalMs);
+          } finally {
+            if (!saved) this.#size -= batch.length;
           }
-        }, "Invalid Loggie action queue");
-        this.#entries.push(item);
-        this.#schedule(this.#config.flushIntervalMs);
-      }).then((saved) => { if (!saved) this.#size--; });
+        }).then((saved) => {
+          if (!saved && !drained) {
+            this.#size -= this.#pendingAppend.length;
+            this.#pendingAppend = [];
+            this.#appendScheduled = false;
+          }
+        });
+      }
     } catch {
       this.#logger.warn("Loggie could not record an action observation");
     }

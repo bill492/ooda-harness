@@ -42,7 +42,55 @@ function parseOptionalTailChars(value: unknown): number | undefined | null {
   return value;
 }
 
-function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[]) {
+interface SkillFileEntry {
+  name: string;
+  file: string;
+  resolved: string;
+  updatedAt: string;
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+}
+
+interface CachedSkillContent {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  description: string;
+  declaredName: string;
+  descriptionWords: readonly string[];
+  bodyWords: readonly string[];
+}
+
+const MAX_SKILL_CACHE = 1_024;
+const skillContentCache = new Map<string, CachedSkillContent>();
+
+function tokenizeSkillText(value: string): string[] {
+  return value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+function uniqueSortedWords(value: string): string[] {
+  const words = [...new Set(tokenizeSkillText(value))];
+  words.sort();
+  return words;
+}
+
+function hasSortedWordPrefix(sortedWords: readonly string[], prefix: string): boolean {
+  let lo = 0;
+  let hi = sortedWords.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedWords[mid] < prefix) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < sortedWords.length && sortedWords[lo].startsWith(prefix);
+}
+
+function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[]): Generator<SkillFileEntry> {
   const seen = new Set<string>();
   for (const { dir, packageRoot } of dirs) {
     if (!fs.existsSync(dir)) continue;
@@ -56,24 +104,55 @@ function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[])
       const stat = fs.statSync(resolved, { throwIfNoEntry: false });
       if (!stat?.isFile()) continue;
       seen.add(entry.name);
-      yield { name: entry.name, file, resolved, updatedAt: stat.mtime.toISOString() };
+      yield {
+        name: entry.name,
+        file,
+        resolved,
+        updatedAt: stat.mtime.toISOString(),
+        dev: stat.dev,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        size: stat.size,
+      };
     }
   }
 }
 
-function readSkill({ name, file, resolved, updatedAt }: { name: string; file: string; resolved: string; updatedAt: string }) {
-  const source = fs.readFileSync(resolved, "utf8");
-  let body = source;
-  let description = "";
-  let declaredName = "";
-  try {
-    const parsed = parseFrontmatter(source);
-    body = parsed.body;
-    if (typeof parsed.frontmatter.name === "string") declaredName = parsed.frontmatter.name.trim().toLowerCase();
-    if (typeof parsed.frontmatter.description === "string") description = parsed.frontmatter.description.trim();
-    else if (!source.startsWith("---")) description = source.match(/^description:[ \t]*(.+)$/m)?.[1].trim() ?? "";
-  } catch { /* A malformed skill should not prevent discovery of other skills. */ }
-  return { summary: { name, file, description, updatedAt }, body, declaredName };
+function readSkill({ name, file, resolved, updatedAt, dev, ino, mtimeMs, ctimeMs, size }: SkillFileEntry) {
+  let cached = skillContentCache.get(resolved);
+  if (!cached || cached.dev !== dev || cached.ino !== ino || cached.mtimeMs !== mtimeMs || cached.ctimeMs !== ctimeMs || cached.size !== size) {
+    const source = fs.readFileSync(resolved, "utf8");
+    let body = source;
+    let description = "";
+    let declaredName = "";
+    try {
+      const parsed = parseFrontmatter(source);
+      body = parsed.body;
+      if (typeof parsed.frontmatter.name === "string") declaredName = parsed.frontmatter.name.trim().toLowerCase();
+      if (typeof parsed.frontmatter.description === "string") description = parsed.frontmatter.description.trim();
+      else if (!source.startsWith("---")) description = source.match(/^description:[ \t]*(.+)$/m)?.[1].trim() ?? "";
+    } catch { /* A malformed skill should not prevent discovery of other skills. */ }
+    cached = {
+      dev,
+      ino,
+      mtimeMs,
+      ctimeMs,
+      size,
+      description,
+      declaredName,
+      descriptionWords: uniqueSortedWords(description),
+      bodyWords: uniqueSortedWords(body),
+    };
+    if (skillContentCache.size >= MAX_SKILL_CACHE) skillContentCache.clear();
+    skillContentCache.set(resolved, cached);
+  }
+  return {
+    summary: { name, file, description: cached.description, updatedAt },
+    declaredName: cached.declaredName,
+    descriptionWords: cached.descriptionWords,
+    bodyWords: cached.bodyWords,
+  };
 }
 
 function findExactSkill(files: ReturnType<typeof walkSkillFiles>, query: string) {
@@ -169,6 +248,7 @@ export class ProcessManager {
               const running = trackPending(this.foreground, runShell(command, cwd, timer.signal, {
                 maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill,
                 envStrip: cfg.tools.childEnvStrip, input: typeof params.input === "string" ? params.input : undefined,
+                captureStreams: false,
               }));
               // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
               const { exitCode, signal, output, truncated, droppedChars, fullOutputPath } = await running;
@@ -671,21 +751,19 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
       const query = String(params.query ?? "").trim().toLowerCase();
       const match = findExactSkill(skillFiles(), query);
       if (match.exact) return jsonResult([match.exact]);
-      const tokenize = (value: string) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-      const tokens = [...new Set(tokenize(query))];
+      const tokens = [...new Set(tokenizeSkillText(query))];
       const ranked = [];
-      for (const { summary, body } of match.skills) {
+      for (const { summary, descriptionWords, bodyWords } of match.skills) {
         const { name, description, updatedAt } = summary;
         if (!tokens.length) {
           ranked.push({ summary: { name, description, updatedAt }, coverage: 0, specificity: 0 });
           continue;
         }
-        const fields = [name, description, body]
-          .map((field) => new Set(tokenize(field)));
+        const fields = [uniqueSortedWords(name), descriptionWords, bodyWords];
         let coverage = 0;
         let specificity = 0;
         for (const token of tokens) {
-          const index = fields.findIndex((words) => words.has(token) || [...words].some((word) => word.startsWith(token)));
+          const index = fields.findIndex((words) => hasSortedWordPrefix(words, token));
           if (index === -1) continue;
           coverage++;
           specificity += fields.length - index;
