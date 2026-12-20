@@ -126,6 +126,27 @@ rl.on("line", (line) => {
     assert.equal(typeof waited.streamActive, "boolean");
     assert.ok(elapsedMs < 5_000, `Expected warm native calls to be fast, took ${elapsedMs.toFixed(1)}ms`);
 
+    // O(1) windowOwner op: nonexistent window returns found:false; invalid windowId=0 rejects with INVALID_PARAMS.
+    const missingOwner = await helper.call("windowOwner", { windowId: 2_147_483_647 }) as { found: boolean };
+    assert.equal(missingOwner.found, false);
+    await assert.rejects(
+      () => helper.call("windowOwner", { windowId: 0 }),
+      (err: unknown) => Boolean(err && typeof err === "object" && (err as { code?: string }).code === "INVALID_PARAMS"),
+    );
+    // If any listed app has a window on this machine, verify windowOwner resolves its exact PID and app name.
+    for (const app of apps.apps.slice(0, 10)) {
+      const listed = await helper.call("listWindows", { pid: app.pid }).catch(() => undefined) as { windows?: Array<{ window_id: number }> } | undefined;
+      const wid = listed?.windows?.[0]?.window_id;
+      if (wid) {
+        const owned = await helper.call("windowOwner", { windowId: wid }) as { found: boolean; window_id?: number; pid?: number; app_name?: string };
+        assert.equal(owned.found, true);
+        assert.equal(owned.window_id, wid);
+        assert.equal(owned.pid, app.pid);
+        assert.ok(typeof owned.app_name === "string" && owned.app_name.length > 0);
+        break;
+      }
+    }
+
     // Missing app bundle MUST report APP_BUNDLE_NOT_FOUND with mutationDispatched=false so Peekaboo fallback is safe.
     await assert.rejects(
       () => helper.call("launchApp", { app: "NonExistentUnblockLabsApp99999" }),

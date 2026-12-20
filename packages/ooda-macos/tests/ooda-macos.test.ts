@@ -1865,6 +1865,88 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.deepEqual(driver.calls.find((c) => c.method === "windowFocus")?.args, { windowId: 500 });
   });
 
+  it("enforceWindowFocusPolicy uses O(1) getWindowOwner fast path with zero listApps/listWindows fan-out and fails closed on denial/unknown/mismatch", async (t) => {
+    const { driver, lease, tool } = setupExec({
+      allowedApps: ["Microsoft Excel"],
+      deniedApps: ["com.google.Chrome"],
+    });
+    t.after(() => lease.dispose());
+    const ctx = makeCtx("s-win-owner");
+
+    let ownerCalls = 0;
+    let ownerMode: "allowed" | "denied-bundle" | "not-found" | "unavailable" = "allowed";
+    driver.getWindowOwner = async (windowId) => {
+      ownerCalls += 1;
+      if (ownerMode === "unavailable") return undefined;
+      if (ownerMode === "not-found") return null;
+      if (ownerMode === "denied-bundle") {
+        return { windowId, pid: 202, app: "Chrome Canary", bundleId: "com.google.Chrome" };
+      }
+      return { windowId, pid: 101, app: "Microsoft Excel", bundleId: "com.microsoft.Excel" };
+    };
+
+    // 1. Allowed window: 1 getWindowOwner call, 0 pre-focus listApps / 0 listWindows calls, dispatches windowFocus first.
+    driver.calls = [];
+    ownerCalls = 0;
+    const ok = parseToolPayload(await tool.execute({ code: `return await focusWindow(500);` }, ctx));
+    assert.equal(ok.payload.ok, true, JSON.stringify(ok.payload));
+    assert.equal(ownerCalls, 1);
+    assert.equal(driver.calls.findIndex((c) => c.method === "windowFocus"), 0, "windowFocus runs immediately after getWindowOwner without pre-focus listApps/listWindows");
+    assert.equal(driver.calls.filter((c) => c.method === "listWindows").length, 0);
+    assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 1);
+
+    // 2. Denied via bundleId: APP_POLICY_DENIED, 0 windowFocus calls.
+    driver.calls = [];
+    ownerMode = "denied-bundle";
+    const denied = parseToolPayload(await tool.execute({ code: `await focusWindow(600);` }, ctx));
+    assert.equal(denied.payload.ok, false);
+    assert.equal(denied.payload.code, "APP_POLICY_DENIED");
+    assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 0);
+
+    // 3. Unknown window under active policy: fail closed with POLICY_UNVERIFIABLE, 0 windowFocus calls.
+    driver.calls = [];
+    ownerMode = "not-found";
+    const unknown = parseToolPayload(await tool.execute({ code: `await focusWindow(999999);` }, ctx));
+    assert.equal(unknown.payload.ok, false);
+    assert.equal(unknown.payload.code, "POLICY_UNVERIFIABLE");
+    assert.equal(unknown.payload.mutationDispatched, false);
+    assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 0);
+
+    // 4. Conflicting PID with valid windowId: rejected before dispatch.
+    driver.calls = [];
+    ownerMode = "allowed";
+    const badPid = parseToolPayload(await tool.execute({ code: `await focusWindow({ windowId: 500, pid: 999 });` }, ctx));
+    assert.equal(badPid.payload.ok, false);
+    assert.match(badPid.payload.error, /belongs to PID 101/);
+    assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 0);
+
+    // 5. Unavailable native helper (returns undefined): falls back cleanly to listApps + listWindows with identical bundle-ID policy enforcement.
+    driver.calls = [];
+    ownerMode = "unavailable";
+    const fallback = parseToolPayload(await tool.execute({ code: `return await focusWindow(500);` }, ctx));
+    assert.equal(fallback.payload.ok, true, JSON.stringify(fallback.payload));
+    assert.ok(driver.calls.filter((c) => c.method === "listApps").length >= 1);
+    assert.ok(driver.calls.filter((c) => c.method === "listWindows").length >= 1);
+
+    // Cold fallback must also deny a Chrome window when deniedApps specifies its bundle ID ("com.google.Chrome").
+    driver.windowsByApp.set("Google Chrome", {
+      target_application_info: { name: "Google Chrome", pid: 202 },
+      windows: [{ window_id: 600, is_key: false, bounds: { x: 0, y: 0, width: 800, height: 600 } }],
+    });
+    driver.calls = [];
+    const fallbackDenied = parseToolPayload(await tool.execute({ code: `await focusWindow(600);` }, ctx));
+    assert.equal(fallbackDenied.payload.ok, false);
+    assert.equal(fallbackDenied.payload.code, "APP_POLICY_DENIED");
+    assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 0);
+
+    // 6. Explicit app mismatch on warm fast path rejects before dispatch.
+    driver.calls = [];
+    ownerMode = "allowed";
+    const wrongApp = parseToolPayload(await tool.execute({ code: `await focusWindow({ windowId: 500, app: "Notes" });` }, ctx));
+    assert.equal(wrongApp.payload.ok, false);
+    assert.equal(driver.calls.filter((c) => c.method === "windowFocus").length, 0);
+  });
+
   it("parses macOS SecureInput from ioreg and escalates only when frontmost + opted in", async () => {
     assert.deepEqual(parseSecureInputIoreg(`"kCGSSessionSecureInputPID" = 4321`), { active: true, pid: 4321 });
     assert.deepEqual(parseSecureInputIoreg(`"CGSSessionSecureInputPID"=0`), { active: false });

@@ -258,6 +258,46 @@ private func handleListWindows(_ params: [String: Any]) throws -> [String: Any] 
     ]
 }
 
+private func handleWindowOwner(_ params: [String: Any]) throws -> [String: Any] {
+    guard let widInt = intParam(params, "windowId"), widInt > 0, widInt <= Int(UInt32.max) else {
+        throw HelperError(message: "windowOwner requires a positive uint32 windowId", code: "INVALID_PARAMS")
+    }
+    func matchOwner(in list: [[String: Any]]) -> [String: Any]? {
+        for info in list {
+            guard let wid = info[kCGWindowNumber as String] as? Int, wid == widInt else { continue }
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid > 0 else { continue }
+            guard let bDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary),
+                  rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
+                  rect.width > 0 && rect.height > 0 else { continue }
+            let app = runningAppsOnMain().first(where: { $0.processIdentifier == ownerPid }) ?? NSRunningApplication(processIdentifier: ownerPid)
+            let appName = (app?.localizedName?.isEmpty == false ? app?.localizedName : nil) ?? (info[kCGWindowOwnerName as String] as? String)
+            guard let resolvedName = appName, !resolvedName.isEmpty else {
+                return ["found": false]
+            }
+            var out: [String: Any] = [
+                "found": true,
+                "window_id": widInt,
+                "pid": Int(ownerPid),
+                "app_name": resolvedName,
+            ]
+            if let bid = app?.bundleIdentifier, !bid.isEmpty {
+                out["bundle_id"] = bid
+            }
+            return out
+        }
+        return nil
+    }
+    // Fast path for on-screen windows; macOS omits off-screen/minimized/other-Space windows from .optionIncludingWindow,
+    // so fall back to a single .optionAll query inside this same RPC to maintain 100% parity with handleListWindows.
+    let directList = CGWindowListCopyWindowInfo([.optionIncludingWindow, .excludeDesktopElements], CGWindowID(widInt)) as? [[String: Any]] ?? []
+    if let matched = matchOwner(in: directList) {
+        return matched
+    }
+    let allList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return matchOwner(in: allList) ?? ["found": false]
+}
+
 private func handleListScreens() -> [String: Any] {
     var count: UInt32 = 0
     CGGetActiveDisplayList(0, nil, &count)
@@ -1275,7 +1315,7 @@ private func renderSomOverlay(image: CGImage, captureLogicalBounds: CGRect, appN
           let resolved = try? resolveTargetWindow(app: targetApp, windowId: nil) else {
         return (image, [])
     }
-    let entries = collectAxNodes(root: resolved.window, maxNodes: 800)
+    let entries = collectAxNodes(root: resolved.window, maxNodes: 800, includeActions: false)
     let w = image.width, h = image.height
     let scaleX = Double(w) / max(1.0, Double(captureLogicalBounds.width))
     let scaleY = Double(h) / max(1.0, Double(captureLogicalBounds.height))
@@ -1706,46 +1746,176 @@ private func resolveTargetWindow(app: NSRunningApplication, windowId: Int?) thro
     return (appEl, root, resolvedWid, winTitle)
 }
 
-private func isSensitiveAxNode(rawRole: String, identifier: String?, title: String?) -> Bool {
+private let axMetaLeafAttributes: CFArray = [
+    kAXRoleAttribute,
+    kAXSubroleAttribute,
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXHelpAttribute,
+    kAXIdentifierAttribute,
+    kAXEnabledAttribute,
+    kAXFocusedAttribute,
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+] as CFArray
+
+private let axMetaWithChildrenAttributes: CFArray = [
+    kAXRoleAttribute,
+    kAXSubroleAttribute,
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXHelpAttribute,
+    kAXIdentifierAttribute,
+    kAXEnabledAttribute,
+    kAXFocusedAttribute,
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+    kAXChildrenAttribute,
+] as CFArray
+
+private func axExtractString(_ raw: Any?) -> String? {
+    guard let v = raw else { return nil }
+    if CFGetTypeID(v as CFTypeRef) == CFNullGetTypeID() || CFGetTypeID(v as CFTypeRef) == AXValueGetTypeID() {
+        return nil
+    }
+    if let s = v as? String { return s.isEmpty ? nil : s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return nil
+}
+
+private func axExtractBool(_ raw: Any?) -> Bool? {
+    guard let v = raw else { return nil }
+    if CFGetTypeID(v as CFTypeRef) == CFNullGetTypeID() || CFGetTypeID(v as CFTypeRef) == AXValueGetTypeID() {
+        return nil
+    }
+    if let b = v as? Bool { return b }
+    if let n = v as? NSNumber { return n.boolValue }
+    return nil
+}
+
+private func axExtractBounds(_ posRaw: Any?, _ sizeRaw: Any?) -> CGRect? {
+    guard let pVal = posRaw, let sVal = sizeRaw else { return nil }
+    let pRef = pVal as CFTypeRef
+    let sRef = sVal as CFTypeRef
+    guard CFGetTypeID(pRef) == AXValueGetTypeID(), CFGetTypeID(sRef) == AXValueGetTypeID() else {
+        return nil
+    }
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    guard AXValueGetValue(pRef as! AXValue, .cgPoint, &pt),
+          AXValueGetValue(sRef as! AXValue, .cgSize, &sz),
+          pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite,
+          sz.width > 0, sz.height > 0 else {
+        return nil
+    }
+    return CGRect(origin: pt, size: sz)
+}
+
+private func axExtractChildren(_ raw: Any?) -> [AXUIElement]? {
+    guard let v = raw else { return nil }
+    if CFGetTypeID(v as CFTypeRef) == CFNullGetTypeID() || CFGetTypeID(v as CFTypeRef) == AXValueGetTypeID() {
+        return nil
+    }
+    return v as? [AXUIElement]
+}
+
+private func isSensitiveAxNode(rawRole: String, rawSubrole: String?, identifier: String?, title: String?) -> Bool {
     let r = rawRole.lowercased()
     if r == "axsecuretextfield" || r.contains("password") || r.contains("secure") { return true }
+    if let sr = rawSubrole?.lowercased(), sr == "axsecuretextfield" || sr.contains("password") || sr.contains("secure") { return true }
     if let idf = identifier?.lowercased(), idf.contains("password") || idf.contains("passcode") || idf.contains("secret") { return true }
     if let t = title?.lowercased(), (t == "password" || t.contains("password:") || t.contains("passcode")) { return true }
     return false
 }
 
-private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeEntry] {
+private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500, includeActions: Bool = true) -> [AxNodeEntry] {
     var entries: [AxNodeEntry] = []
     var queue: [(AXUIElement, Int, String?, Bool)] = [(root, 0, nil, false)]
     var head = 0
     var visited = 0
     var elemIdx = 0
+    var batchSupported = true
+    var consecutiveBatchFailures = 0
 
     while head < queue.count && visited < maxNodes {
         let (node, depth, parentTitle, ancestorSensitive) = queue[head]
         head += 1
         visited += 1
 
-        let rawRole = axString(node, kAXRoleAttribute) ?? "AXUnknown"
+        let wantChildren = depth < 14
+        let attrs = wantChildren ? axMetaWithChildrenAttributes : axMetaLeafAttributes
+        let expectedCount = wantChildren ? 11 : 10
+        var batchRef: CFArray?
+        var rawRole: String
+        var rawSubrole: String?
+        var title: String?
+        var desc: String?
+        var help: String?
+        var identifier: String?
+        var enabled: Bool?
+        var focused: Bool?
+        var bounds: CGRect?
+        var children: [AXUIElement]? = nil
+
+        if batchSupported,
+           AXUIElementCopyMultipleAttributeValues(node, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &batchRef) == .success,
+           let values = batchRef as? [Any], values.count == expectedCount {
+            consecutiveBatchFailures = 0
+            rawRole = axExtractString(values[0]) ?? "AXUnknown"
+            rawSubrole = axExtractString(values[1])
+            title = axExtractString(values[2])
+            desc = axExtractString(values[3])
+            help = axExtractString(values[4])
+            identifier = axExtractString(values[5])
+            enabled = axExtractBool(values[6])
+            focused = axExtractBool(values[7])
+            bounds = axExtractBounds(values[8], values[9])
+            if wantChildren {
+                children = axExtractChildren(values[10])
+            }
+        } else {
+            if batchSupported {
+                consecutiveBatchFailures += 1
+                if consecutiveBatchFailures >= 3 {
+                    batchSupported = false
+                }
+            }
+            // Safe scalar fallback for apps that do not support batched attribute reads.
+            rawRole = axString(node, kAXRoleAttribute) ?? "AXUnknown"
+            rawSubrole = axString(node, kAXSubroleAttribute)
+            title = axString(node, kAXTitleAttribute)
+            desc = axString(node, kAXDescriptionAttribute)
+            help = axString(node, kAXHelpAttribute)
+            identifier = axString(node, kAXIdentifierAttribute)
+            enabled = axBool(node, kAXEnabledAttribute)
+            focused = axBool(node, kAXFocusedAttribute)
+            bounds = axBounds(node)
+            if wantChildren {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let list = childrenRef as? [AXUIElement] {
+                    children = list
+                }
+            }
+        }
+
         let role = shortRoleMap[rawRole] ?? rawRole.replacingOccurrences(of: "AX", with: "").lowercased()
-        let title = axString(node, kAXTitleAttribute)
-        let desc = axString(node, kAXDescriptionAttribute)
-        let help = axString(node, kAXHelpAttribute)
-        let identifier = axString(node, kAXIdentifierAttribute)
-        let sensitive = ancestorSensitive || isSensitiveAxNode(rawRole: rawRole, identifier: identifier, title: title ?? desc)
+        // Never request AXValue before sensitivity (including AXSecureTextField subrole) is classified.
+        let sensitive = ancestorSensitive || isSensitiveAxNode(rawRole: rawRole, rawSubrole: rawSubrole, identifier: identifier, title: title ?? desc)
         let value = sensitive ? nil : axString(node, kAXValueAttribute)
         let label = sensitive ? nil : (title ?? desc ?? help)
-        let enabled = axBool(node, kAXEnabledAttribute)
-        let focused = axBool(node, kAXFocusedAttribute)
-        let bounds = axBounds(node)
 
-        var actionsRef: CFArray?
+        let knownActionableRole = actionableRoles.contains(role)
         var actions: [String] = []
-        if AXUIElementCopyActionNames(node, &actionsRef) == .success, let list = actionsRef as? [String] {
-            actions = list
+        // On observation-only paths (readUi/SoM), skip AXUIElementCopyActionNames when actionability is already determined.
+        if includeActions || (enabled != false && !sensitive && !knownActionableRole) {
+            var actionsRef: CFArray?
+            if AXUIElementCopyActionNames(node, &actionsRef) == .success, let list = actionsRef as? [String] {
+                actions = list
+            }
         }
         let hasPressAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick") || actions.contains("AXShowMenu")
-        let actionable = (enabled != false) && !sensitive && (actionableRoles.contains(role) || hasPressAction)
+        let actionable = (enabled != false) && !sensitive && (knownActionableRole || hasPressAction)
 
         if label != nil || value != nil || identifier != nil || actionable || sensitive {
             entries.append(AxNodeEntry(
@@ -1766,7 +1936,7 @@ private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeE
             elemIdx += 1
         }
 
-        if depth < 14 {
+        if wantChildren {
             var nextParent = parentTitle
             if !sensitive {
                 if let t = title ?? desc, !t.isEmpty, t.count <= 48,
@@ -1782,9 +1952,7 @@ private func collectAxNodes(root: AXUIElement, maxNodes: Int = 1500) -> [AxNodeE
                     nextParent = "Popover"
                 }
             }
-            var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement] {
+            if let children = children {
                 for child in children {
                     if queue.count >= maxNodes * 2 { break }
                     queue.append((child, depth + 1, nextParent, sensitive))
@@ -1928,7 +2096,7 @@ private func handleReadUi(_ params: [String: Any]) throws -> [String: Any] {
         throw HelperError(message: "Application not found for readUi", code: "APP_NOT_FOUND")
     }
     let (_, root, resolvedWid, winTitle) = try resolveTargetWindow(app: app, windowId: winIdFilter)
-    let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+    let entries = collectAxNodes(root: root, maxNodes: maxNodes, includeActions: false)
     let elements = entries.map { axEntryDict($0) }
 
     var out: [String: Any] = [
@@ -1957,7 +2125,7 @@ private func handleAxPress(_ params: [String: Any]) throws -> [String: Any] {
         throw HelperError(message: "Application not found for axPress", code: "APP_NOT_FOUND")
     }
     let (_, root, _, _) = try resolveTargetWindow(app: app, windowId: winIdFilter)
-    let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+    let entries = collectAxNodes(root: root, maxNodes: maxNodes, includeActions: true)
     let matched = try matchAxTarget(entries, spec, appName: app.localizedName ?? appFilter ?? "app")
     let method = try performAxPress(matched, ownerPid: app.processIdentifier, fallbackToClick: fallbackToClick)
     return [
@@ -1983,7 +2151,7 @@ private func handleAxPressBatch(_ params: [String: Any]) throws -> [String: Any]
         throw HelperError(message: "Application not found for axPressBatch", code: "APP_NOT_FOUND")
     }
     let (_, root, _, _) = try resolveTargetWindow(app: app, windowId: winIdFilter)
-    let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+    let entries = collectAxNodes(root: root, maxNodes: maxNodes, includeActions: true)
     let appLabel = app.localizedName ?? appFilter ?? "app"
 
     // Pre-resolve EVERY target BEFORE dispatching a single press (strict pre-dispatch invariant).
@@ -2041,7 +2209,7 @@ private func handleAxSetValue(_ params: [String: Any]) throws -> [String: Any] {
 
     if let rawTarget = params["target"] {
         let spec = try parseAxTarget(rawTarget)
-        let entries = collectAxNodes(root: root, maxNodes: maxNodes)
+        let entries = collectAxNodes(root: root, maxNodes: maxNodes, includeActions: true)
         let hit = try matchAxTarget(entries, spec, appName: app.localizedName ?? appFilter ?? "app")
         targetEl = hit.element
         targetRole = hit.role
@@ -2560,6 +2728,7 @@ private func dispatchOp(_ op: String, _ params: [String: Any]) async throws -> A
     case "ping": return handlePing()
     case "listApps": return handleListApps()
     case "listWindows": return try handleListWindows(params)
+    case "windowOwner": return try handleWindowOwner(params)
     case "listScreens": return handleListScreens()
     case "secureInput": return handleSecureInput()
     case "click": return try handleClick(params)

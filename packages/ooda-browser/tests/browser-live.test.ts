@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { chromium } from "playwright-core";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { BrowserExecSessionStore, createBrowserExecTool, resolveBrowserExecConfig } from "../src/exec.ts";
-import { createBrowserLiveTool, resolveBrowserLiveConfig, resolveBrowserLiveEndpoint } from "../src/live.ts";
+import { createBrowserLiveTool, createSseEventParser, resolveBrowserLiveConfig, resolveBrowserLiveEndpoint } from "../src/live.ts";
 import { BrowserManager } from "../src/manager.ts";
 
 function makeCtx(workspace: string, sessionId = "s-live"): ToolCallContext {
@@ -348,4 +348,77 @@ test("browser_exec and browser_live Mini Code-Mode Harness run multi-step JS wor
   assert.equal(verifyPayload.ok, true);
   assert.equal(verifyPayload.actions, 3);
   assert.equal(verifyPayload.verifiedResult, "75");
+});
+
+test("createSseEventParser handles every byte-boundary split including split CRLF delimiters, multiline data, bare CR, and UTF-8", () => {
+  const wire = [
+    'event: response.output_text.delta\r\ndata: {"a":1}\r\n\r\n',
+    'data: {"b":"line1"\r\ndata: ,"c":"x\ry"}\r\n\r\n',
+    'data: {"emoji":"🚀"}\n\n',
+    'data: [DONE]\r\n\r\n',
+    'data: {"tail":true}',
+  ].join("");
+  const expected = [
+    '{"a":1}',
+    '{"b":"line1"\n,"c":"x\ry"}',
+    '{"emoji":"🚀"}',
+    "[DONE]",
+    '{"tail":true}',
+  ];
+
+  // Exhaustive single-cut split at EVERY byte offset (including right between `\r\n\r` and `\n`, and inside UTF-8 bytes).
+  const bytes = Buffer.from(wire, "utf8");
+  for (let cut = 1; cut < bytes.length; cut++) {
+    const events: string[] = [];
+    const parser = createSseEventParser((d) => events.push(d));
+    const decoder = new TextDecoder();
+    parser.push(decoder.decode(bytes.subarray(0, cut), { stream: true }));
+    parser.push(decoder.decode(bytes.subarray(cut), { stream: true }));
+    const tail = decoder.decode();
+    if (tail) parser.push(tail);
+    parser.finish();
+    assert.deepEqual(events, expected, `mismatch when split at byte offset ${cut}`);
+  }
+
+  // 1-byte fragmentation across the entire stream.
+  const byteEvents: string[] = [];
+  const byteParser = createSseEventParser((d) => byteEvents.push(d));
+  const byteDecoder = new TextDecoder();
+  for (let i = 0; i < bytes.length; i++) {
+    byteParser.push(byteDecoder.decode(bytes.subarray(i, i + 1), { stream: true }));
+  }
+  const finalTail = byteDecoder.decode();
+  if (finalTail) byteParser.push(finalTail);
+  byteParser.finish();
+  assert.deepEqual(byteEvents, expected);
+});
+
+test("BrowserManager prepares SQLite statements once per connection and preserves durable ended-owner fencing", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-browser-stmts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "browser.db");
+  const manager = new BrowserManager({ mode: "attach", profiles: { main: { cdpPort: 19999 } } }, dbPath);
+  t.after(() => manager.dispose());
+
+  // Trigger DB init + 4 cached prepares, then spy on stateDb.prepare to verify 0 subsequent prepares.
+  await manager.endSession("sess-ended-1");
+  const rawDb = (manager as unknown as { stateDb: { prepare: (...args: unknown[]) => unknown } }).stateDb;
+  let extraPrepares = 0;
+  const origPrepare = rawDb.prepare.bind(rawDb);
+  rawDb.prepare = (...args: unknown[]) => {
+    extraPrepares++;
+    return origPrepare(...args);
+  };
+  for (let i = 0; i < 20; i++) {
+    await manager.endSession(`sess-ended-${i + 2}`);
+  }
+  assert.equal(extraPrepares, 0, "subsequent endSession calls must reuse cached prepared statements");
+
+  // Second manager opening the same DB observes durable tombstones immediately.
+  const manager2 = new BrowserManager({ mode: "attach", profiles: { main: { cdpPort: 19999 } } }, dbPath);
+  t.after(() => manager2.dispose());
+  await assert.rejects(
+    manager2.open("sess-ended-1", "about:blank"),
+    /Browser session already ended: sess-ended-1/,
+  );
 });

@@ -187,6 +187,79 @@ const BROWSER_LIVE_TOOLS = [
   },
 ] as const;
 
+/**
+ * Streaming O(N) SSE event parser with persistent partial-line state and split-CRLF handling.
+ * Avoids quadratic buffer rescans on fragmented streams and handles `\r\n` delimiters split across chunks.
+ */
+export function createSseEventParser(onEvent: (data: string) => void): {
+  push(chunk: string): void;
+  finish(): void;
+} {
+  let lineParts: string[] = [];
+  let dataLines: string[] = [];
+  let pendingCr = false;
+
+  const flushLine = () => {
+    const line = lineParts.length === 0 ? "" : lineParts.length === 1 ? lineParts[0]! : lineParts.join("");
+    lineParts = [];
+    if (line.length === 0) {
+      if (dataLines.length > 0) {
+        const payload = dataLines.join("\n");
+        dataLines = [];
+        onEvent(payload);
+      }
+      return;
+    }
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trim());
+    }
+  };
+
+  return {
+    push(chunk: string) {
+      if (!chunk) return;
+      let start = 0;
+      if (pendingCr) {
+        pendingCr = false;
+        if (chunk.charCodeAt(0) === 10) {
+          flushLine();
+          start = 1;
+        } else {
+          lineParts.push("\r");
+        }
+      }
+      while (start < chunk.length) {
+        const nl = chunk.indexOf("\n", start);
+        if (nl === -1) {
+          if (chunk.charCodeAt(chunk.length - 1) === 13) {
+            if (chunk.length - 1 > start) lineParts.push(chunk.slice(start, chunk.length - 1));
+            pendingCr = true;
+          } else {
+            lineParts.push(start === 0 ? chunk : chunk.slice(start));
+          }
+          return;
+        }
+        const end = nl > start && chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+        if (end > start) lineParts.push(chunk.slice(start, end));
+        flushLine();
+        start = nl + 1;
+      }
+    },
+    finish() {
+      if (pendingCr) {
+        lineParts.push("\r");
+        pendingCr = false;
+      }
+      if (lineParts.length > 0) flushLine();
+      if (dataLines.length > 0) {
+        const payload = dataLines.join("\n");
+        dataLines = [];
+        onEvent(payload);
+      }
+    },
+  };
+}
+
 interface ResponsesFunctionCall {
   id?: string;
   callId: string;
@@ -229,7 +302,6 @@ async function streamResponsesTurn(
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
-  let buf = "";
   let text = "";
   const calls: ResponsesFunctionCall[] = [];
   const historyItems: Array<Record<string, unknown>> = [];
@@ -293,24 +365,17 @@ async function streamResponsesTurn(
     }
   };
 
+  const sse = createSseEventParser(handleEvent);
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true }).replace(/\r\n/gu, "\n");
-      let idx = buf.indexOf("\n\n");
-      while (idx !== -1) {
-        const chunk = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const dataLines = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
-        if (dataLines.length > 0) handleEvent(dataLines.join("\n"));
-        idx = buf.indexOf("\n\n");
-      }
+      const decoded = decoder.decode(value, { stream: true });
+      if (decoded) sse.push(decoded);
     }
-    if (buf.trim()) {
-      const dataLines = buf.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
-      if (dataLines.length > 0) handleEvent(dataLines.join("\n"));
-    }
+    const tail = decoder.decode();
+    if (tail) sse.push(tail);
+    sse.finish();
   } catch (err) {
     streamFailed = true;
     fetchAc.abort();

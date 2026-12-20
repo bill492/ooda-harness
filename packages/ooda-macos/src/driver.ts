@@ -200,6 +200,13 @@ export interface AxScopeOptions {
   windowId?: number;
 }
 
+export interface WindowOwnerInfo {
+  windowId: number;
+  pid: number;
+  app: string;
+  bundleId?: string;
+}
+
 export interface MacDriver {
   captureFrame(opts: CaptureOptions, signal?: AbortSignal): Promise<CapturedScreen>;
   clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown>;
@@ -236,6 +243,8 @@ export interface MacDriver {
   /** Optional authoritative app inventory including `process_start_identity` for PID-reuse-safe `appQuit`. */
   listAppsWithIdentity?(signal?: AbortSignal): Promise<unknown>;
   listWindows(target: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown>;
+  /** Optional O(1) window-owner lookup via CGWindowListCopyWindowInfo(.optionIncludingWindow). Returns null if window not found, undefined if unsupported/unavailable. */
+  getWindowOwner?(windowId: number, signal?: AbortSignal): Promise<WindowOwnerInfo | null | undefined>;
   listDialog(signal?: AbortSignal): Promise<unknown>;
   listScreens?(signal?: AbortSignal): Promise<DisplayInfo[]>;
   probeSecureInput?(signal?: AbortSignal): Promise<SecureInputInfo>;
@@ -1654,6 +1663,32 @@ export class PeekabooDriver implements MacDriver {
       }
     }
     return this.run(["window", "list", ...flags], signal);
+  }
+
+  async getWindowOwner(windowId: number, signal?: AbortSignal): Promise<WindowOwnerInfo | null | undefined> {
+    if (!Number.isSafeInteger(windowId) || windowId <= 0 || windowId > 0xffff_ffff) return null;
+    const native = await this.nativeFor(undefined, signal).catch(() => undefined);
+    if (!native) return undefined;
+    try {
+      const raw = asRecord(await native.call("windowOwner", { windowId }, signal));
+      if (!raw) return undefined;
+      if (raw.found === false) return null;
+      if (raw.found !== true) return undefined;
+      const wid = num(raw.window_id);
+      const pid = num(raw.pid);
+      const app = str(raw.app_name);
+      if (wid !== windowId || pid === undefined || !app) return undefined;
+      const bundleId = str(raw.bundle_id);
+      return {
+        windowId: wid,
+        pid,
+        app,
+        ...(bundleId ? { bundleId } : {}),
+      };
+    } catch (err) {
+      if (isAbortLike(err, signal)) throw err;
+      return undefined;
+    }
   }
 
   listDialog(signal?: AbortSignal): Promise<unknown> {

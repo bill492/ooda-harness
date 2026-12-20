@@ -15,15 +15,25 @@ export interface MacosToolDeps {
 }
 
 export function checkAppPolicy(config: MacosConfig, app?: string): void {
-  if (!app) return;
-  const trimmed = app.trim();
-  if (!trimmed) return;
-  const candidates = new Set<string>([trimmed.toLowerCase()]);
-  if (trimmed.includes("/") || trimmed.toLowerCase().endsWith(".app")) {
-    const base = trimmed.split("/").filter(Boolean).at(-1) ?? trimmed;
-    const stripped = base.toLowerCase().endsWith(".app") ? base.slice(0, -4) : base;
-    if (stripped) candidates.add(stripped.toLowerCase());
+  if (!app || !app.trim()) return;
+  checkResolvedAppPolicy(config, app);
+}
+
+/** Policy check when both canonical app name and optional bundle ID are known: denies if either is denied; allows if either matches allowedApps. */
+export function checkResolvedAppPolicy(config: MacosConfig, app: string, bundleId?: string): void {
+  const names = bundleId ? [app, bundleId] : [app];
+  const candidates = new Set<string>();
+  for (const name of names) {
+    const trimmed = name.trim();
+    if (!trimmed) continue;
+    candidates.add(trimmed.toLowerCase());
+    if (trimmed.includes("/") || trimmed.toLowerCase().endsWith(".app")) {
+      const base = trimmed.split("/").filter(Boolean).at(-1) ?? trimmed;
+      const stripped = base.toLowerCase().endsWith(".app") ? base.slice(0, -4) : base;
+      if (stripped) candidates.add(stripped.toLowerCase());
+    }
   }
+  if (!candidates.size) return;
   for (const cand of candidates) {
     if (config.deniedApps.some((d) => d.toLowerCase() === cand)) {
       throw new PeekabooError(`Application "${app}" is blocked by deniedApps policy`, {

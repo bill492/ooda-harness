@@ -6,7 +6,7 @@ import { access, mkdir, mkdtemp, open, rm, rmdir, writeFile } from "node:fs/prom
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type ConnectOverCDPTransport, type Dialog, type Download, type Page, type Request } from "playwright-core";
@@ -517,6 +517,12 @@ export class BrowserManager {
   private readonly cfg: BrowserConfig;
   private readonly dbPath: string;
   private stateDb?: DatabaseSync;
+  private stateStmts?: {
+    persistState: StatementSync;
+    recordedTabs: StatementSync;
+    terminalOwner: StatementSync;
+    persistEnd: StatementSync;
+  };
   private readonly configured: Map<string, BrowserProfile>;
   private readonly profilesQueue = new Queue();
   private readonly tabsQueue = new Queue();
@@ -555,8 +561,8 @@ export class BrowserManager {
     }
   }
 
-  private get db(): DatabaseSync {
-    if (!this.stateDb) {
+  private statements(): NonNullable<BrowserManager["stateStmts"]> {
+    if (!this.stateDb || !this.stateStmts) {
       const db = new DatabaseSync(this.dbPath);
       try {
         db.exec(`
@@ -572,13 +578,25 @@ export class BrowserManager {
           );
           CREATE TABLE IF NOT EXISTS browser_ended_owner (owner TEXT PRIMARY KEY NOT NULL);
         `);
+        const stmts = {
+          persistState: db.prepare(`
+            INSERT INTO browser_state (profile, pid, cdp_url, user_data_dir, owned_tabs_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(profile) DO UPDATE SET pid = excluded.pid, cdp_url = excluded.cdp_url,
+              user_data_dir = excluded.user_data_dir, owned_tabs_json = excluded.owned_tabs_json, updated_at = excluded.updated_at
+          `),
+          recordedTabs: db.prepare("SELECT cdp_url, user_data_dir, owned_tabs_json FROM browser_state WHERE profile = ?"),
+          terminalOwner: db.prepare("SELECT 1 FROM browser_ended_owner WHERE owner = ?"),
+          persistEnd: db.prepare("INSERT OR IGNORE INTO browser_ended_owner (owner) VALUES (?)"),
+        };
+        this.stateDb = db;
+        this.stateStmts = stmts;
       } catch (error) {
         db.close();
         throw error;
       }
-      this.stateDb = db;
     }
-    return this.stateDb;
+    return this.stateStmts;
   }
 
   private profile(name = this.cfg.defaultProfile): BrowserProfile {
@@ -619,17 +637,12 @@ export class BrowserManager {
   }
 
   private persist(profile: BrowserProfile, tabs: TabRecord[]): void {
-    this.db.prepare(`
-      INSERT INTO browser_state (profile, pid, cdp_url, user_data_dir, owned_tabs_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(profile) DO UPDATE SET pid = excluded.pid, cdp_url = excluded.cdp_url,
-        user_data_dir = excluded.user_data_dir, owned_tabs_json = excluded.owned_tabs_json, updated_at = excluded.updated_at
-    `).run(profile.name, this.slot(profile).child?.child.pid ?? null, profile.cdpUrl,
+    this.statements().persistState.run(profile.name, this.slot(profile).child?.child.pid ?? null, profile.cdpUrl,
       profile.userDataDir, JSON.stringify(tabs), Date.now());
   }
 
   private recordedTabs(profile: BrowserProfile): TabRecord[] {
-    const row = this.db.prepare("SELECT cdp_url, user_data_dir, owned_tabs_json FROM browser_state WHERE profile = ?").get(profile.name);
+    const row = this.statements().recordedTabs.get(profile.name);
     if (row?.cdp_url !== profile.cdpUrl || row.user_data_dir !== profile.userDataDir || typeof row.owned_tabs_json !== "string") return [];
     const records: unknown = JSON.parse(row.owned_tabs_json);
     // The pilot stored unscoped IDs. Never assign an unknown owner's tab to a session.
@@ -824,7 +837,7 @@ export class BrowserManager {
   }
 
   private terminalOwner(id: string): boolean {
-    return this.pendingEnds.has(id) || !!this.db.prepare("SELECT 1 FROM browser_ended_owner WHERE owner = ?").get(id);
+    return this.pendingEnds.has(id) || !!this.statements().terminalOwner.get(id);
   }
 
   private requireOpenOwner(id: string): void {
@@ -1396,7 +1409,7 @@ export class BrowserManager {
   }
 
   private persistEnd(owner: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO browser_ended_owner (owner) VALUES (?)").run(owner);
+    this.statements().persistEnd.run(owner);
   }
 
   snapshot(owner: string, id: string | undefined, name: string | undefined,
@@ -1438,6 +1451,7 @@ export class BrowserManager {
       try { this.persistEnd(owner); }
       catch (error) { console.error("[browser] could not persist ended session:", error); }
     }
+    this.stateStmts = undefined;
     this.stateDb?.close();
     this.stateDb = undefined;
     for (const outcome of outcomes) {

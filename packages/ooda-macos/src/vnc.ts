@@ -634,8 +634,9 @@ function pointerEventMsg(mask: number, x: number, y: number): Buffer {
 }
 
 /** Ordered byte reader over a socket stream. One outstanding read at a time (operations are serialized). */
-class ByteReader {
-  private chunks: Buffer[] = [];
+export class ByteReader {
+  private chunks: Array<Buffer | undefined> = [];
+  private head = 0;
   private buffered = 0;
   private waiter?: { n: number; resolve: (buf: Buffer) => void; reject: (err: unknown) => void };
   private onReadable?: () => void;
@@ -689,24 +690,44 @@ class ByteReader {
   async u32(): Promise<number> { return (await this.read(4)).readUInt32BE(0); }
   async s32(): Promise<number> { return (await this.read(4)).readInt32BE(0); }
 
+  private compact(): void {
+    if (this.head >= this.chunks.length) {
+      this.chunks.length = 0;
+      this.head = 0;
+    } else if (this.head >= 64 && this.head * 2 >= this.chunks.length) {
+      this.chunks.splice(0, this.head);
+      this.head = 0;
+    }
+  }
+
   private take(n: number): Buffer {
-    const head = this.chunks[0];
-    if (head.length >= n) {
-      if (head.length === n) this.chunks.shift();
-      else this.chunks[0] = head.subarray(n);
+    const first = this.chunks[this.head]!;
+    if (first.length >= n) {
+      if (first.length === n) {
+        this.chunks[this.head] = undefined;
+        this.head += 1;
+        this.compact();
+      } else {
+        this.chunks[this.head] = first.subarray(n);
+      }
       this.buffered -= n;
-      return head.subarray(0, n);
+      return first.subarray(0, n);
     }
     const out = Buffer.allocUnsafe(n);
     let off = 0;
     while (off < n) {
-      const chunk = this.chunks[0];
+      const chunk = this.chunks[this.head]!;
       const len = Math.min(chunk.length, n - off);
       chunk.copy(out, off, 0, len);
       off += len;
-      if (len === chunk.length) this.chunks.shift();
-      else this.chunks[0] = chunk.subarray(len);
+      if (len === chunk.length) {
+        this.chunks[this.head] = undefined;
+        this.head += 1;
+      } else {
+        this.chunks[this.head] = chunk.subarray(len);
+      }
     }
+    this.compact();
     this.buffered -= n;
     return out;
   }
@@ -802,6 +823,10 @@ class RfbConnection {
   /** Mark a (validated, in-bounds) rectangle as freshly painted. */
   cover(x: number, y: number, w: number, h: number): void {
     if (this.uncovered === 0) return;
+    if (x === 0 && y === 0 && w === this.width && h === this.height) {
+      this.uncovered = 0;
+      return;
+    }
     const cov = this.coverage;
     let fresh = 0;
     for (let row = y; row < y + h; row += 1) {

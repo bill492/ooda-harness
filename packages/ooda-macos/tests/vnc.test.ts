@@ -11,6 +11,7 @@ import zlib from "node:zlib";
 import { resolveMacosConfig, resolveVncConfig, type MacosVncConfig } from "../src/config.ts";
 import { PeekabooDriver, PeekabooError, unionDisplayBounds } from "../src/driver.ts";
 import {
+  ByteReader,
   KEYSYM,
   MAX_CUT_TEXT_BYTES,
   MAX_FB_DIMENSION,
@@ -1148,5 +1149,63 @@ describe("Screen Sharing hardening: wire caps, dispose latch, unref, dispatch ac
     const started0 = performance.now();
     await client.drag(0, 0, 10, 10, { durationMs: 0 });
     assert.ok(performance.now() - started0 < 140, "explicit 0 keeps an instant drag");
+  });
+
+  it("ByteReader handles 1-byte/fragmented/coalesced reads, compacts consumed prefix, and delivers buffered bytes before failure", async () => {
+    const reader = new ByteReader();
+    const payload = Buffer.from(Array.from({ length: 512 }, (_, i) => i & 0xff));
+    // Push 200 tiny chunks to exercise head-index advancement and compaction past the 64-slot threshold.
+    for (let i = 0; i < 200; i++) reader.push(payload.subarray(i, i + 1));
+    reader.push(payload.subarray(200));
+
+    assert.equal((await reader.read(0)).length, 0);
+    const out: Buffer[] = [];
+    for (let i = 0; i < 150; i++) out.push(await reader.read(1));
+    out.push(await reader.read(73));
+    out.push(await reader.read(payload.length - 223));
+    assert.deepEqual(Buffer.concat(out), payload);
+
+    // Buffered-before-failure contract: bytes already pushed must still be readable before the error surfaces.
+    reader.push(Buffer.from([0xde, 0xad, 0xbe, 0xef]));
+    reader.fail(new Error("boom"));
+    assert.deepEqual(await reader.read(4), Buffer.from([0xde, 0xad, 0xbe, 0xef]));
+    await assert.rejects(reader.read(1), /boom/);
+  });
+
+  it("full-frame cover() shortcut preserves exact refresh completeness across full and partial updates", async (t) => {
+    let stage = 0;
+    const server = await startServer(t, {
+      securityTypes: [2],
+      expectPassword: "pw",
+      width: 64,
+      height: 48,
+      onUpdateRequest(s, _n, socket) {
+        const req = s.requests.at(-1)!;
+        stage += 1;
+        // Stage 1: partial rect followed by full-frame rect in the same update (full-after-partial).
+        if (stage === 1) {
+          const partial = Buffer.alloc(10 * 10 * 4, 0x11);
+          const full = Buffer.alloc(64 * 48 * 4, 0x22);
+          socket.write(fbUpdate([
+            Buffer.concat([rectHeader(0, 0, 10, 10, 0), partial]),
+            Buffer.concat([rectHeader(0, 0, 64, 48, 0), full]),
+          ]));
+          return;
+        }
+        // Stage 2: cover only top half on first request, then remaining exact missing bounds on follow-up request.
+        const h = req.y === 0 && req.h === 48 ? 24 : req.h;
+        const pixels = Buffer.alloc(req.w * h * 4, 0x33);
+        socket.write(fbUpdate([Buffer.concat([rectHeader(req.x, req.y, req.w, h, 0), pixels])]));
+      },
+    });
+    const client = makeClient(t, vncConfig(server.port, { password: "pw" }));
+    const s1 = await client.captureScreen();
+    assert.equal(s1.frame.imageWidth, 64);
+    assert.equal(s1.frame.imageHeight, 48);
+    assert.equal(stage, 1, "full-after-partial completes in 1 update");
+    const s2 = await client.captureScreen();
+    assert.equal(s2.frame.imageWidth, 64);
+    assert.equal(s2.frame.imageHeight, 48);
+    assert.equal(stage, 3, "partial refresh after full frame still re-requests exact missing lower half");
   });
 });

@@ -10,6 +10,7 @@ import { PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOpti
 import {
   captureAndRecord,
   checkAppPolicy,
+  checkResolvedAppPolicy,
   diffUiReadout,
   explicitVia,
   filterUiReadout,
@@ -490,25 +491,52 @@ export async function executeMacosScript(
             if (opts.pid === undefined && opts.windowId === undefined) return;
             if (!hasPolicy && !opts.app) return;
 
+            let windowAuthoritativelyMissing = false;
+            if (opts.windowId !== undefined && deps.driver.getWindowOwner) {
+              const directOwner = await deps.driver.getWindowOwner(opts.windowId, execSignal);
+              if (directOwner !== undefined) {
+                if (directOwner === null) {
+                  if (hasPolicy) {
+                    throw new PeekabooError(
+                      `Cannot verify owning application for windowId ${opts.windowId} under allowedApps/deniedApps policy.`,
+                      { code: "POLICY_UNVERIFIABLE", retrySafe: false, mutationDispatched: false },
+                    );
+                  }
+                  if (opts.pid === undefined) return;
+                  windowAuthoritativelyMissing = true;
+                } else {
+                  checkResolvedAppPolicy(deps.config, directOwner.app, directOwner.bundleId);
+                  if (opts.app && directOwner.app.toLowerCase() !== opts.app.trim().toLowerCase() && directOwner.bundleId?.toLowerCase() !== opts.app.trim().toLowerCase()) {
+                    throw new Error(`windowId ${opts.windowId} belongs to "${directOwner.app}", not "${opts.app}"`);
+                  }
+                  if (opts.pid !== undefined && directOwner.pid !== opts.pid) {
+                    throw new Error(`windowId ${opts.windowId} belongs to PID ${directOwner.pid} ("${directOwner.app}"), not PID ${opts.pid}`);
+                  }
+                  return;
+                }
+              }
+            }
+
             const rawApps = await deps.driver.listApps(execSignal);
             const { apps, pidMap } = parseRunningApps(rawApps, deps.config.protectedAuthApps);
             if (opts.pid !== undefined) {
               const proc = pidMap.get(opts.pid);
               if (!proc) throw new Error(`No running application found with pid ${opts.pid}`);
-              checkAppPolicy(deps.config, proc.name);
-              if (opts.app && proc.name.toLowerCase() !== opts.app.trim().toLowerCase()) {
+              const group = apps.find((a) => a.pid === opts.pid || a.processes?.some((p) => p.pid === opts.pid) || a.name.toLowerCase() === proc.name.toLowerCase());
+              checkResolvedAppPolicy(deps.config, proc.name, group?.bundleId);
+              if (opts.app && proc.name.toLowerCase() !== opts.app.trim().toLowerCase() && group?.bundleId?.toLowerCase() !== opts.app.trim().toLowerCase()) {
                 throw new Error(`PID ${opts.pid} belongs to "${proc.name}", not "${opts.app}"`);
               }
             }
-            if (opts.windowId !== undefined) {
+            if (opts.windowId !== undefined && !windowAuthoritativelyMissing) {
               const results = await Promise.all(
                 apps.map(async (app) => {
                   const rawWin = await deps.driver.listWindows({ app: app.name }, execSignal).catch(() => undefined);
                   const list = Array.isArray(isRecord(rawWin) ? rawWin.windows : undefined) ? (rawWin as { windows: unknown[] }).windows : [];
-                  return list.some((w) => isRecord(w) && num(w.window_id ?? w.windowId) === opts.windowId) ? app.name : undefined;
+                  return list.some((w) => isRecord(w) && num(w.window_id ?? w.windowId) === opts.windowId) ? app : undefined;
                 }),
               );
-              const owner = results.find((name): name is string => name !== undefined);
+              const owner = results.find((app): app is NonNullable<typeof app> => app !== undefined);
               if (!owner) {
                 if (hasPolicy) {
                   throw new PeekabooError(
@@ -518,9 +546,9 @@ export async function executeMacosScript(
                 }
                 return;
               }
-              checkAppPolicy(deps.config, owner);
-              if (opts.app && owner.toLowerCase() !== opts.app.trim().toLowerCase()) {
-                throw new Error(`windowId ${opts.windowId} belongs to "${owner}", not "${opts.app}"`);
+              checkResolvedAppPolicy(deps.config, owner.name, owner.bundleId);
+              if (opts.app && owner.name.toLowerCase() !== opts.app.trim().toLowerCase() && owner.bundleId?.toLowerCase() !== opts.app.trim().toLowerCase()) {
+                throw new Error(`windowId ${opts.windowId} belongs to "${owner.name}", not "${opts.app}"`);
               }
             }
           };
@@ -540,15 +568,14 @@ export async function executeMacosScript(
                 const { apps } = parseRunningApps(rawApps, deps.config.protectedAuthApps);
                 const matched = apps.find((a) => a.name.toLowerCase() === lower || a.bundleId?.toLowerCase() === lower);
                 if (matched) {
-                  checkAppPolicy(deps.config, matched.name);
-                  if (matched.bundleId) checkAppPolicy(deps.config, matched.bundleId);
+                  checkResolvedAppPolicy(deps.config, matched.name, matched.bundleId);
                 }
               }
             }
             if (!opts.app && opts.pid === undefined && opts.windowId === undefined) {
               const active = front === undefined ? await probeFront(execSignal) : front;
-              if (active?.app) checkAppPolicy(deps.config, active.app);
-              if (active?.bundleId) checkAppPolicy(deps.config, active.bundleId);
+              if (active?.app) checkResolvedAppPolicy(deps.config, active.app, active.bundleId);
+              else if (active?.bundleId) checkAppPolicy(deps.config, active.bundleId);
             }
           };
 

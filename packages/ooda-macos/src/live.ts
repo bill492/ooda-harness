@@ -9,6 +9,7 @@ import { executeMacosScript, MacosExecRuntime } from "./exec.ts";
 import { AdaptiveFramePump, type AdaptivePumpStats, type LiveFrameEvent } from "./live-capture.ts";
 import {
   checkAppPolicy,
+  checkResolvedAppPolicy,
   diffUiReadout,
   explicitVia,
   filterUiReadout,
@@ -717,16 +718,34 @@ class LiveActionController {
     if (explicitApp) checkAppPolicy(this.config, explicitApp);
     const hasPolicy = this.config.deniedApps.length > 0 || this.config.allowedApps.length > 0;
     if (!hasPolicy && !explicitApp) return;
+    if (this.driver.getWindowOwner) {
+      const directOwner = await this.driver.getWindowOwner(windowId, this.signal);
+      if (directOwner !== undefined) {
+        if (directOwner === null) {
+          if (hasPolicy) {
+            throw new PeekabooError(`Cannot verify owning application for windowId ${windowId} under app policy.`, {
+              code: "POLICY_UNVERIFIABLE", retrySafe: false, mutationDispatched: false,
+            });
+          }
+          return;
+        }
+        checkResolvedAppPolicy(this.config, directOwner.app, directOwner.bundleId);
+        if (explicitApp && directOwner.app.toLowerCase() !== explicitApp.trim().toLowerCase() && directOwner.bundleId?.toLowerCase() !== explicitApp.trim().toLowerCase()) {
+          throw new Error(`window_id ${windowId} belongs to "${directOwner.app}", not "${explicitApp}"`);
+        }
+        return;
+      }
+    }
     const rawApps = await this.driver.listApps(this.signal);
     const { apps } = parseRunningApps(rawApps, this.config.protectedAuthApps);
     const matches = await Promise.all(
       apps.map(async (app) => {
         const rawWin = await this.driver.listWindows({ app: app.name }, this.signal).catch(() => undefined);
         const list = Array.isArray(isRecord(rawWin) ? rawWin.windows : undefined) ? (rawWin as { windows: unknown[] }).windows : [];
-        return list.some((w) => isRecord(w) && num(w.window_id ?? w.windowId) === windowId) ? app.name : undefined;
+        return list.some((w) => isRecord(w) && num(w.window_id ?? w.windowId) === windowId) ? app : undefined;
       }),
     );
-    const owner = matches.find((n): n is string => n !== undefined);
+    const owner = matches.find((app): app is NonNullable<typeof app> => app !== undefined);
     if (!owner) {
       if (hasPolicy) {
         throw new PeekabooError(`Cannot verify owning application for windowId ${windowId} under app policy.`, {
@@ -735,9 +754,9 @@ class LiveActionController {
       }
       return;
     }
-    checkAppPolicy(this.config, owner);
-    if (explicitApp && owner.toLowerCase() !== explicitApp.trim().toLowerCase()) {
-      throw new Error(`window_id ${windowId} belongs to "${owner}", not "${explicitApp}"`);
+    checkResolvedAppPolicy(this.config, owner.name, owner.bundleId);
+    if (explicitApp && owner.name.toLowerCase() !== explicitApp.trim().toLowerCase() && owner.bundleId?.toLowerCase() !== explicitApp.trim().toLowerCase()) {
+      throw new Error(`window_id ${windowId} belongs to "${owner.name}", not "${explicitApp}"`);
     }
   }
 
