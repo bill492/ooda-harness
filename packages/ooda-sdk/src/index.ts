@@ -127,15 +127,38 @@ export function createStreamIdleWatchdog(timeoutSec: number, onStall: (err: Stre
   const activeTools = new Set<string>();
   let stopped = false;
   let cancel: (() => void) | undefined;
+  let deadline = 0;
+  let scheduledAt = 0;
 
-  function arm(extraMs = 0): void {
-    pause();
-    if (stopped || activeTools.size || !(timeoutSec > 0)) return;
-    const duration = Math.min(Number.MAX_SAFE_INTEGER, timeoutSec * 1000 + Math.max(0, extraMs));
-    cancel = startTimer(duration, () => {
+  function schedule(target: number): void {
+    cancel?.();
+    cancel = undefined;
+    const remaining = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, target - performance.now()));
+    scheduledAt = target;
+    cancel = startTimer(remaining, () => {
+      cancel = undefined;
+      scheduledAt = 0;
+      if (stopped || activeTools.size || !(timeoutSec > 0)) return;
+      const left = deadline - performance.now();
+      if (left > 0) {
+        schedule(deadline);
+        return;
+      }
       stop();
       onStall(new StreamIdleError(timeoutSec));
     });
+  }
+
+  function arm(extraMs = 0): void {
+    if (stopped || activeTools.size || !(timeoutSec > 0)) {
+      pause();
+      return;
+    }
+    const duration = Math.min(Number.MAX_SAFE_INTEGER, timeoutSec * 1000 + Math.max(0, extraMs));
+    const target = performance.now() + duration;
+    deadline = target;
+    // Extending forward is O(1) (no timer churn per token); arm immediately when idle or shortening an earlier deadline.
+    if (!cancel || target < scheduledAt) schedule(target);
   }
 
   function stop(): void {
@@ -146,6 +169,8 @@ export function createStreamIdleWatchdog(timeoutSec: number, onStall: (err: Stre
   function pause(): void {
     cancel?.();
     cancel = undefined;
+    deadline = 0;
+    scheduledAt = 0;
   }
 
   return {

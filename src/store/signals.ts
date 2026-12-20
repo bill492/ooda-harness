@@ -234,6 +234,10 @@ export function cancelWatches(db: DatabaseSync, objectiveId: string, watchId?: s
     AND (? IS NULL OR watch_id = ?) RETURNING *`).all(objectiveId, watchId ?? null, watchId ?? null).map(mapWatch);
 }
 
+export function hasExpiredWatches(db: DatabaseSync, now: number): boolean {
+  return !!db.prepare("SELECT 1 FROM watches WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ? LIMIT 1").get(now);
+}
+
 export function expireWatches(db: DatabaseSync, now: number): number {
   return Number(db.prepare("UPDATE watches SET status = 'expired' WHERE status = 'active' AND expires_at <= ?").run(now).changes);
 }

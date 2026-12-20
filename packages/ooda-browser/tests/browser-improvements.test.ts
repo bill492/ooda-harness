@@ -10,6 +10,7 @@ import { chromium } from "playwright-core";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { BrowserManager, readTabConsole, type BrowserTab } from "../src/manager.ts";
+import { lineDiff } from "../src/snapshot.ts";
 import { createBrowserTool } from "../src/tool.ts";
 
 function makeCtx(workspace: string, sessionId = "s1"): ToolCallContext {
@@ -239,4 +240,29 @@ test("an explicitly configured openclaw profile is used as-is and listed once", 
   const explicit = await status("openclaw");
   assert.equal(explicit.profile, "openclaw");
   assert.equal(explicit.cdpUrl, `http://127.0.0.1:${openclawPort}`);
+});
+
+test("lineDiff uses Myers search for sparse edits on large snapshots while preserving hunk headers and maxDiffCells budget", () => {
+  // Exact empty-side and insertion hunk header parity.
+  assert.equal(lineDiff("", "A", 100_000), "@@ -0,0 +1,1 @@\n+A");
+  assert.equal(lineDiff("A", "", 100_000), "@@ -1,1 +0,0 @@\n-A");
+  assert.equal(lineDiff("A", "A\nB", 100_000), "@@ -1,0 +2,1 @@\n+B");
+
+  // 1,500-line snapshot with 2 edits 1,450 lines apart: Myers stays well within default budget (100_000)
+  // and emits 2 tiny hunks instead of a ~180 KB single replacement hunk.
+  const base = Array.from({ length: 1500 }, (_, i) => `  - generic [ref=t1_e${i}]: item ${i}`);
+  const next = base.slice();
+  next[20] = "  - generic [ref=t1_e20]: unread (4)";
+  next[1470] = "  - generic [ref=t1_e1470]: status updated";
+  const compact = lineDiff(base.join("\n"), next.join("\n"), 100_000);
+  assert.ok(compact.length < 500, `expected compact Myers diff (<500 bytes), got ${compact.length}`);
+  assert.match(compact, /@@ -21,1 \+21,1 @@\n-  - generic \[ref=t1_e20\]: item 20\n\+  - generic \[ref=t1_e20\]: unread \(4\)/);
+  assert.match(compact, /@@ -1471,1 \+1471,1 @@\n-  - generic \[ref=t1_e1470\]: item 1470\n\+  - generic \[ref=t1_e1470\]: status updated/);
+
+  // maxDiffCells = 1 still forces single replacement hunk; maxDiffCells = 0 stays unlimited.
+  const forced = lineDiff("a\nkeep\nb", "x\nkeep\ny", 1);
+  assert.match(forced, /^-keep$/m);
+  assert.match(forced, /^\+keep$/m);
+  const unlimited = lineDiff(base.join("\n"), next.join("\n"), 0);
+  assert.equal(unlimited, compact);
 });

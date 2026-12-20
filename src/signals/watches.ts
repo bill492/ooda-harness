@@ -141,7 +141,7 @@ export class WatchRuntime {
     });
   }
 
-  /** Drain every signal past the cursor (synchronous; one cursor ack per signal). */
+  /** Drain every signal past the cursor (synchronous; page-batched cursor ack for the processed prefix). */
   drain(): void {
     const { db } = this.options;
     if (!this.cfg.signals.enabled) return;
@@ -150,9 +150,21 @@ export class WatchRuntime {
     let changed = db.expireWatches(now) > 0;
     for (;;) {
       const page = db.listSignalsSince(db.getSignalCursor(WATCH_CONSUMER), { limit: SIGNAL_PAGE });
-      for (const signal of page) {
-        if (this.cfg.watches.enabled && this.match(signal, now, woken)) changed = true;
-        db.ackSignalCursor(WATCH_CONSUMER, signal.seq);
+      let ackSeq: number | null = null;
+      let drainErr: unknown;
+      try {
+        for (const signal of page) {
+          if (this.cfg.watches.enabled && this.match(signal, now, woken)) changed = true;
+          ackSeq = signal.seq;
+        }
+      } catch (err) {
+        drainErr = err;
+        throw err;
+      } finally {
+        if (ackSeq !== null) {
+          try { db.ackSignalCursor(WATCH_CONSUMER, ackSeq); }
+          catch (ackErr) { if (drainErr === undefined) throw ackErr; }
+        }
       }
       if (page.length < SIGNAL_PAGE) break;
     }

@@ -65,6 +65,40 @@ rl.on("line", (line) => {
     assert.notEqual(caps2.pid, firstPid);
   });
 
+  it("handles split multi-byte UTF-8 sequences, CRLF lines, and multi-line stdout chunks cleanly", async (t) => {
+    if (process.platform !== "darwin") return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-native-utf8-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const scriptPath = path.join(dir, "mock-utf8-helper.mjs");
+    await writeFile(
+      scriptPath,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.op === "ping") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { screenRecording: true, accessibility: true, postEvent: true, pid: process.pid } }) + "\\r\\n");
+  } else if (req.op === "splitUtf8") {
+    const raw = Buffer.from(JSON.stringify({ id: req.id, ok: true, data: { text: "Hello 🚀 日本語!" } }) + "\\r\\n", "utf8");
+    const emojiIdx = raw.indexOf(0xf0); // 4-byte UTF-8 emoji lead byte
+    process.stdout.write(raw.subarray(0, emojiIdx + 2));
+    setTimeout(() => process.stdout.write(raw.subarray(emojiIdx + 2)), 5);
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    await chmod(scriptPath, 0o755);
+
+    const helper = new NativeMacHelper({ binaryPath: scriptPath, timeoutMs: 2_000 });
+    t.after(() => helper.dispose());
+    assert.ok(await helper.ensureStarted());
+    const res = await helper.call("splitUtf8", {}) as { text: string };
+    assert.equal(res.text, "Hello 🚀 日本語!");
+  });
+
   it("compiles and runs the real Swift native helper on macOS with sub-10ms warm listApps/listScreens/secureInput", async (t) => {
     if (process.platform !== "darwin") return;
     const cacheDir = await mkdtemp(path.join(os.tmpdir(), "ooda-native-swift-"));

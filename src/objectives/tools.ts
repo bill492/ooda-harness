@@ -14,8 +14,8 @@ import {
 } from "../types.ts";
 import {
   callerAuthoritySnapshot, canControlObjective, canDiscloseObjectiveToConversation, canReadConversation, canReadObjective,
-  captureAuthorityCeiling, filterNotesForAudience, filterTrustedNotes, live, objectiveCallerFromContext, objectiveCeilingAuthority,
-  OPERATOR_CLI_AUTHOR, type ObjectiveCaller, type ObjectiveRuntimeDeps,
+  captureAuthorityCeiling, createObjectiveReader, filterNotesForAudience, filterTrustedNotes, live, objectiveCallerFromContext,
+  objectiveCeilingAuthority, OPERATOR_CLI_AUTHOR, type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "./access.ts";
 import { iso } from "./wake.ts";
 
@@ -147,8 +147,16 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const all = db.listObjectives({
       statuses, includeParked: input.includeParked ?? true, ...(input.scope !== "all" && { conversationId: ctx.conversationId }),
     });
-    // Authorize before limiting so hidden rows never consume the caller's page.
-    const visible = all.filter((objective) => readable(caller, objective));
+    // Authorize before limiting so hidden rows never consume the caller's page, preserving `total`.
+    const canRead = createObjectiveReader(caller);
+    const here = caller.conversationId ? new Set([caller.conversationId]) : undefined;
+    const linkedObjectiveIds = caller.conversationId ? db.listLinkedObjectiveIdsForConversation(caller.conversationId) : undefined;
+    const visible = all.filter((objective) => {
+      if (!canRead(objective)) return false;
+      if (caller.stewardObjectiveIds?.has(objective.objectiveId)) return true;
+      const linked = linkedObjectiveIds?.has(objective.objectiveId) ? here : undefined;
+      return canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, caller.conversationId, linked);
+    });
     const limit = input.limit ?? 0;
     const page = limit > 0 ? visible.slice(0, limit) : visible;
     return result({ objectives: page.map(objectiveView), total: visible.length });

@@ -283,6 +283,7 @@ export class StateDb {
   private readonly bus?: HarnessEventBus;
   private readonly file: fs.Stats;
   private readonly knownPiMeta = new Set<string>();
+  private migrated = false;
   /** Highest signal seq already published as `signal.committed` (null until the schema is migrated). */
   private publishedSignalSeq: number | null = null;
 
@@ -310,7 +311,7 @@ export class StateDb {
       if (before && (before.dev !== this.file.dev || before.ino !== this.file.ino)) {
         throw new Error(`Database replaced while opening: ${this.dbPath}`);
       }
-      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000;");
       if (!deferMigrate) this.migrate();
     } catch (error) {
       this.db.close();
@@ -402,6 +403,7 @@ export class StateDb {
 
   migrate(): void {
     this.migrateSchema();
+    this.migrated = true;
     this.publishedSignalSeq = signals.latestSignalSeq(this.db);
   }
 
@@ -480,9 +482,21 @@ export class StateDb {
       CREATE INDEX IF NOT EXISTS idx_ingress_dedupe_event_id ON ingress_dedupe(event_id) WHERE event_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_ingress_dispatches_session ON ingress_dispatches(session_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_active_leaf ON sessions(active_leaf_event_id) WHERE active_leaf_event_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_sessions_conversation ON sessions(conversation_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_events_verified_user ON events(session_id, kind, observed_at DESC, seq DESC)
+        WHERE kind = 'user' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.principal.senderVerified') = 1 ELSE 0 END;
+      CREATE INDEX IF NOT EXISTS idx_outbound_intents_deletes ON outbound_intents(
+        medium,
+        CASE WHEN json_valid(platform_receipt_json) THEN ${receiptIdentitySql("platform_receipt_json")} END
+      ) WHERE status = 'committed' AND CASE WHEN json_valid(platform_receipt_json) THEN json_extract(platform_receipt_json, '$.action') = 'delete' ELSE 0 END;
+      CREATE INDEX IF NOT EXISTS idx_outbound_intents_session_updated ON outbound_intents(session_id, updated_at DESC, operation_id);
+      CREATE INDEX IF NOT EXISTS idx_cron_runs_terminal_ended ON cron_runs(COALESCE(ended_at, started_at)) WHERE status <> 'running';
+      CREATE INDEX IF NOT EXISTS idx_objective_notes_obj_created ON objective_notes(objective_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_objectives_status_updated ON objectives(status, updated_at DESC, objective_id);
     `);
     // Observe (v0.0.24): signals, cursors, watches, world state, sensors, and their objective triggers.
     this.db.exec(observeAdditiveSchema);
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_watches_expires ON watches(expires_at) WHERE status = 'active' AND expires_at IS NOT NULL;");
     this.db.exec(notebookSchema);
     this.db.exec(piEntryBlobsAdditiveSchema);
     this.addMissingColumns("pi_entries", piEntryBlobColumns.pi_entries);
@@ -1530,8 +1544,9 @@ export class StateDb {
     // A matching delete wins unless both commit clocks prove that the post came later.
     return !!this.db.prepare(`SELECT 1 FROM outbound_intents AS post
       WHERE post.session_id = ? AND post.run_id = ? AND post.medium = ? AND post.status = 'committed'
-        AND (json_extract(post.platform_receipt_json, '$.action') IS NULL
-          OR json_extract(post.platform_receipt_json, '$.action') IN ('post', 'send', 'upload'))
+        AND (post.platform_receipt_json IS NULL OR (json_valid(post.platform_receipt_json)
+          AND (json_extract(post.platform_receipt_json, '$.action') IS NULL
+            OR json_extract(post.platform_receipt_json, '$.action') IN ('post', 'send', 'upload'))))
         AND json_extract(post.target_json, '$.channelId') = ?
         AND json_extract(post.target_json, '$.threadId') IS ?
         AND json_extract(post.target_json, '$.accountId') IS ?
@@ -1539,8 +1554,8 @@ export class StateDb {
           SELECT 1 FROM outbound_intents AS deleted
           WHERE deleted.medium = post.medium AND deleted.status = 'committed'
             AND (post.committed_at IS NULL OR deleted.committed_at IS NULL OR deleted.committed_at >= post.committed_at)
-            AND json_extract(deleted.platform_receipt_json, '$.action') = 'delete'
-            AND ${receiptIdentitySql("deleted.platform_receipt_json")} = ${receiptIdentitySql("post.platform_receipt_json")}
+            AND CASE WHEN json_valid(deleted.platform_receipt_json) THEN json_extract(deleted.platform_receipt_json, '$.action') = 'delete' ELSE 0 END
+            AND CASE WHEN json_valid(deleted.platform_receipt_json) THEN ${receiptIdentitySql("deleted.platform_receipt_json")} END = CASE WHEN json_valid(post.platform_receipt_json) THEN ${receiptIdentitySql("post.platform_receipt_json")} END
             AND json_extract(deleted.target_json, '$.channelId') = json_extract(post.target_json, '$.channelId')
             AND json_extract(deleted.target_json, '$.accountId') IS json_extract(post.target_json, '$.accountId')
             AND (json_extract(deleted.target_json, '$.threadId') IS NULL
@@ -1762,7 +1777,7 @@ export class StateDb {
   }
 
   listCronRuns(scope?: CronRunScope, limit = 50): CronRunRecord[] {
-    return queryCronRuns(this.db, scope, limit);
+    return queryCronRuns(this.db, scope, limit, this.migrated);
   }
 
   // --- Child Runs (Subagents) ---
@@ -1824,7 +1839,16 @@ export class StateDb {
   getObjectiveForRun(runId: string) { return objectives.getObjectiveForRun(this.db, runId); }
   listObjectives(filter?: objectives.ObjectiveListFilter) { return objectives.listObjectives(this.db, filter); }
   listObjectiveNotes(objectiveId: string, limit = 0) { return objectives.listObjectiveNotes(this.db, objectiveId, limit); }
+  hasObjectiveExternalNoteAfter(objectiveId: string, since: number) {
+    return objectives.hasObjectiveExternalNoteAfter(this.db, objectiveId, since);
+  }
+  hasObjectiveConversationNoteSince(objectiveId: string, conversationId: string, since: number) {
+    return objectives.hasObjectiveConversationNoteSince(this.db, objectiveId, conversationId, since);
+  }
   listObjectiveConversations(objectiveId: string) { return objectives.listObjectiveConversations(this.db, objectiveId); }
+  listLinkedObjectiveIdsForConversation(conversationId: string) {
+    return objectives.listLinkedObjectiveIdsForConversation(this.db, conversationId);
+  }
 
   createObjective(input: objectives.CreateObjectiveInput) { return this.write(() => objectives.createObjective(this.db, input)); }
   updateObjective(input: objectives.ObjectiveUpdateInput) { return this.write(() => objectives.updateObjective(this.db, input)); }
@@ -2086,7 +2110,10 @@ export class StateDb {
   listWatches(filter?: Parameters<typeof signals.listWatches>[1]) { return signals.listWatches(this.db, filter); }
   getWatch(watchId: string) { return signals.getWatch(this.db, watchId); }
   cancelWatches(objectiveId: string, watchId?: string) { return this.write(() => signals.cancelWatches(this.db, objectiveId, watchId)); }
-  expireWatches(now = Date.now()) { return this.write(() => signals.expireWatches(this.db, now)); }
+  expireWatches(now = Date.now()) {
+    if (!signals.hasExpiredWatches(this.db, now)) return 0;
+    return this.write(() => signals.expireWatches(this.db, now));
+  }
   /**
    * Tier-1 fire, atomically: the one-shot watch transition, a harness note that makes the objective due now, and
    * the signal's `watched` disposition. Returns false when another caller already fired the watch.

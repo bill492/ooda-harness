@@ -199,7 +199,7 @@ private func handleListWindows(_ params: [String: Any]) throws -> [String: Any] 
     let targetPid = app.processIdentifier
     let frontPid = frontmostAppOnMain()?.processIdentifier ?? -1
     let isAppFront = (targetPid == frontPid) || app.isActive
-    let (keyWinId, mainWinId) = focusedWindowIdForPid(targetPid)
+    let (keyWinId, mainWinId) = isAppFront ? focusedWindowIdForPid(targetPid) : (nil, nil)
 
     let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var onScreenIds = Set<Int>()

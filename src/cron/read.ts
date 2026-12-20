@@ -61,13 +61,48 @@ function readCronAuthority(row: Row): Pick<CronJob, "policyName" | "toolCap" | "
   };
 }
 
-export function queryCronRuns(db: DatabaseSync, scope?: CronRunScope, limit = 50): CronRunRecord[] {
-  const runColumns = db.prepare("PRAGMA table_info(cron_runs)").all();
-  if (!runColumns.length) return [];
-  const stamped = runColumns.some(({ name }) => name === "job_instance_id");
-  const currentJobs = stamped && db.prepare("SELECT 1 FROM pragma_table_info('cron_jobs') WHERE name = 'instance_id'").get();
+function mapCronRun(row: Row): CronRunRecord {
+  return {
+    id: String(row.id), jobId: String(row.job_id), startedAt: Number(row.started_at),
+    endedAt: row.ended_at == null ? null : Number(row.ended_at), status: row.status as CronRunRecord["status"],
+    summary: textOrNull(row.summary) || null, error: textOrNull(row.error) || null, sessionId: textOrNull(row.session_id) || null,
+  };
+}
+
+export function queryCronRuns(db: DatabaseSync, scope?: CronRunScope, limit = 50, migrated = false): CronRunRecord[] {
+  let stamped = migrated;
+  let currentJobs: unknown = migrated;
+  if (!migrated) {
+    const runColumns = db.prepare("PRAGMA table_info(cron_runs)").all();
+    if (!runColumns.length) return [];
+    stamped = runColumns.some(({ name }) => name === "job_instance_id");
+    currentJobs = stamped && db.prepare("SELECT 1 FROM pragma_table_info('cron_jobs') WHERE name = 'instance_id'").get();
+  }
   const wanted = (typeof scope === "string" ? [scope] : scope)?.map((job) =>
     typeof job === "string" ? { id: job } : { id: job.id, instanceId: job.instanceId });
+  // Single-job fast path on migrated DBs: streams in index order from idx_cron_runs_job_instance
+  // without temp-sorting every historical run, while verifying live incarnation ownership.
+  if (migrated && wanted?.length === 1) {
+    const [{ id, instanceId }] = wanted;
+    let liveInstanceId: string | null = null;
+    if (id === HEARTBEAT_CRON_ID) {
+      if (instanceId !== undefined && instanceId !== HEARTBEAT_CRON_ID) return [];
+      liveInstanceId = HEARTBEAT_CRON_ID;
+    } else {
+      const liveJob = db.prepare("SELECT instance_id FROM cron_jobs WHERE id = ?").get(id);
+      if (!liveJob || typeof liveJob.instance_id !== "string") return [];
+      if (instanceId !== undefined && instanceId !== liveJob.instance_id) return [];
+      liveInstanceId = liveJob.instance_id;
+    }
+    const hasLegacyNullHeartbeat = id === HEARTBEAT_CRON_ID &&
+      !!db.prepare("SELECT 1 FROM cron_runs WHERE job_id = ? AND job_instance_id IS NULL LIMIT 1").get(HEARTBEAT_CRON_ID);
+    if (!hasLegacyNullHeartbeat) {
+      return db.prepare(`SELECT * FROM cron_runs
+        WHERE job_id = ? AND job_instance_id = ?
+        ORDER BY started_at DESC, rowid DESC LIMIT ?`)
+        .all(id, liveInstanceId, sqlLimit(limit)).map(mapCronRun);
+    }
+  }
   // A fixed-owner heartbeat is the only legacy history that can be attributed.
   const rows = db.prepare(`WITH current_jobs(id, instance_id) AS (
       ${currentJobs ? "SELECT id, instance_id FROM cron_jobs WHERE id <> $heartbeat UNION ALL" : ""}
@@ -80,11 +115,7 @@ export function queryCronRuns(db: DatabaseSync, scope?: CronRunScope, limit = 50
       WHERE w.id = j.id AND (w.instance_id IS NULL OR w.instance_id = j.instance_id))
     ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?`)
     .all({ heartbeat: HEARTBEAT_CRON_ID, scope: wanted ? JSON.stringify(wanted) : null }, sqlLimit(limit));
-  return rows.map((row) => ({
-    id: String(row.id), jobId: String(row.job_id), startedAt: Number(row.started_at),
-    endedAt: row.ended_at == null ? null : Number(row.ended_at), status: row.status as CronRunRecord["status"],
-    summary: textOrNull(row.summary) || null, error: textOrNull(row.error) || null, sessionId: textOrNull(row.session_id) || null,
-  }));
+  return rows.map(mapCronRun);
 }
 
 export function readCronRuns(file: string, jobId: string | undefined, limit: number): CronRunRecord[] {

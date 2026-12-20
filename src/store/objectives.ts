@@ -286,12 +286,17 @@ export function listObjectives(db: DatabaseSync, filter: ObjectiveListFilter = {
   const where: string[] = [];
   const args: SQLInputValue[] = [];
   if (statuses) {
-    where.push("o.status IN (SELECT value FROM json_each(?))");
-    args.push(JSON.stringify(statuses));
+    if (!statuses.length) return [];
+    where.push(`o.status IN (${statuses.map(() => "?").join(", ")})`);
+    args.push(...statuses);
   }
   if (conversationId !== undefined) {
-    where.push(`(o.origin_conversation_id = ? OR EXISTS (SELECT 1 FROM objective_conversations l
-      WHERE l.objective_id = o.objective_id AND l.conversation_id = ?))`);
+    // Deduplicated UNION lets both idx_objectives_origin_conv and idx_objective_conversations_conv seek.
+    where.push(`o.objective_id IN (
+      SELECT objective_id FROM objectives WHERE origin_conversation_id = ?
+      UNION
+      SELECT objective_id FROM objective_conversations WHERE conversation_id = ?
+    )`);
     args.push(conversationId, conversationId);
   }
   if (originConversationId !== undefined) {
@@ -313,9 +318,31 @@ export function listObjectiveNotes(db: DatabaseSync, objectiveId: string, limit 
     .all(objectiveId, sqlLimit(limit)).reverse().map(mapNote);
 }
 
+/** True when any non-harness note (or `signal_wake` note) was recorded strictly after `since`. */
+export function hasObjectiveExternalNoteAfter(db: DatabaseSync, objectiveId: string, since: number): boolean {
+  return !!db.prepare(`SELECT 1 FROM objective_notes
+    WHERE objective_id = ? AND created_at > ? AND (author <> ? OR kind = 'signal_wake')
+    LIMIT 1`).get(objectiveId, since, HARNESS_AUTHOR);
+}
+
+/** True when any note from `conversationId` was recorded at or after `since`. */
+export function hasObjectiveConversationNoteSince(
+  db: DatabaseSync, objectiveId: string, conversationId: string, since: number,
+): boolean {
+  return !!db.prepare(`SELECT 1 FROM objective_notes
+    WHERE objective_id = ? AND created_at >= ? AND conversation_id = ?
+    LIMIT 1`).get(objectiveId, since, conversationId);
+}
+
 export function listObjectiveConversations(db: DatabaseSync, objectiveId: string): ObjectiveConversationLink[] {
   return db.prepare("SELECT * FROM objective_conversations WHERE objective_id = ? ORDER BY linked_at, conversation_id")
     .all(objectiveId).map(mapLink);
+}
+
+/** All objective IDs linked to a single conversation (indexed on `idx_objective_conversations_conv`). */
+export function listLinkedObjectiveIdsForConversation(db: DatabaseSync, conversationId: string): Set<string> {
+  const rows = db.prepare("SELECT objective_id FROM objective_conversations WHERE conversation_id = ?").all(conversationId);
+  return new Set(rows.map((row) => String(row.objective_id)));
 }
 
 function hasRunningAttempt(db: DatabaseSync, objectiveId: string): boolean {

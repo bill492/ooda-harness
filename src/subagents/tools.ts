@@ -362,8 +362,14 @@ export function createSubagentAndSessionTools(
       channel: Type.Optional(text), limit,
     }), ({ channel, limit }, ctx) => {
       // Authorize before limiting so hidden sessions never consume the caller's page.
-      const visible = db.listSessions({ limit: 0, medium: channel }).filter((session) => subagents.canDiscoverSession(ctx, session));
-      const page = limit !== undefined && limit > 0 ? visible.slice(0, limit) : visible;
+      const canDiscover = subagents.createSessionDiscoveryFilter(ctx);
+      const bounded = limit !== undefined && limit > 0 ? limit : 0;
+      const page: SessionRecord[] = [];
+      for (const session of db.listSessions({ limit: 0, medium: channel })) {
+        if (!canDiscover(session)) continue;
+        page.push(session);
+        if (bounded > 0 && page.length >= bounded) break;
+      }
       return result({ sessions: page.map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })) });
     }),
     tool(names.history, "Read recent events on the active session branch as compact { seq, role, ts, toolName?, isError?, text } entries. Long text is clipped per entry; pass maxEntryChars: 0 for full entries, includeRaw: true for full canonical event rows.", Type.Object({
@@ -452,7 +458,8 @@ export function createSubagentAndSessionTools(
     }), async ({ query, channel, limit = 20 }, ctx) => {
       const needle = query.trim().toLowerCase();
       if (!needle) return fail("query is required");
-      return result({ results: db.searchSessions(needle, channel, limit, (session) => subagents.canDiscoverSession(ctx, session)) });
+      const canDiscover = subagents.createSessionDiscoveryFilter(ctx);
+      return result({ results: db.searchSessions(needle, channel, limit, canDiscover) });
     }),
     tool(names.sessionStatus, "Inspect a session's backend, model, active state, and child count.", Type.Object(targetFields),
       async (params, ctx) => {

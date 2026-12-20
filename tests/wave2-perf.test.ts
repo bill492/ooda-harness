@@ -8,13 +8,17 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import type { IngestMessageInput, OodaRunner, Principal, RunnerTurnResult, WakeContributor } from "@unblocklabs/ooda-sdk";
+import { createStreamIdleWatchdog } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { observeFirst, workDiscipline, replyStyle } from "../src/core/prompt.ts";
+import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
+import { WATCH_CONSUMER, WatchRuntime } from "../src/signals/watches.ts";
 import { StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
+import { SubagentManager } from "../src/subagents/manager.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
 const principal: Principal = {
@@ -327,7 +331,7 @@ function engineFixture(t: TestContext, configure?: (cfg: ReturnType<typeof defau
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  return { dir, cfg, db, transcripts, engine };
+  return { dir, cfg, db, transcripts, engine, bus };
 }
 
 test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preserving order, audience rules, inheritance, and aborts", { timeout: 30_000 }, async (t) => {
@@ -844,4 +848,222 @@ test("incremental Pi journaling skips redundant header serialization and full ev
   );
   assert.equal(db.loadPiSession(sessionId)?.activeLeafId, leafBefore);
   assert.ok(!(db.loadPiSession(sessionId)!.entries as Array<{ id: string }>).some(({ id }) => id === "stale-final"));
+});
+
+test("SQLite additive indexes tolerate corrupt JSON, keep EXPLAIN QUERY PLAN indexed, and preserve cron/objective semantics", (t) => {
+  const { db } = storeFixture(t);
+  const raw = new DatabaseSync(db.dbPath);
+  t.after(() => raw.close());
+
+  // Seed corrupt JSON rows into events and outbound_intents and confirm reopening/migrating never throws.
+  const dm = db.commitIngress({
+    eventKey: "dm-1",
+    sessionKey: "slack:dm:u1",
+    prompt: "hello",
+    principal: { ...principal, chatType: "direct", channelId: "D1", userId: "U1", senderVerified: true },
+    occurredAt: 100,
+  });
+  raw.prepare(`INSERT INTO events
+    (event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id, sender_name, trust_tier,
+     visibility_json, payload_json, searchable_text, occurred_at, observed_at, idempotency_key)
+    VALUES ('evt-corrupt', ?, 99, NULL, NULL, 'user', 'user', 'U1', 'Ada', 'internal', '{}', '{corrupt', '', 200, 200, NULL)`)
+    .run(dm.sessionId);
+  raw.prepare(`INSERT INTO outbound_intents
+    (operation_id, session_id, run_id, medium, target_json, status, platform_receipt_json, created_at, updated_at, committed_at)
+    VALUES ('op-corrupt', ?, 'run-1', 'slack', '{"channelId":"C1"}', 'committed', '{corrupt', 100, 100, 100)`)
+    .run(dm.sessionId);
+
+  const reopened = new StateDb(db.dbPath);
+  t.after(() => reopened.close());
+  // Capture the actual production SQL from listVerifiedDirectConversations and hasSurvivingOutboundDelivery
+  // so EXPLAIN QUERY PLAN checks cannot drift from the real queries.
+  const reopenedRaw = (reopened as unknown as { db: DatabaseSync }).db;
+  const origPrepare = reopenedRaw.prepare.bind(reopenedRaw);
+  let dmSql: string | undefined;
+  let delSql: string | undefined;
+  reopenedRaw.prepare = ((sqlText: string) => {
+    if (sqlText.includes("verified_principal_json")) dmSql = sqlText;
+    if (sqlText.includes("outbound_intents AS deleted")) delSql = sqlText;
+    return origPrepare(sqlText);
+  }) as typeof reopenedRaw.prepare;
+  try {
+    assert.equal(reopened.listVerifiedDirectConversations().length, 1);
+    reopened.hasSurvivingOutboundDelivery(dm.sessionId, "run-1", "slack", { channelId: "C1" });
+  } finally {
+    reopenedRaw.prepare = origPrepare;
+  }
+  assert.ok(dmSql && delSql);
+
+  const dmPlan = (raw.prepare(`EXPLAIN QUERY PLAN ${dmSql}`).all() as Array<{ detail: string }>).map(({ detail }) => detail);
+  assert.ok(dmPlan.some((d) => d.includes("idx_sessions_conversation")), dmPlan.join("\n"));
+  assert.ok(dmPlan.some((d) => d.includes("idx_events_verified_user")), dmPlan.join("\n"));
+
+  const delPlan = (raw.prepare(`EXPLAIN QUERY PLAN ${delSql}`).all(dm.sessionId, "run-1", "slack", "C1", null, null) as Array<{ detail: string }>)
+    .map(({ detail }) => detail);
+  assert.ok(delPlan.some((d) => d.includes("idx_outbound_intents_deletes")), delPlan.join("\n"));
+
+  // Single-job cron fast path must verify live incarnation ownership and reject stale or deleted jobs.
+  const job = reopened.upsertCronJob({
+    id: "job-1", name: "Job", enabled: true, scheduleKind: "every", scheduleExpr: "60", timezone: "UTC",
+    payloadKind: "agentTurn", payloadText: "hi", sessionTarget: "isolated", deliveryMode: "none",
+    deliveryMedium: null, deliveryChannel: null, deliveryThreadTs: null, runner: null, model: null, thinking: null,
+    createdBy: null, ownerPluginId: null, createdAt: 1, updatedAt: 1, lastRunAt: null, nextRunAt: 100, lastStatus: null, lastError: null,
+  });
+  reopened.recordCronRun({ id: "cr-1", jobId: "job-1", startedAt: 10, endedAt: 11, status: "ok", summary: "ok", error: null, sessionId: null }, job.instanceId);
+  assert.equal(reopened.listCronRuns("job-1", 5).length, 1);
+  assert.equal(reopened.listCronRuns([{ id: "job-1", instanceId: "stale-instance" }], 5).length, 0);
+  reopened.deleteCronJob("job-1");
+  assert.equal(reopened.listCronRuns([{ id: "job-1", instanceId: job.instanceId }], 5).length, 0);
+  reopened.recordCronRun({ id: "hb-1", jobId: HEARTBEAT_CRON_ID, startedAt: 20, endedAt: 21, status: "ok", summary: "ok", error: null, sessionId: null }, HEARTBEAT_CRON_ID);
+  assert.equal(reopened.listCronRuns(HEARTBEAT_CRON_ID, 1)[0]?.id, "hb-1");
+
+  // Deduplicated conversationId UNION in listObjectives must return an objective linked to its own origin only once,
+  // and narrow note existence helpers must preserve strict `>` vs inclusive `>=`.
+  const obj = reopened.createObjective({
+    source: "manual", title: "T", objective: "Do thing", status: "blocked",
+    originConversationId: dm.conversationId, originMedium: "slack", originAccountId: "work",
+    originChannelId: "D1", originThreadId: null, originChatType: "direct",
+    originPrincipal: { ...principal, chatType: "direct" }, authorityCeiling: {}, now: 1000,
+  });
+  assert.equal(reopened.listObjectives({ conversationId: dm.conversationId }).length, 1);
+  reopened.addObjectiveNote({ objectiveId: obj.objectiveId, kind: "update", author: "user:U1", conversationId: dm.conversationId, summary: "reply", now: 2000 });
+  assert.equal(reopened.hasObjectiveExternalNoteAfter(obj.objectiveId, 1999), true);
+  assert.equal(reopened.hasObjectiveExternalNoteAfter(obj.objectiveId, 2000), false);
+  assert.equal(reopened.hasObjectiveConversationNoteSince(obj.objectiveId, dm.conversationId, 2000), true);
+  assert.equal(reopened.hasObjectiveConversationNoteSince(obj.objectiveId, dm.conversationId, 2001), false);
+});
+
+test("WatchRuntime.drain batches cursor acks per page, skips no-op expireWatches writes, and preserves processed prefix on error", (t) => {
+  const { db } = storeFixture(t);
+  const cfg = defaultConfig();
+  cfg.signals.enabled = true;
+  cfg.watches.enabled = true;
+  const now = Date.now();
+  for (let i = 1; i <= 25; i++) {
+    db.emitSignal({ source: "test", kind: "ping", key: `k-${i}`, ts: now + i, payload: {} }, 4096, now + i);
+  }
+  let writes = 0;
+  const origWrite = (db as unknown as { write: (...args: unknown[]) => unknown }).write.bind(db);
+  (db as unknown as { write: (...args: unknown[]) => unknown }).write = (...args: unknown[]) => {
+    writes++;
+    return origWrite(...args);
+  };
+  let drained = false;
+  const runtime = new WatchRuntime({
+    db, cfg, identities: undefined as never, wakeObjectives: () => {}, onDrained: () => { drained = true; },
+  }, () => () => {});
+  runtime.drain();
+  assert.equal(drained, true);
+  assert.equal(db.getSignalCursor(WATCH_CONSUMER), 25);
+  assert.equal(writes, 1, "expected 1 batched cursor write and 0 expireWatches writes for 25 signals");
+
+  // Mid-page throw: must ack ONLY the prefix already processed before the throwing signal.
+  for (let i = 26; i <= 30; i++) {
+    db.emitSignal({ source: "test", kind: "boom", key: `k-${i}`, ts: now + i, payload: {} }, 4096, now + i);
+  }
+  const origListWatches = db.listActiveWatchesForSignal.bind(db);
+  let calls = 0;
+  db.listActiveWatchesForSignal = (kind, key, at) => {
+    calls++;
+    if (calls === 3) throw new Error("transient failure on signal #28");
+    return origListWatches(kind, key, at);
+  };
+  assert.throws(() => runtime.drain(), /transient failure/);
+  assert.equal(db.getSignalCursor(WATCH_CONSUMER), 27, "only signals 26 and 27 were processed before signal 28 threw");
+});
+
+test("SubagentManager.createSessionDiscoveryFilter matches canDiscoverSession across ACL roles and handles parentSessionId cycles", (t) => {
+  const { dir, cfg, db, engine, bus } = engineFixture(t);
+  const subagents = new SubagentManager(cfg, db, engine, bus);
+
+  const chan = db.commitIngress({ eventKey: "c1", sessionKey: "slack:chan:1", prompt: "hi", principal, occurredAt: 10 });
+  const dm = db.commitIngress({
+    eventKey: "d1", sessionKey: "slack:dm:1", prompt: "secret",
+    principal: { ...principal, chatType: "direct", channelId: "D1", userId: "U_OTHER" }, occurredAt: 11,
+  });
+  const dmChild = db.ensureSession({
+    sessionKey: "subagent:dm-child",
+    principal: { ...principal, medium: "subagent", chatType: "internal" },
+    lane: "subagent",
+  }, dm.sessionId);
+  const steward = db.ensureSession({
+    sessionKey: "objective-steward:s1",
+    principal: { ...principal, medium: "internal", chatType: "internal" },
+    lane: "user",
+  });
+  // Deliberately create a parentSessionId cycle to confirm both methods terminate safely.
+  const cycA = db.ensureSession({ sessionKey: "cyc:a", principal, lane: "user" });
+  const cycB = db.ensureSession({ sessionKey: "cyc:b", principal, lane: "user" }, cycA.sessionId);
+  const raw = new DatabaseSync(db.dbPath);
+  t.after(() => raw.close());
+  raw.prepare("UPDATE sessions SET parent_session_id = ? WHERE session_id = ?").run(cycB.sessionId, cycA.sessionId);
+
+  const all = db.listSessions(0);
+  const callers = [
+    { sessionId: chan.sessionId, conversationId: chan.conversationId, runId: "r1", lane: "user" as const, principal: { ...principal, trustTier: "external_untrusted" as const }, workspace: dir },
+    { sessionId: chan.sessionId, conversationId: chan.conversationId, runId: "r2", lane: "user" as const, principal: { ...principal, trustTier: "trusted_operator" as const }, workspace: dir },
+    { sessionId: steward.sessionId, conversationId: steward.conversationId, runId: "r3", lane: "user" as const, principal: { ...principal, trustTier: "trusted_operator" as const }, workspace: dir },
+  ];
+  for (const caller of callers) {
+    const filter = subagents.createSessionDiscoveryFilter(caller);
+    for (const session of all) {
+      assert.equal(filter(session), subagents.canDiscoverSession(caller, session),
+        `parity mismatch for caller ${caller.runId} on ${session.sessionKey}`);
+    }
+  }
+  const nonOwner = subagents.createSessionDiscoveryFilter(callers[0]);
+  assert.equal(nonOwner(db.getSessionById(dm.sessionId)!), false);
+  assert.equal(nonOwner(db.getSessionById(dmChild.sessionId)!), false);
+  assert.equal(nonOwner(db.getSessionById(steward.sessionId)!), false);
+  assert.equal(nonOwner(db.getSessionById(chan.sessionId)!), true);
+});
+
+test("createStreamIdleWatchdog shortens earlier deadlines after compaction, re-arms after pause, and avoids timer churn on touch()", (t) => {
+  let clock = 0;
+  let scheduled = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(performance, "now", () => clock);
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", ((...args: Parameters<typeof setTimeout>) => {
+    scheduled++;
+    return origSetTimeout(...args);
+  }) as typeof setTimeout);
+
+  let stalls = 0;
+  const wd = createStreamIdleWatchdog(0.05, () => { stalls++; });
+
+  // 1,000 rapid touch() calls extending forward must reuse the single armed timer (no timer churn).
+  for (let i = 0; i < 1000; i++) {
+    clock += 0.01;
+    wd.touch();
+  }
+  assert.equal(scheduled, 1);
+  wd.stop();
+
+  // compaction() schedules a long 750ms deadline (5*50 + 500); a subsequent normal touch()
+  // MUST shorten scheduledAt back to 50ms (exercising the `target < scheduledAt` branch).
+  let shortStalls = 0;
+  const wdShort = createStreamIdleWatchdog(0.05, () => { shortStalls++; });
+  wdShort.compaction(500);
+  const scheduledAfterCompaction = scheduled;
+  wdShort.touch();
+  assert.equal(scheduled, scheduledAfterCompaction + 1, "shortening deadline must immediately re-arm timer");
+  clock += 55;
+  t.mock.timers.tick(55);
+  assert.equal(shortStalls, 1, "touch() after compaction() must shorten the deadline");
+  wdShort.stop();
+
+  // Re-arm after pause() on a fresh watchdog.
+  let stalls2 = 0;
+  const wd2 = createStreamIdleWatchdog(0.05, () => { stalls2++; });
+  wd2.touch();
+  wd2.pause();
+  clock += 100;
+  t.mock.timers.tick(100);
+  assert.equal(stalls2, 0);
+  wd2.touch();
+  clock += 55;
+  t.mock.timers.tick(55);
+  assert.equal(stalls2, 1);
+  wd2.stop();
 });

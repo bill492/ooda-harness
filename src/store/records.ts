@@ -135,7 +135,7 @@ export function listVerifiedDirectConversations(db: DatabaseSync): Array<{ conve
   const rows = db.prepare(`SELECT c.*, (
       SELECT json_extract(e.payload_json, '$.principal') FROM events e JOIN sessions s ON s.session_id = e.session_id
       WHERE s.conversation_id = c.conversation_id AND e.kind = 'user'
-        AND json_extract(e.payload_json, '$.principal.senderVerified') = 1
+        AND CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.principal.senderVerified') = 1 ELSE 0 END
       ORDER BY e.observed_at DESC, e.seq DESC LIMIT 1
     ) AS verified_principal_json
     FROM conversations c

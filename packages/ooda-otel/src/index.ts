@@ -165,6 +165,17 @@ interface Series {
   bucketCounts: number[];
 }
 
+function seriesKey(fields: Record<string, string | undefined>): string {
+  let key = "";
+  for (const name in fields) {
+    const value = fields[name];
+    if (value === undefined) continue;
+    const text = String(value);
+    key += `${name.length}:${name}=${text.length}:${text};`;
+  }
+  return key;
+}
+
 class Metrics {
   private readonly instruments = new Map<string, { bounds?: number[]; series: Map<string, Series> }>();
   dirty = false;
@@ -172,12 +183,11 @@ class Metrics {
   record(name: string, fields: Attributes, value: number, bounds?: number[]): void {
     let instrument = this.instruments.get(name);
     if (!instrument) this.instruments.set(name, instrument = { bounds, series: new Map() });
-    const labels = attributes(fields);
-    const key = JSON.stringify(labels);
+    const key = seriesKey(fields);
     let point = instrument.series.get(key);
     if (!point) {
       point = {
-        attributes: labels, startTimeUnixNano: nanos(Date.now()), sum: 0, count: 0,
+        attributes: attributes(fields), startTimeUnixNano: nanos(Date.now()), sum: 0, count: 0,
         bucketCounts: bounds ? bounds.map(() => 0).concat(0) : [],
       };
       instrument.series.set(key, point);

@@ -269,26 +269,63 @@ export function canReadConversation(caller: ObjectiveCaller, conversationId: str
 }
 
 export function canReadObjective(caller: ObjectiveCaller, objective: ObjectiveRecord): boolean {
-  // A Steward turn sees exactly the objectives it was dispatched for, whatever its principal or session.
-  if (caller.stewardObjectiveIds !== undefined) return caller.stewardObjectiveIds.has(objective.objectiveId);
-  if (isLocalOperator(caller)) return true;
-  if (resolveLivePrincipalIdentity(caller.cfg, caller.identities, caller.principal).denied) return false;
-  if (caller.authority.isOwner) return true;
-  if (sameOriginConversation(caller, objective)) return true;
-  if (inSessionTree(caller, objective.originConversationId)) return true;
-  if (caller.sessionId && caller.db.getChildRunBySession(caller.sessionId)?.objectiveId === objective.objectiveId) return true;
-  return isPrivateChat(caller.chatType) && isSamePrincipal(caller, objective);
+  return createObjectiveReader(caller)(objective);
 }
 
-/**
- * A conversation ID is a routing key the caller can name (e.g. an API session key), so it only grants read
- * on the same medium, and for a private (direct) origin only to that DM's principal or an owner/operator.
- */
-function sameOriginConversation(caller: ObjectiveCaller, objective: ObjectiveRecord): boolean {
-  if (!caller.conversationId || objective.originConversationId !== caller.conversationId) return false;
-  if (caller.principal.medium !== objective.originMedium) return false;
-  if (!isPrivateChat(objective.originChatType)) return true;
-  return caller.authority.isOwner || isLocalOperator(caller) || isSamePrincipal(caller, objective);
+/** Request-local hoisted objective reader: computes caller identity once and lazily caches session-tree/child lookups. */
+export function createObjectiveReader(caller: ObjectiveCaller): (objective: ObjectiveRecord) => boolean {
+  // A Steward turn sees exactly the objectives it was dispatched for, whatever its principal or session.
+  if (caller.stewardObjectiveIds !== undefined) {
+    const allowed = caller.stewardObjectiveIds;
+    return (objective) => allowed.has(objective.objectiveId);
+  }
+  if (isLocalOperator(caller)) return () => true;
+  const resolved = resolveLivePrincipalIdentity(caller.cfg, caller.identities, caller.principal);
+  if (resolved.denied) return () => false;
+  if (caller.authority.isOwner) return () => true;
+
+  let ancestorConversations: Set<string> | undefined;
+  const getAncestorConversations = (): Set<string> => {
+    if (ancestorConversations) return ancestorConversations;
+    ancestorConversations = new Set<string>();
+    const seen = new Set<string>();
+    const start = caller.sessionId ? caller.db.getSessionById(caller.sessionId) : null;
+    if (start) seen.add(start.sessionId);
+    let session = start?.parentSessionId ? caller.db.getSessionById(start.parentSessionId) : null;
+    while (session && !seen.has(session.sessionId)) {
+      ancestorConversations.add(session.conversationId);
+      seen.add(session.sessionId);
+      session = session.parentSessionId ? caller.db.getSessionById(session.parentSessionId) : null;
+    }
+    return ancestorConversations;
+  };
+
+  let childObjectiveLoaded = false;
+  let childObjectiveId: string | null = null;
+  const getChildObjectiveId = (): string | null => {
+    if (!childObjectiveLoaded) {
+      childObjectiveLoaded = true;
+      childObjectiveId = caller.sessionId ? (caller.db.getChildRunBySession(caller.sessionId)?.objectiveId ?? null) : null;
+    }
+    return childObjectiveId;
+  };
+
+  const mine = new Set(resolved.keys);
+  const samePrincipal = (objective: ObjectiveRecord) =>
+    mine.size > 0 && originKeys(caller.cfg, caller.identities, objective).some((key) => mine.has(key));
+  const callerPrivate = isPrivateChat(caller.chatType);
+
+  return (objective) => {
+    if (caller.conversationId && objective.originConversationId === caller.conversationId
+      && caller.principal.medium === objective.originMedium
+      && (!isPrivateChat(objective.originChatType) || samePrincipal(objective))) {
+      return true;
+    }
+    if (getAncestorConversations().has(objective.originConversationId)) return true;
+    const childId = getChildObjectiveId();
+    if (childId !== null && childId === objective.objectiveId) return true;
+    return callerPrivate && samePrincipal(objective);
+  };
 }
 
 const outboundVerbs = "send|post|reply|dm|notify|deliver|message|email|sms";

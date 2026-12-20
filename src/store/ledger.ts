@@ -155,7 +155,7 @@ export function claimOrchestratorReminders(db: DatabaseSync, write: Write, opts:
       AND COALESCE(json_extract(telemetry_json, '$.suppressOriginWake'), 0) NOT IN (1, 'true')
       AND run_id NOT IN (SELECT value FROM json_each(:excluded))
       ${runIds === undefined ? "" : "AND run_id IN (SELECT value FROM json_each(:runIds))"}
-      AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')
+      AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = child_runs.parent_session_id AND s.status <> 'archived')
       -- A v0.0.22 Ledger→Steward release is honoured read-only.
       AND run_id NOT IN (SELECT subject_id FROM recovery_work WHERE kind = 'ledger_reminder' AND ownership_state = 'released')
     RETURNING *`).all({

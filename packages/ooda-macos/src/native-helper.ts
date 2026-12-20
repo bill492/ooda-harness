@@ -132,7 +132,8 @@ export class NativeMacHelper {
   private retryAfter = 0;
   private disposed = false;
   private nextId = 1;
-  private buf = "";
+  private stdoutChunks: Buffer[] = [];
+  private stdoutBytes = 0;
   private readonly pending = new Map<number, PendingReq>();
 
   constructor(opts: NativeHelperOptions = {}) {
@@ -220,18 +221,34 @@ export class NativeMacHelper {
       // Ignore stderr so AppKit/ScreenCaptureKit warnings can never fill an unread pipe buffer and deadlock the helper.
       const proc = spawn(binPath, [], { stdio: ["pipe", "pipe", "ignore"] }) as unknown as ChildProcessWithoutNullStreams;
       this.child = proc;
-      this.buf = "";
+      this.stdoutChunks = [];
+      this.stdoutBytes = 0;
 
-      proc.stdout.setEncoding("utf8");
-      proc.stdout.on("data", (chunk: string) => {
+      // Scan raw Buffer chunks for 0x0a (UTF-8 safe: never appears inside multi-byte sequences)
+      // to avoid O(N^2) V8 ConsString flattening on multi-MB base64 screenshot lines.
+      proc.stdout.on("data", (chunk: Buffer) => {
         if (this.child !== proc) return;
-        this.buf += chunk;
-        let idx = this.buf.indexOf("\n");
-        while (idx !== -1) {
-          const line = this.buf.slice(0, idx).trim();
-          this.buf = this.buf.slice(idx + 1);
+        let off = 0;
+        let nl = chunk.indexOf(0x0a, off);
+        while (nl !== -1) {
+          const part = chunk.subarray(off, nl);
+          let line: string;
+          if (this.stdoutChunks.length) {
+            this.stdoutChunks.push(part);
+            line = Buffer.concat(this.stdoutChunks, this.stdoutBytes + part.length).toString("utf8").trim();
+            this.stdoutChunks = [];
+            this.stdoutBytes = 0;
+          } else {
+            line = part.toString("utf8").trim();
+          }
           if (line) this.handleLine(line);
-          idx = this.buf.indexOf("\n");
+          off = nl + 1;
+          nl = chunk.indexOf(0x0a, off);
+        }
+        if (off < chunk.length) {
+          const rest = chunk.subarray(off);
+          this.stdoutChunks.push(rest);
+          this.stdoutBytes += rest.length;
         }
       });
 
@@ -239,6 +256,8 @@ export class NativeMacHelper {
         if (this.child !== proc) return;
         this.child = undefined;
         this.caps = undefined;
+        this.stdoutChunks = [];
+        this.stdoutBytes = 0;
         this.failAll(new PeekabooError(`Native macOS helper error: ${errorMessage(err)}`, { code: "NATIVE_HELPER_ERROR", retrySafe: false }));
       });
 
@@ -246,6 +265,8 @@ export class NativeMacHelper {
         if (this.child !== proc) return;
         this.child = undefined;
         this.caps = undefined;
+        this.stdoutChunks = [];
+        this.stdoutBytes = 0;
         this.failAll(new PeekabooError(`Native macOS helper exited (${code ?? sig ?? "closed"})`, { code: "NATIVE_HELPER_EXITED", retrySafe: false }));
       });
 

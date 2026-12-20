@@ -636,11 +636,13 @@ export class SubagentManager {
       guarded: new Set(unionTools(grant.guarded, inherited.guardToolNames)), authority, constraints };
   }
 
-  private sameConversationOrTree(ctx: Caller, sessionId: string): boolean {
-    let session = this.db.getSessionById(sessionId);
+  private sameConversationOrTree(ctx: Caller, sessionId: string, loaded?: SessionRecord): boolean {
+    let session: SessionRecord | null = loaded ?? this.db.getSessionById(sessionId);
     if (session?.conversationId === ctx.conversationId) return true;
-    while (session) {
+    const seen = new Set<string>();
+    while (session && !seen.has(session.sessionId)) {
       if (session.sessionId === ctx.sessionId) return true;
+      seen.add(session.sessionId);
       session = session.parentSessionId ? this.db.getSessionById(session.parentSessionId) : null;
     }
     return false;
@@ -648,9 +650,97 @@ export class SubagentManager {
 
   assertSessionAccess(ctx: Caller, session: SessionRecord): void {
     const caller = this.callerScope(ctx);
-    if (caller && !caller.isOwner && !this.sameConversationOrTree(ctx, session.sessionId)) {
+    if (caller && !caller.isOwner && !this.sameConversationOrTree(ctx, session.sessionId, session)) {
       throw new Error("Target session is outside the caller's conversation and child tree");
     }
+  }
+
+  /**
+   * Request-local hoisted discovery filter equivalent to `canDiscoverSession(ctx, session)`: computes
+   * caller identity/scope once and memoizes ancestor root conversation lookups across the list/search call.
+   */
+  createSessionDiscoveryFilter(ctx: Caller): (session: SessionRecord) => boolean {
+    if (this.db.getSessionById(ctx.sessionId)?.sessionKey.startsWith(STEWARD_SESSION_PREFIX)) {
+      return (session) => session.sessionId === ctx.sessionId;
+    }
+    let scope: ReturnType<SubagentManager["callerScope"]>;
+    try { scope = this.callerScope(ctx); }
+    catch { return () => false; }
+
+    const isOwner = scope ? scope.isOwner : ctx.principal.trustTier === "trusted_operator";
+    // Unscoped trusted_operator or scoped owner passes assertSessionAccess and can discover every session.
+    if (isOwner) return () => true;
+
+    const sessionCache = new Map<string, SessionRecord | null>();
+    const loadSession = (id: string): SessionRecord | null => {
+      if (sessionCache.has(id)) return sessionCache.get(id)!;
+      const loaded = this.db.getSessionById(id);
+      sessionCache.set(id, loaded);
+      return loaded;
+    };
+    const inTreeCache = new Map<string, boolean>();
+    const sameConvOrTree = (session: SessionRecord): boolean => {
+      if (session.conversationId === ctx.conversationId) return true;
+      const cached = inTreeCache.get(session.sessionId);
+      if (cached !== undefined) return cached;
+      const visited: string[] = [];
+      const seen = new Set<string>();
+      let cur: SessionRecord | null = session;
+      let hit = false;
+      let cyclic = false;
+      while (cur) {
+        if (seen.has(cur.sessionId)) { cyclic = true; break; }
+        const known = inTreeCache.get(cur.sessionId);
+        if (known !== undefined) { hit = known; break; }
+        if (cur.sessionId === ctx.sessionId) { hit = true; visited.push(cur.sessionId); break; }
+        seen.add(cur.sessionId);
+        visited.push(cur.sessionId);
+        cur = cur.parentSessionId ? loadSession(cur.parentSessionId) : null;
+      }
+      if (!cyclic) for (const id of visited) inTreeCache.set(id, hit);
+      return hit;
+    };
+
+    // Scoped non-owner: assertSessionAccess requires sameConversationOrTree; non-owner also hides Steward sessions.
+    if (scope) {
+      return (session) => !session.sessionKey.startsWith(STEWARD_SESSION_PREFIX) && sameConvOrTree(session);
+    }
+
+    // Unscoped non-owner: hides Steward sessions and private DM trees outside sameConversationOrTree.
+    const rootConvCache = new Map<string, string>();
+    const chatTypeCache = new Map<string, string | undefined>();
+    const isDirectRoot = (session: SessionRecord): boolean => {
+      let rootConv = rootConvCache.get(session.sessionId);
+      if (rootConv === undefined) {
+        let root: SessionRecord | null = session;
+        const seen = new Set<string>();
+        const pathIds: string[] = [];
+        let cyclic = false;
+        while (root?.parentSessionId) {
+          if (seen.has(root.sessionId)) { cyclic = true; break; }
+          const cached = rootConvCache.get(root.sessionId);
+          if (cached !== undefined) { rootConv = cached; break; }
+          seen.add(root.sessionId);
+          pathIds.push(root.sessionId);
+          const parent = loadSession(root.parentSessionId);
+          if (!parent) break;
+          root = parent;
+        }
+        if (rootConv === undefined) rootConv = (root ?? session).conversationId;
+        if (!cyclic) for (const id of pathIds) rootConvCache.set(id, rootConv);
+        if (!cyclic) rootConvCache.set((root ?? session).sessionId, rootConv);
+      }
+      if (!chatTypeCache.has(rootConv)) {
+        chatTypeCache.set(rootConv, this.db.getConversation(rootConv)?.chatType);
+      }
+      return chatTypeCache.get(rootConv) === "direct";
+    };
+
+    return (session) => {
+      if (session.sessionKey.startsWith(STEWARD_SESSION_PREFIX)) return false;
+      if (sameConvOrTree(session)) return true;
+      return !isDirectRoot(session);
+    };
   }
 
   /**
@@ -659,22 +749,7 @@ export class SubagentManager {
    * stays hidden from non-owners.
    */
   canDiscoverSession(ctx: Caller, session: SessionRecord): boolean {
-    if (this.db.getSessionById(ctx.sessionId)?.sessionKey.startsWith(STEWARD_SESSION_PREFIX)) {
-      return session.sessionId === ctx.sessionId;
-    }
-    try { this.assertSessionAccess(ctx, session); } catch { return false; }
-    const scope = this.callerScope(ctx);
-    if (scope ? scope.isOwner : ctx.principal.trustTier === "trusted_operator") return true;
-    if (session.sessionKey.startsWith(STEWARD_SESSION_PREFIX)) return false;
-    if (this.sameConversationOrTree(ctx, session.sessionId)) return true;
-    // Walk up subagent ancestors so a private DM's internal child stays hidden from non-owners.
-    let root: SessionRecord | null = session;
-    const seen = new Set<string>();
-    while (root?.parentSessionId && !seen.has(root.sessionId)) {
-      seen.add(root.sessionId);
-      root = this.db.getSessionById(root.parentSessionId);
-    }
-    return this.db.getConversation((root ?? session).conversationId)?.chatType !== "direct";
+    return this.createSessionDiscoveryFilter(ctx)(session);
   }
 
   private controlAllowed(caller: RunToolGrant, ctx: Caller, sessionId: string, operation: string): boolean {

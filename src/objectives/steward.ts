@@ -478,8 +478,7 @@ export class ObjectiveSteward {
     const { db } = this.options;
     const run = objective.latestRunId ? db.getChildRun(objective.latestRunId) : undefined;
     if (run && (run.status === "running" || (run.endedAt ?? 0) > since)) return false;
-    return !db.listObjectiveNotes(objective.objectiveId).some(({ author, kind, createdAt }) =>
-      createdAt > since && (author !== HARNESS_AUTHOR || kind === "signal_wake"));
+    return !db.hasObjectiveExternalNoteAfter(objective.objectiveId, since);
   }
 
   /**
@@ -742,8 +741,7 @@ export class ObjectiveSteward {
       // A Steward turn that achieved the objective itself may still report that completion.
       if (!objective || !claim) return false;
       const achievedBySelf = objective.status === "achieved" && stewardConversationId !== null
-        && db.listObjectiveNotes(objective.objectiveId)
-          .some(({ conversationId, createdAt }) => conversationId === stewardConversationId && createdAt >= claim.lastProgressAt);
+        && db.hasObjectiveConversationNoteSince(objective.objectiveId, stewardConversationId, claim.lastProgressAt);
       if (objective.status === "cancelled" || (objective.status === "achieved" && !achievedBySelf)
         || objective.parkedAt !== null || !this.liveAuthority(objective)
         || this.externallyProgressed(objective, claim, scope, stewardConversationId)) return false;
