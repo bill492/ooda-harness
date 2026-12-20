@@ -39,8 +39,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       : { type: "git", url: REPO_URL, directory: dir };
     pkg.homepage = HOMEPAGE;
     pkg.bugs = { url: BUGS_URL };
-    if (pkg.dependencies?.["@unblocklabs/ooda-sdk"]) {
-      pkg.dependencies["@unblocklabs/ooda-sdk"] = nextVersion;
+    for (const section of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+      const deps = pkg[section];
+      if (!deps || typeof deps !== "object") continue;
+      for (const depName of Object.keys(deps)) {
+        if (depName.startsWith("@unblocklabs/ooda-")) {
+          deps[depName] = nextVersion;
+        }
+      }
     }
     fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
 
