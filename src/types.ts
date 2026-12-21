@@ -377,6 +377,8 @@ export interface CustomProviderConfig {
   sessionHeader?: string | false;
   /** Opt in to uploading current-turn MP4 attachments to this Astra Responses route. */
   videoRead?: "server";
+  /** Per-turn hosted video limits; `0` = unlimited/off. Defaults: 4 videos, 25 MiB total, 1h expiry, 45s upload, 2.5s delete. */
+  videoReadLimits?: { maxVideos?: number; maxTotalBytes?: number; expirySeconds?: number; uploadTimeoutMs?: number; deleteTimeoutMs?: number };
   models: CustomModelConfig[];
 }
 

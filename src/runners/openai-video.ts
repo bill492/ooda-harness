@@ -8,10 +8,10 @@ import type { TurnCommitRequest } from "../store/db.ts";
 import type { CustomProviderConfig } from "../types.ts";
 import { messageText } from "./pi-history.ts";
 
-const maxVideoBytes = 25 * 1024 * 1024;
-const maxVideos = 4;
-const fileExpirySeconds = 3600;
-const fileUploadTimeoutMs = 45_000;
+const defaults = { maxVideos: 4, maxTotalBytes: 25 * 1024 * 1024, expirySeconds: 3600, uploadTimeoutMs: 45_000, deleteTimeoutMs: 2500 };
+// `0` disables a limit or timeout (and omits the upload expiry).
+const limit = (value: number) => value || Infinity;
+const deadline = (ms: number) => ms ? [AbortSignal.timeout(ms)] : [];
 const unavailable = "[Native video reading is unavailable for the attached MP4s. Their local attachment paths are unchanged; use an available video-analysis skill if appropriate. Do not claim to have watched them without inspecting them.]";
 
 async function readMp4(path: string, limit: number): Promise<Buffer<ArrayBuffer>> {
@@ -68,7 +68,9 @@ export function createHostedVideoRead(
   provider: CustomProviderConfig | undefined, model: Model<string>,
   attachments: TurnCommitRequest["inboundAttachments"], signal: AbortSignal, onUnavailable: () => void,
 ) {
-  if (provider?.videoRead !== "server" || model.api !== "openai-responses" || model.id !== "gpt-6.3-astra") return;
+  // Dated snapshots (e.g. `gpt-6.3-astra-2026-12-01`) share the family's hosted video support.
+  if (provider?.videoRead !== "server" || model.api !== "openai-responses" || !/^gpt-6\.3-astra(?:-\d{4}-\d{2}-\d{2})?$/.test(model.id)) return;
+  const limits = { ...defaults, ...provider.videoReadLimits };
   const paths = [...new Set(attachments?.flatMap(({ localPath, mimeType }) =>
     typeof localPath === "string" && mimeType?.split(";", 1)[0].trim().toLowerCase() === "video/mp4" ? [localPath] : []) ?? [])];
   if (!paths.length || !URL.canParse(model.baseUrl)) return;
@@ -92,13 +94,15 @@ export function createHostedVideoRead(
     // Use the same credential/project as the Responses request, without copying body-specific headers.
     const requestHeaders = new Headers(init.headers);
     const headers = new Headers();
-    for (const name of ["authorization", "openai-organization", "openai-project"]) {
+    // Configured provider headers (e.g. a gateway's auth header) go to the same origin; redirects are refused.
+    for (const name of ["authorization", "openai-organization", "openai-project", ...Object.keys(provider?.headers ?? {})]) {
+      if (/^content-/i.test(name)) continue;
       const value = requestHeaders.get(name);
       if (value) headers.set(name, value);
     }
-    if (paths.length > maxVideos) throw new Error("Too many videos");
+    if (paths.length > limit(limits.maxVideos)) throw new Error("Too many videos");
     const videos: Buffer<ArrayBuffer>[] = [];
-    let remaining = maxVideoBytes;
+    let remaining = limit(limits.maxTotalBytes);
     for (const path of paths) {
       requestSignal.throwIfAborted();
       const video = await readMp4(path, remaining);
@@ -108,8 +112,10 @@ export function createHostedVideoRead(
     for (const [index, video] of videos.entries()) {
       const form = new FormData();
       form.set("purpose", "user_data");
-      form.set("expires_after[anchor]", "created_at");
-      form.set("expires_after[seconds]", String(fileExpirySeconds));
+      if (limits.expirySeconds) {
+        form.set("expires_after[anchor]", "created_at");
+        form.set("expires_after[seconds]", String(limits.expirySeconds));
+      }
       form.set("file", new Blob([video], { type: "video/mp4" }), `attachment-${index + 1}.mp4`);
       const response = await send(filesUrl, { method: "POST", body: form, headers, signal: requestSignal, redirect: "error" });
       if (!response.ok) {
@@ -138,8 +144,8 @@ export function createHostedVideoRead(
     // then replace the marker on the wire only; keep its auth, tools, streaming and usage accounting.
     const videoFetch: typeof fetch = async (url, init) => {
       if (typeof init?.body !== "string" || !init.body.includes(marker)) return send(url, init);
-      const payload = JSON.parse(init.body) as { input: WireMessage[]; tools?: unknown[] };
-      const target = payload.input.find((item) => item.role === "user" && Array.isArray(item.content) &&
+      const payload = JSON.parse(init.body) as { input?: WireMessage[]; tools?: unknown[] };
+      const target = Array.isArray(payload.input) && payload.input.find((item) => item.role === "user" && Array.isArray(item.content) &&
         item.content.some((part: WirePart) => part.type === "input_text" && part.text === marker));
       if (!target) return send(url, init);
       const parts = (target.content as WirePart[]).filter((part) => part.type !== "input_text" || part.text !== marker);
@@ -151,7 +157,8 @@ export function createHostedVideoRead(
       const requestUrl = url instanceof Request ? url.url : String(url);
       if (requestUrl !== responsesUrl || init.method?.toUpperCase() !== "POST") disable();
       if (disabled) return sendWithoutVideo();
-      preparation ??= upload(send, init, AbortSignal.any([requestSignal, AbortSignal.timeout(fileUploadTimeoutMs)])).catch(disable);
+      // The upload is shared by every request in the turn, so only the turn (not one aborted request) cancels it.
+      preparation ??= upload(send, init, AbortSignal.any([signal, ...deadline(limits.uploadTimeoutMs)])).catch(disable);
       await preparation;
       requestSignal.throwIfAborted();
       if (disabled) return sendWithoutVideo();
@@ -174,7 +181,7 @@ export function createHostedVideoRead(
     await preparation;
     // The turn's signal may already be aborted. Set a separate short deadline for cleanup; TTL is the crash backstop.
     await Promise.allSettled(uploaded.map(async ({ send, headers, id }) => {
-      const response = await send(`${filesUrl}/${id}`, { method: "DELETE", headers, redirect: "error", signal: AbortSignal.timeout(2500) });
+      const response = await send(`${filesUrl}/${id}`, { method: "DELETE", headers, redirect: "error", ...(limits.deleteTimeoutMs && { signal: AbortSignal.timeout(limits.deleteTimeoutMs) }) });
       void response.body?.cancel().catch(() => {});
     }));
   } };

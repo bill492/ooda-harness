@@ -1908,10 +1908,10 @@ type VideoWire = {
   input: { role?: string; type?: string; content?: unknown }[];
 };
 
-for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-model", "symlink", "unrelated-error"] as const) {
+for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-model", "symlink", "unrelated-error", "over-limit", "no-expiry"] as const) {
   test(`Pi hosted video_read: ${mode}`, async (t) => {
     const { cfg, db, dir, engine, calls, start } = await fixture(t, "pi");
-    cfg.runtime.model = mode === "other-model" ? "gpt-6.1-terra" : "gpt-6.3-astra";
+    cfg.runtime.model = mode === "other-model" ? "gpt-6.1-terra" : mode === "no-expiry" ? "gpt-6.3-astra-2026-12-01" : "gpt-6.3-astra";
     cfg.runtime.cacheWarming = "streaming";
     const files: { method?: string; url?: string; auth?: string; project?: string; form?: FormData }[] = [];
     let responses = 0;
@@ -1943,6 +1943,8 @@ for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-mode
       api: "openai-responses", baseUrl: endpoint.baseUrl, apiKey: "fixture-video-key", authHeader: true,
       headers: { "OpenAI-Project": "test-project" }, models: [{ id: cfg.runtime.model, input: ["text", "image"] }],
       ...(mode !== "disabled" && { videoRead: "server" as const }),
+      ...(mode === "over-limit" && { videoReadLimits: { maxTotalBytes: 16 } }),
+      ...(mode === "no-expiry" && { videoReadLimits: { expirySeconds: 0, uploadTimeoutMs: 0, deleteTimeoutMs: 0 } }),
     };
     const videoBytes = Buffer.from("000000186674797069736f6d0000000069736f6d6d703431", "hex");
     const path = join(dir, "clip.mp4");
@@ -1962,9 +1964,9 @@ for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-mode
       onEvent: (event) => { if (event.type === "status") statuses.push(event.text); } });
     if (mode === "unrelated-error") await assert.rejects(dispatched, /Invalid max_output_tokens/);
     else assert.equal((await dispatched).text, "done");
-    const hasUpload = !["disabled", "other-model", "symlink"].includes(mode);
-    const hasNative = ["hosted", "unsupported", "unrelated-error"].includes(mode);
-    const didFallback = ["unsupported", "no-files", "symlink"].includes(mode);
+    const hasUpload = !["disabled", "other-model", "symlink", "over-limit"].includes(mode);
+    const hasNative = ["hosted", "unsupported", "unrelated-error", "no-expiry"].includes(mode);
+    const didFallback = ["unsupported", "no-files", "symlink", "over-limit"].includes(mode);
     assert.deepEqual(files.map(({ method, url }) => [method, url]), hasNative ? [["POST", "/files"], ["DELETE", "/files/file-fixture"]]
       : hasUpload ? [["POST", "/files"]] : []);
     for (const { auth, project } of files) {
@@ -1974,8 +1976,8 @@ for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-mode
     if (hasUpload) {
       const form = files[0].form!;
       assert.equal(form.get("purpose"), "user_data");
-      assert.equal(form.get("expires_after[anchor]"), "created_at");
-      assert.equal(form.get("expires_after[seconds]"), "3600");
+      assert.equal(form.get("expires_after[anchor]"), mode === "no-expiry" ? null : "created_at");
+      assert.equal(form.get("expires_after[seconds]"), mode === "no-expiry" ? null : "3600");
       assert.deepEqual(Buffer.from(await (form.get("file") as File).arrayBuffer()), videoBytes);
     }
     assert.equal(responses, mode === "hosted" || mode === "unsupported" ? 2 : 1);
