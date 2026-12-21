@@ -4,7 +4,7 @@ import { Check } from "typebox/value";
 import { fallbackTargetsSchema, literals, thinkingLevelSchema } from "../config.ts";
 import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type OodaConfig, type Principal } from "../types.ts";
 import type { CronJobInstance } from "./read.ts";
-import { describeCronRouting, hasCronRoutePin } from "./routing.ts";
+import { describeCronRouting, hasCronRouteOverride } from "./routing.ts";
 
 /** A patch field: `undefined` keeps the previous value; anything else (including a clearing `null`) replaces it. */
 export function keep<T>(next: T | undefined, previous: T): T {
@@ -112,6 +112,6 @@ export function serializeCronJob({ instanceId: _instanceId, creatorPrincipal: _c
 }
 
 export function serializeConfiguredCronJob(cfg: Pick<OodaConfig, "runtime">, job: CronJob & { instanceId?: string }) {
-  const routeDiagnostics = hasCronRoutePin(job) || job.fallbacks !== undefined ? describeCronRouting(cfg, job) : undefined;
+  const routeDiagnostics = hasCronRouteOverride(job) ? describeCronRouting(cfg, job) : undefined;
   return { ...serializeCronJob(job), ...(routeDiagnostics && { routeDiagnostics }) };
 }

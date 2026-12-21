@@ -254,6 +254,7 @@ failover chain unless the job sets its own `--fallbacks` (a JSON array that repl
 or `[]` to opt out explicitly). The response warns when no listed fallback is independent
 of the primary (aliases of one endpoint origin share health). The listed routes are
 configuration only; availability, tool policy and the no-replay barrier can still prevent an attempt.
+
 Use `--policy <name>` to assign a named tool policy as the local operator. Explicitly assign a policy to legacy jobs you intend to adopt; metadata-only edits do not adopt authority.
 
 ### Migrating from OpenClaw

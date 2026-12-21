@@ -348,7 +348,7 @@ test("Pi → claude-cli → Pi preserves the full uncovered history for unrestri
   assert.match(resumed, /cli-receipt-42/, "the CLI's tool receipt reaches Pi");
 });
 
-test("scheduled route pins are visible and an explicit backup takes over on a pre-effect 403", { timeout: 30_000 }, async (t) => {
+test("scheduled route diagnostics mirror dispatch: a pin inherits runtime.fallbacks, [] opts out, aliases are not independent", { timeout: 30_000 }, async (t) => {
   const primary = await provider(t, () => ({ error: { status: 403, body: { code: "invalid_request_error", message: "Invalid response status" } } }));
   const backup = await provider(t, () => "isolated backup answer");
   const { cfg, daemon, start } = await fixture(t, (cfg) => {
@@ -361,31 +361,33 @@ test("scheduled route pins are visible and an explicit backup takes over on a pr
   const cron = daemon.cron;
   const job = cron.upsertJob({ scheduleKind: "cron", scheduleExpr: "0 0 * * *", payloadKind: "agentTurn",
     payloadText: "Reply with the fixture marker", deliveryMode: "none", enabled: false, sessionTarget: "isolated", model: "m" });
-  const routes = () => serializeConfiguredCronJob(cfg, cron.getJob(job.id)!).routeDiagnostics!;
-  assert.deepEqual(routes().routes, [{ runner: "pi", provider: "primary", model: "m" }]);
-  assert.equal(routes().fallbackSource, "pin");
-  assert.match(routes().warning!, /does not inherit/);
-  const suppressed = await cron.runNow(job.id);
-  assert.equal(suppressed.status, "error");
-  assert.match(suppressed.error!, /403/);
-  assert.equal(backup.requests.length, 0);
-  cron.upsertJob({ id: job.id, fallbacks: [] });
-  assert.equal(routes().fallbackSource, "job");
-  assert.equal(routes().warning, undefined);
-  assert.equal(routes().hasIndependentFallback, false);
-  cron.upsertJob({ id: job.id, fallbacks: [{ runner: "pi", provider: "alias", model: "m" }] });
-  assert.equal(routes().routes.length, 2);
-  assert.equal(routes().hasIndependentFallback, false, "aliases on one origin are not independent");
-  cron.upsertJob({ id: job.id, fallbacks: cfg.runtime.fallbacks });
-  assert.equal(routes().hasIndependentFallback, true);
-  assert.equal(routes().warning, undefined);
+  const routes = (config = cfg) => serializeConfiguredCronJob(config, cron.getJob(job.id)!).routeDiagnostics;
+
+  // A model pin keeps runtime.fallbacks, and a pre-effect 403 fails over to it.
+  assert.deepEqual(routes()!.routes, [{ runner: "pi", provider: "primary", model: "m" }, { runner: "pi", provider: "backup", model: "m" }]);
+  assert.deepEqual([routes()!.fallbackSource, routes()!.hasIndependentFallback, routes()!.warning], ["runtime", true, undefined]);
   const recovered = await cron.runNow(job.id);
-  assert.equal(recovered.status, "ok");
-  assert.equal(recovered.summary, "isolated backup answer");
-  assert.notEqual(recovered.sessionId, suppressed.sessionId);
+  assert.deepEqual([recovered.status, recovered.summary], ["ok", "isolated backup answer"]);
   assert.equal(backup.requests.length, 1);
+  const aliasOnly = { ...cfg, runtime: { ...cfg.runtime, fallbacks: [{ runner: "pi" as const, provider: "alias", model: "m" }] } };
+  assert.match(routes(aliasOnly)!.warning!, /runtime\.fallbacks adds no route independent/);
+
+  // `[]` is the explicit strict pin: no fallback, no warning.
+  cron.upsertJob({ id: job.id, fallbacks: [] });
+  assert.deepEqual([routes()!.routes.length, routes()!.fallbackSource, routes()!.hasIndependentFallback, routes()!.warning], [1, "job", false, undefined]);
+  const strict = await cron.runNow(job.id);
+  assert.equal(strict.status, "error");
+  assert.match(strict.error!, /403/);
+  assert.equal(backup.requests.length, 1);
+
+  // A job chain of same-origin aliases replaces runtime.fallbacks but adds no independent route.
+  cron.upsertJob({ id: job.id, fallbacks: [{ runner: "pi", provider: "alias", model: "m" }] });
+  assert.equal(routes()!.routes.length, 2);
+  assert.equal(routes()!.hasIndependentFallback, false, "aliases on one origin are not independent");
+  assert.match(routes()!.warning!, /job's fallbacks add no route independent/);
+
   cron.upsertJob({ id: job.id, model: null, fallbacks: null });
-  assert.equal(routes(), undefined, "the job now inherits runtime fallbacks and needs no override diagnostics");
+  assert.equal(routes(), undefined, "a job without route overrides needs no diagnostics");
 });
 
 test("an unpinned scheduled turn does not replay a mutating tool after a provider 403", { timeout: 30_000 }, async (t) => {
