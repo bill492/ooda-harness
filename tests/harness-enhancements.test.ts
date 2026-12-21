@@ -43,11 +43,14 @@ test("web_fetch flags HTTP 202 empty body and WAF challenge pages without breaki
   const registry = new ToolRegistry(cfg);
   for (const tool of createBuiltinTools(cfg, new ProcessManager())) registry.register(tool);
   const ctx = {
+    agentId: cfg.agent.id,
     runId: "r1",
     sessionId: "s1",
     sessionKey: "cli:default",
+    conversationId: "conv-1",
+    lane: "cli" as const,
     workspace: dir,
-    principal: { medium: "cli", id: "local", groups: [] },
+    principal: { medium: "cli", chatType: "internal" as const },
   };
 
   const eurlex = await registry.execute("web_fetch", { url: `${base}/eurlex-202` }, ctx);
@@ -112,11 +115,14 @@ test("ToolRegistry scrubs oversized inline base64 in content BEFORE shield trans
   });
 
   await registry.execute("noisy_tool", {}, {
+    agentId: cfg.agent.id,
     runId: "r1",
     sessionId: "s1",
     sessionKey: "cli:default",
+    conversationId: "conv-1",
+    lane: "cli",
     workspace: dir,
-    principal: { medium: "cli", id: "local", groups: [] },
+    principal: { medium: "cli", chatType: "internal" },
   });
 
   assert.ok(seenByTransform);
@@ -160,7 +166,7 @@ test("completionGateRun emits structured onCheck telemetry and uses targeted rem
     }),
     lane: "cli",
     objective: "Fix idle watermark bug",
-    toolCalls: [{ toolName: "edit_file", isError: false, durationMs: 10 }],
+    toolCalls: [{ toolCallId: "tc-1", toolName: "edit_file", args: {}, resultText: "ok", isError: false, durationMs: 10 }],
     facts: () => facts,
     signal: new AbortController().signal,
     onCheck: (e) => logs.push(e),
@@ -179,7 +185,7 @@ test("completionGateRun emits structured onCheck telemetry and uses targeted rem
     }),
     lane: "cli",
     objective: "Fix bug",
-    toolCalls: [{ toolName: "process", isError: false, durationMs: 10 }],
+    toolCalls: [{ toolCallId: "tc-2", toolName: "process", args: {}, resultText: "ok", isError: false, durationMs: 10 }],
     facts: () => facts,
     signal: new AbortController().signal,
     onCheck: (e) => logs.push(e),
