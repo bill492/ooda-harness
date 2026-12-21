@@ -71,7 +71,6 @@ that database before starting `0.0.3` and migrating it.
 
 ## Configuration
 
-- [Native video reading](#native-video-reading) is opt-in per Astra Responses provider.
 - `ooda init-config --preset <name>` accepts `autonomous-ops`, `solo-ea`, and
   `team-channel`. Presets use the separately installed Unblock Memory plugin;
   `solo-ea` and `team-channel` also use OODA Slack with `SLACK_APP_TOKEN` and
@@ -200,53 +199,6 @@ that database before starting `0.0.3` and migrating it.
   `POST /v1/reload`. Changes to plugin packages, plugin enablement, storage,
   scheduler settings, or listeners require a restart. Plugin options reload only
   when the plugin provides a reload handler.
-
-### Native video reading
-
-Pi can pass MP4 attachments from the current user message to GPT-6.3 Astra using
-OpenAI's [hosted `video_read` tool](https://developers.openai.com/api/docs/guides/tools-video-understanding).
-It is off unless the selected provider explicitly sets `videoRead: "server"`.
-Use a provider that implements **both** the OpenAI Files API and `video_read` on
-Responses under the same base URL and project. An Astra model alias alone does
-not imply either API is available. For example, on a project with native access:
-
-```json
-{
-  "runtime": {
-    "backend": "pi",
-    "provider": "openai-video",
-    "model": "gpt-6.3-astra",
-    "providers": {
-      "openai-video": {
-        "api": "openai-responses",
-        "baseUrl": "https://api.openai.com/v1",
-        "apiKey": "${OPENAI_API_KEY}",
-        "authHeader": true,
-        "videoRead": "server",
-        "models": [{ "id": "gpt-6.3-astra", "reasoning": true, "input": ["text", "image"] }]
-      }
-    }
-  }
-}
-```
-
-- Enabling this sends the **original MP4s** to the selected provider. Leave it off
-  if the deployment's data policy forbids hosted video. OODA requests a one-hour
-  upload expiry and attempts to delete uploads at turn end, including on failure.
-  Uploaded file IDs and video bytes are not added to Pi history or replayed on
-  subsequent turns. Reattach the video for a new turn that needs native access.
-- Attach an MP4 through a medium that downloads the file and commits attachment
-  metadata, such as OODA Slack. By default this accepts up to four current-turn
-  MP4s totaling 25 MiB. It does not fetch URLs or open paths mentioned only in a prompt.
-- Tune per provider with `videoReadLimits` (`0` = unlimited/off): `maxVideos` (4),
-  `maxTotalBytes` (26214400), `expirySeconds` (3600; `0` omits the upload expiry),
-  `uploadTimeoutMs` (45000) and `deleteTimeoutMs` (2500). `gpt-6.3-astra` and its
-  dated snapshots (`gpt-6.3-astra-YYYY-MM-DD`) are eligible. Configured provider
-  `headers` are also sent to the Files API on the same origin.
-- If an upload fails or Responses explicitly rejects the video tool or reference,
-  the normal turn continues without the native tool. Slack's local attachment
-  note remains available to existing video-analysis skills (including Gemini
-  where configured). OODA does not automatically forward the video to Gemini.
 
 ## Identity and tool access
 
