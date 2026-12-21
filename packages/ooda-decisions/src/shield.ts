@@ -25,11 +25,12 @@ export interface ShieldInput {
 
 export interface ShieldResult {
   text: string;
-  /** `spill`: a short-line or oversized output cut to a head + tail excerpt of its spill file. */
-  strategy: "passthrough" | "d1" | "spill";
+  /** `escalated`: d1 rejected/failed and the fallback reader LLM summarized the masked output. `spill`: head + tail excerpt of spill file. */
+  strategy: "passthrough" | "d1" | "escalated" | "spill";
   spillPath?: string;
   adequacy?: number;
-  /** Why an eligible output was not extracted (e.g. `timeout`, `low-adequacy`, `spill-failed`). */
+  escalatedModel?: string;
+  /** Why an eligible output was not extracted by d1 (e.g. `timeout`, `low-adequacy`, `spill-failed`). */
   reason?: string;
 }
 
@@ -39,15 +40,23 @@ export interface ShieldRequest {
   request: string;
 }
 
+export type ShieldEscalationReason = "low-adequacy" | "max-ratio" | "no-preview" | "timeout" | "error";
+
 /**
- * The two remote calls. Any rejection fails open to the raw output. Every text a runner receives is already
- * secret-masked with same-length `*`, so offsets into it address the local output exactly.
+ * The remote calls. Any rejection fails open (or escalates / spills per config). Every text a runner receives is
+ * already secret-masked with same-length `*`, so offsets into it address the local output exactly.
  */
 export interface ShieldRunner {
   /** Call 1 (`/v1/extractions`): verbatim `[start, end)` offsets into `text`. */
   extract(text: string, context: ShieldRequest, signal: AbortSignal): Promise<readonly (readonly [number, number])[]>;
   /** Call 2 (`/v1/decisions` noul): probability that `extracted` suffices for `request`. */
   adequacy(text: string, context: ShieldRequest & { extracted: string }, signal: AbortSignal): Promise<number>;
+  /** Optional Tier 2 fallback reader LLM (e.g. `gpt-6-luna` via `@unblocklabs/decisions` `client.escalate`). */
+  escalate?(
+    text: string,
+    context: ShieldRequest & { reason: ShieldEscalationReason; adequacy?: number },
+    signal: AbortSignal,
+  ): Promise<{ text: string; model: string }>;
   /** Deadline used when `timeoutMs` is 0 (0 = unlimited). */
   timeoutMs?: number;
 }
@@ -82,6 +91,16 @@ const shieldOptions = z.object({
    * excerpt plus the spill path; if the spill fails, the raw output is kept. `0` = unlimited.
    */
   maxInlineChars: count.default(180_000),
+  /**
+   * When d1 rejects a non-read output (`low-adequacy`, `max-ratio`, `no-preview`) and escalation is unavailable or fails,
+   * spill to disk and return a head + tail excerpt if raw length exceeds this bound. Default `48_000` stays above
+   * `webFetchMaxChars` (`40_000`). `0` = disabled (pass raw up to `maxInlineChars`).
+   */
+  fallbackSpillChars: count.default(48_000),
+  /** Which d1 rejection/failure reasons trigger optional LLM escalation when `runner.escalate` is configured. */
+  escalateOn: z.array(z.enum(["low-adequacy", "max-ratio", "no-preview", "timeout", "error"])).default([
+    "low-adequacy", "max-ratio", "no-preview", "timeout", "error",
+  ]),
   /** Bound on the turn-level task goal quoted in auto-intent shield requests (`0` = unlimited). */
   maxGoalChars: count.default(400),
   /** Bound on the call text quoted in both requests (`0` = unlimited). */
@@ -231,12 +250,18 @@ function shieldRequest(
   return boundHeadTail(raw, config.maxQueryChars);
 }
 
+/** Standalone Codemode store `load(...)` without mutating/shell tool calls (never matches `json.load(` in shell). */
+const CODEMODE_LOAD_CALL = /(?<![.\w$])load\s*\(/u;
+const CODEMODE_NON_READ_TOOL = /\btools\.(?!read_file\b|web_fetch\b|sessions_history\b)[a-zA-Z0-9_]+\s*\(/u;
+
 /** A deliberate read without an explicit focus, unless the same call also runs a test/build runner. */
 function isReadIntent(config: OutputShieldConfig, input: ShieldInput): boolean {
   if (!config.skipReadIntents || input.focus?.trim()) return false;
   const compiled = compiledShield(config);
   const call = input.hint ?? "";
-  return Boolean(compiled.readIntentRe?.test(call)) && !compiled.runnerRe?.test(call);
+  if (compiled.runnerRe?.test(call)) return false;
+  if (compiled.readIntentRe?.test(call)) return true;
+  return input.toolName === "codemode" && CODEMODE_LOAD_CALL.test(call) && !CODEMODE_NON_READ_TOOL.test(call);
 }
 
 /**
@@ -373,11 +398,48 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
   return shieldResolvedOutput(input, resolveOutputShieldConfig(overrides), runner);
 }
 
+/** Linear-time strip of oversized inline `data:<mime>;base64,...` URIs before sending text to d1/escalation. */
+const SHIELD_DATA_URI_PREFIX = /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)(?:;[a-z0-9.+-]+=[a-z0-9._+-]+)*;base64,/giu;
+const SHIELD_INLINE_BASE64_MIN_CHARS = 2048;
+
+function isBase64CharCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) || code === 43 || code === 47;
+}
+
+function stripInlineBase64DataUris(text: string): string {
+  if (!text.includes(";base64,")) return text;
+  SHIELD_DATA_URI_PREFIX.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let changed = false;
+  let match: RegExpExecArray | null;
+  while ((match = SHIELD_DATA_URI_PREFIX.exec(text)) !== null) {
+    const start = match.index + match[0].length;
+    let end = start;
+    while (end < text.length && isBase64CharCode(text.charCodeAt(end))) end++;
+    if (end < text.length && text.charCodeAt(end) === 61) {
+      end++;
+      if (end < text.length && text.charCodeAt(end) === 61) end++;
+    }
+    const len = end - start;
+    if (len >= SHIELD_INLINE_BASE64_MIN_CHARS) {
+      out += text.slice(cursor, match.index) + `[base64 ${match[1]} omitted: ${len} chars]`;
+      cursor = end;
+      changed = true;
+    }
+    SHIELD_DATA_URI_PREFIX.lastIndex = Math.max(end, start);
+  }
+  return changed ? out + text.slice(cursor) : text;
+}
+
+const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview"]);
+
 /**
  * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
- * only when every step passes. Never throws: any failure, low adequacy, or an insufficiently smaller preview returns
- * the raw output unchanged, except for oversized outputs or too few lines to extract. Those spill locally when
- * inline limits are enabled, falling back to the raw output if the spill fails.
+ * only when every step passes. When d1 rejects or fails on a non-read output, optionally escalates via
+ * `runner.escalate` (always spilling full raw output to disk first), then falls back to `fallbackSpillChars` for
+ * `low-adequacy`/`max-ratio`/`no-preview` (keeping `timeout`/`error` fail-open when escalation is unavailable).
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
   canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
@@ -388,7 +450,15 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted || raw.length <= threshold) {
     return { text: raw, strategy: "passthrough" };
   }
+  // If mirrored envelope fields (e.g. structuredContent.output) still carry raw inline base64 data URIs,
+  // strip them before deciding whether remote d1/escalation extraction is even needed.
+  const sanitized = stripInlineBase64DataUris(raw);
+  if (sanitized !== raw && sanitized.length <= threshold) {
+    return { text: raw, strategy: "passthrough", reason: "inline-base64" };
+  }
   const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
+  const shouldFallbackSpill = (reason: string) =>
+    oversized || (config.fallbackSpillChars > 0 && raw.length > config.fallbackSpillChars && FALLBACK_SPILL_REASONS.has(reason));
   const passthrough = async (reason: string, spillLocally = oversized): Promise<ShieldResult> => {
     if (!spillLocally) return { text: raw, strategy: "passthrough", reason };
     const headTail = boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`);
@@ -407,18 +477,43 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   if (!runner) return passthrough("no-runner");
   if (!oversized && isReadIntent(config, input)) return passthrough("read-intent");
   // Offsets address `text`; only its same-length mask leaves the host. An output past maxRemoteChars sends its head + tail.
-  const source = config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars ? boundHeadTail(raw, config.maxRemoteChars) : raw;
+  const remoteBase = sanitized;
+  const source = config.maxRemoteChars > 0 && remoteBase.length > config.maxRemoteChars ? boundHeadTail(remoteBase, config.maxRemoteChars) : remoteBase;
   const text = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(source, config.unwrapFields) : source;
   const starts = lineStarts(text);
   // Too few lines for extraction can still mean a huge blob. Spill it locally without calling d1.
   if (starts.length <= 1 + 2 * contextLines) return passthrough("short-lines", config.maxInlineChars > 0);
+  const masked = maskSecretText(text);
+  const request = shieldRequest(input, config);
+  const tryEscalate = async (reason: ShieldEscalationReason, adequacy?: number): Promise<ShieldResult | undefined> => {
+    if (!runner.escalate || input.signal?.aborted || !config.escalateOn.includes(reason)) return undefined;
+    // Always spill full raw output to disk first so the agent retains exact ground truth.
+    const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
+    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
+    if (!spillPath) return undefined;
+    try {
+      const escalated = await runner.escalate(masked, { toolName, request, reason, adequacy }, input.signal ?? new AbortController().signal);
+      const summary = escalated.text.trim();
+      if (!summary || (config.maxExtractedRatio > 0 && summary.length >= raw.length * config.maxExtractedRatio)) {
+        return undefined;
+      }
+      return {
+        text: `${summary}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — escalated to ${escalated.model} after d1 ${reason}]`,
+        strategy: "escalated",
+        spillPath,
+        escalatedModel: escalated.model,
+        reason,
+        ...(adequacy !== undefined && { adequacy }),
+      };
+    } catch {
+      return undefined;
+    }
+  };
   let timedOut = false;
   try {
-    const masked = maskSecretText(text);
-    const request = shieldRequest(input, config);
     const gated = await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
       () => { timedOut = true; return new DOMException("Shield timed out", "TimeoutError"); },
-      async (signal): Promise<{ preview: string; adequacy: number } | { reason: string; adequacy?: number }> => {
+      async (signal): Promise<{ preview: string; adequacy: number } | { reason: ShieldEscalationReason; adequacy?: number }> => {
         const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
         const anchor = compiledShield(config).anchorRe;
         if (anchor) for (let line = 0; line < starts.length; line++) {
@@ -432,7 +527,11 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
         const adequacy = await runner.adequacy(masked, { toolName, request, extracted }, signal);
         return adequacy >= config.minAdequacy ? { preview, adequacy } : { reason: "low-adequacy", adequacy };
       });
-    if (!("preview" in gated)) return { ...await passthrough(gated.reason), ...(gated.adequacy !== undefined && { adequacy: gated.adequacy }) };
+    if (!("preview" in gated)) {
+      const escalated = await tryEscalate(gated.reason, gated.adequacy);
+      if (escalated) return escalated;
+      return { ...await passthrough(gated.reason, shouldFallbackSpill(gated.reason)), ...(gated.adequacy !== undefined && { adequacy: gated.adequacy }) };
+    }
     const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
     const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
     if (!spillPath) return passthrough("spill-failed");
@@ -442,6 +541,10 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
       strategy: "d1", spillPath, adequacy,
     };
   } catch {
-    return passthrough(timedOut ? "timeout" : input.signal?.aborted ? "aborted" : "error");
+    if (input.signal?.aborted) return passthrough("aborted");
+    const failReason: ShieldEscalationReason = timedOut ? "timeout" : "error";
+    const escalated = await tryEscalate(failReason);
+    if (escalated) return escalated;
+    return passthrough(failReason, shouldFallbackSpill(failReason));
   }
 }

@@ -8,7 +8,7 @@ import { isSilentReply } from "../core/sentinels.ts";
 import { startTimer } from "../core/timer.ts";
 import { omitImageBlocks, type CanonicalEventInput } from "../store/db.ts";
 import { readFileRangeHeader } from "../tools/files.ts";
-import { hasOversizedInlineBase64, scrubInlineBase64 } from "../tools/inline-base64.ts";
+import { hasOversizedInlineBase64, scrubToolResultInlineBase64 } from "../tools/inline-base64.ts";
 import { processResultText } from "../tools/params.ts";
 import type { CodemodeConfig, OodaConfig, ToolResultPruningConfig } from "../types.ts";
 import { savePiSpill } from "./pi-spills.ts";
@@ -1068,11 +1068,13 @@ export function codemodeExtension(
             const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
               directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
             const hinted = unwrapToolEnvelopes(withSyntaxErrorHint(output, script, shift, firstUserLine, fileTools ?? []));
-            const shielded = transformResult && !hinted.isError && !fullOutputPath(hinted.details)
-              ? await transformResult(id, code, hinted) : hinted;
-            const scrubbed = hasOversizedInlineBase64(shielded.content, inlineBase64MaxChars)
-              ? await scrubInlineBase64(shielded.content, inlineBase64MaxChars, stateDir, sessionId) : undefined;
-            return await compactCodemodeOutput(scrubbed ? { ...shielded, content: scrubbed } : shielded,
+            // Scrub oversized inline base64 BEFORE remote shield transforms so d1/escalation never receives raw image data.
+            const base64Check = hasOversizedInlineBase64(hinted.content, inlineBase64MaxChars)
+              ? await scrubToolResultInlineBase64(hinted, inlineBase64MaxChars, stateDir, sessionId)
+              : { result: hinted, scrubbed: false, failed: false };
+            const shielded = transformResult && !base64Check.failed && !base64Check.result.isError && !fullOutputPath(base64Check.result.details)
+              ? await transformResult(id, code, base64Check.result) : base64Check.result;
+            return await compactCodemodeOutput(shielded,
               config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
           } finally {
             stopTimer?.();

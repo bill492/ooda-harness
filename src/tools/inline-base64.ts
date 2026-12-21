@@ -90,6 +90,24 @@ function replaceOversizedUris(text: string, maxChars: number, spillPath: string)
 }
 
 /**
+ * Replaces inline `data:<mime>;base64,<payload>` URIs in `result.content` while keeping `structuredContent` intact for
+ * programmatic callers and leaving native image blocks untouched. Returns `failed: true` if writing the spill failed so
+ * callers can skip remote shield extraction on un-scrubbed payloads.
+ */
+export async function scrubToolResultInlineBase64<
+  R extends { content: readonly { type: string }[]; structuredContent?: unknown; details?: unknown },
+>(result: R, maxChars: number, stateDir: string, sessionId: string): Promise<{ result: R; scrubbed: boolean; failed: boolean }> {
+  if (!hasOversizedInlineBase64(result.content, maxChars)) return { result, scrubbed: false, failed: false };
+  const scrubbed = await scrubInlineBase64(result.content, maxChars, stateDir, sessionId);
+  if (!scrubbed) return { result, scrubbed: false, failed: true };
+  return {
+    result: { ...result, content: scrubbed } as R,
+    scrubbed: true,
+    failed: false,
+  };
+}
+
+/**
  * Replaces inline `data:<mime>;base64,<payload>` URIs whose payload is at least `maxChars` long in tool text with a
  * pointer to a spill of the full original text. Image parts are never touched. Fails open: when the spill cannot be
  * written the text stays as it is. `0` disables the scrubber. Returns undefined when nothing changed.

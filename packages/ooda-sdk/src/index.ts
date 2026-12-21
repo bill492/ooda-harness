@@ -1284,6 +1284,12 @@ export interface TurnCompletionGateInput {
   /** Calibrated probability threshold for every signal; omitted uses the plugin's default. */
   minConfidence?: number;
 }
+export type CompletionGateRemediationMode =
+  | "complete"
+  | "unverified_work"
+  | "opt_in_default_broken"
+  | "premature_infeasible"
+  | "unfinished_steps";
 export interface TurnCompletionGateResult {
   /** `bounce`: unfinished work the agent can still do itself. `release`: done, or blocked on something external. */
   verdict: "release" | "bounce";
@@ -1294,6 +1300,8 @@ export interface TurnCompletionGateResult {
   externalBlockerProb: number;
   /** Audit flags at or above the threshold. */
   flags: WorkerAuditFlag[];
+  /** Optional mutually-exclusive failure-mode classification from d1 `choice`, used to pick a targeted bounce instruction. */
+  remediation?: { choice: CompletionGateRemediationMode; confidence: number };
   reason?: string;
 }
 /** The runner's final verdict: the gate's result plus how many times it bounced the turn. */

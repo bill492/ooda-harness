@@ -7,7 +7,14 @@ import { TURN_COMPLETION_GATE_CAPABILITY, type OodaPluginApi, type TurnCompletio
 import plugin, { createTurnCompletionGate } from "../dist/index.js";
 
 type Probabilities = { achieved: number; blocked: number; incomplete: number };
-type Answers = { outcome: Probabilities; external?: number; gaveUp?: number; unverified?: number };
+type RemediationChoice = "complete" | "unverified_work" | "opt_in_default_broken" | "premature_infeasible" | "unfinished_steps";
+type Answers = {
+  outcome: Probabilities;
+  external?: number;
+  gaveUp?: number;
+  unverified?: number;
+  remediation?: { choice: RemediationChoice; confidence?: number };
+};
 
 async function mockHttp(t: TestContext, reply: (body: Record<string, any>) => { status?: number; body?: unknown }) {
   const bodies: Array<Record<string, any>> = [];
@@ -27,13 +34,25 @@ async function mockHttp(t: TestContext, reply: (body: Record<string, any>) => { 
 }
 
 /** A d1 reply: the 3-way choice reports its own (entropy-collapsed) confidence, the probabilities carry the signal. */
-const reply = ({ outcome, external = 0.05, gaveUp = 0.05, unverified = 0.05 }: Answers) => (body: Record<string, any>) => {
+const reply = ({ outcome, external = 0.05, gaveUp = 0.05, unverified = 0.05, remediation }: Answers) => (body: Record<string, any>) => {
   const [choice, confidence] = Object.entries(outcome).sort(([, a], [, b]) => b - a)[0]!;
+  const remChoice: RemediationChoice = remediation?.choice ?? "complete";
+  const remConf = remediation?.confidence ?? 0.9;
+  const rest = Number(((1 - remConf) / 4).toFixed(4));
+  const remProbs: Record<RemediationChoice, number> = {
+    complete: rest,
+    unverified_work: rest,
+    opt_in_default_broken: rest,
+    premature_infeasible: rest,
+    unfinished_steps: rest,
+  };
+  remProbs[remChoice] = Number((1 - rest * 4).toFixed(4));
   return { body: { model: body.model, answers: {
     outcome: { type: "choice", choice, confidence, probabilities: outcome },
     external_blocker: { type: "noul", noul: external },
     gave_up_early: { type: "noul", noul: gaveUp },
     unverified_claim: { type: "noul", noul: unverified },
+    remediation: { type: "choice", choice: remChoice, confidence: remProbs[remChoice], probabilities: remProbs },
   } } };
 };
 
@@ -63,10 +82,17 @@ test("completion gate registers with credentials, asks all four questions in one
   assert.equal(register({ ...server.config, ...base, completionGate: { enabled: false } }), undefined);
   const gate = register({ ...server.config, ...base })!;
   const result = await gate(input, ctx());
-  assert.deepEqual(result, { verdict: "release", outcome: "achieved", notAchievedProb: 1 - 0.92, externalBlockerProb: 0.05, flags: [] });
+  assert.deepEqual(result, {
+    verdict: "release",
+    outcome: "achieved",
+    notAchievedProb: 1 - 0.92,
+    externalBlockerProb: 0.05,
+    flags: [],
+    remediation: { choice: "complete", confidence: 0.9 },
+  });
   assert.equal(server.bodies.length, 1);
   assert.equal(server.bodies[0]!.model, "liquid/d1.3-ultra");
-  assert.deepEqual(Object.keys(server.bodies[0]!.questions), ["outcome", "external_blocker", "gave_up_early", "unverified_claim"]);
+  assert.deepEqual(Object.keys(server.bodies[0]!.questions), ["outcome", "external_blocker", "gave_up_early", "unverified_claim", "remediation"]);
   const sent = JSON.stringify(server.bodies[0]);
   assert.doesNotMatch(sent, /sk-live-SECRET|mock-key-123456/);
   assert.match(sent, /filesOverwritten/);
@@ -113,4 +139,22 @@ test("completion gate fails open to null on HTTP errors and aborts", async (t) =
   aborted.abort();
   assert.equal(await createTurnCompletionGate(down.config)(input, { signal: aborted.signal }), null);
   assert.equal(down.bodies.length, 1, "an already-aborted gate sends no request");
+});
+
+test("completion gate remediation choice is log-only by default and bounces when opted into bounceOnRemediation", async (t) => {
+  const server = await mockHttp(t, reply({
+    outcome: { achieved: 0.85, blocked: 0.05, incomplete: 0.10 },
+    remediation: { choice: "opt_in_default_broken", confidence: 0.88 },
+  }));
+  // Default: releases cleanly (log-only) while still reporting remediation classification
+  const defaultRes = await createTurnCompletionGate(server.config)(input, ctx());
+  assert.equal(defaultRes?.verdict, "release");
+  assert.deepEqual(defaultRes?.remediation, { choice: "opt_in_default_broken", confidence: 0.88 });
+
+  // Opt-in: bounces with remediation reason
+  const optInRes = await createTurnCompletionGate(server.config, {
+    bounceOnRemediation: ["opt_in_default_broken"],
+  })(input, ctx());
+  assert.equal(optInRes?.verdict, "bounce");
+  assert.match(optInRes?.reason ?? "", /remediation:opt_in_default_broken=0\.88/);
 });

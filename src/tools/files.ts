@@ -439,7 +439,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
     {
       name: "write_file",
       label: "Write File",
-      description: "Atomically write literal UTF-8 content to a file, replacing any existing content. To change part of an existing file, use edit_file instead of rewriting it whole. Relative paths use the workspace; parent directories are created by default.",
+      description: "Atomically write literal UTF-8 content to a file, replacing any existing content. Use write_file for new files, or for deliberate whole-file rewrites only when you have read the complete current file and can preserve unrelated changes, interfaces, and tests; otherwise use edit_file for targeted changes. Relative paths use the workspace; parent directories are created by default.",
       parameters: { type: "object", required: ["path", "content"], properties: {
         path: { type: "string", minLength: 1 }, content: { type: "string" }, createDirs: { type: "boolean", default: true },
       } },
@@ -472,7 +472,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
       name: "edit_file",
       label: "Edit File",
       description:
-        "Atomically replace exact literal text in a UTF-8 file; prefer this over write_file or sed for changing existing files. Pass oldText/newText for a single edit, or edits: [{ oldText, newText, replaceAll? }] to apply multiple non-overlapping edits against the original file in one atomic write. Multiple matches require replaceAll: true.",
+        "Atomically replace exact literal text in a UTF-8 file; prefer this over sed for targeted changes to existing files (use write_file only for new files or whole-file rewrites after reading the complete current file). Pass oldText/newText for a single edit, or edits: [{ oldText, newText, replaceAll? }] to apply multiple non-overlapping edits against the original file in one atomic write. Multiple matches require replaceAll: true.",
       parameters: {
         type: "object",
         required: ["path"],

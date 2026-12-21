@@ -3,7 +3,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   choice, classifyDecisionFailure, DecisionError, defaultAmbientEnvKeys, DEFAULT_DECISIONS_ENDPOINT,
   DEFAULT_DECISIONS_MODEL, noul, score, validateDecisionEndpoint,
-  type DecisionClient, type DecisionModelConfig, type ExtractionAsset, type ExtractionField, type QuestionMap,
+  type DecisionClient, type DecisionModelConfig, type EscalationConfig, type ExtractionAsset, type ExtractionField,
+  type QuestionMap,
 } from "@unblocklabs/decisions";
 import {
   ATTENTION_GATE_CAPABILITY, defineOodaPlugin, MAX_TIMER_MS, OBJECTIVE_JUDGE_CAPABILITY, textResult, withTimeoutSignal,
@@ -40,6 +41,10 @@ export type { CompletionAuditConfig, WorkerMonitorConfig } from "./worker-superv
 export { resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
 export type { OutputShieldConfig, ShieldInput, ShieldRequest, ShieldResult, ShieldRunner } from "./shield.js";
 
+export interface OodaDecisionsEscalationConfig extends Partial<EscalationConfig> {
+  enabled?: boolean;
+}
+
 export interface OodaDecisionsConfig {
   endpoint?: string;
   extractionsEndpoint?: string;
@@ -49,6 +54,8 @@ export interface OodaDecisionsConfig {
   decisionModel?: string;
   /** `/v1/extractions` model override. */
   extractionModel?: string;
+  /** Optional LLM escalation fallback (via `@unblocklabs/decisions` `client.escalate`) when d1 rejects or fails. */
+  escalation?: OodaDecisionsEscalationConfig;
   apiKey?: string;
   apiKeyFile?: string;
   timeoutMs?: number;
@@ -70,13 +77,27 @@ export interface OodaDecisionsConfig {
 
 const maxTimeoutMs = 60_000; // decisions SDK request limit
 const timeout = z.number().int().min(0).max(maxTimeoutMs);
+const nonNegInt = z.number().int().nonnegative();
 const modelName = z.string().trim().min(1).optional();
+const escalationOptions = z.object({
+  enabled: z.boolean().default(true),
+  endpoint: z.string().optional(),
+  api: z.enum(["auto", "responses", "chat_completions"]).optional(),
+  model: modelName,
+  reasoningEffort: z.string().trim().min(1).optional(),
+  apiKey: z.string().optional(),
+  apiKeyFile: z.string().optional(),
+  timeoutMs: nonNegInt.optional(),
+  maxOutputTokens: nonNegInt.optional(),
+  systemPrompt: z.string().trim().min(1).optional(),
+}).optional();
 const configOptions = z.object({
   endpoint: z.string().optional(),
   extractionsEndpoint: z.string().optional(),
   model: modelName,
   decisionModel: modelName,
   extractionModel: modelName,
+  escalation: escalationOptions,
   apiKey: z.string().optional(),
   apiKeyFile: z.string().optional(),
   timeoutMs: timeout.optional(),
@@ -170,6 +191,20 @@ function setup(config: unknown) {
   }
   const apiKey = options.apiKey?.trim() || undefined;
   const keyFile = apiKey ? undefined : options.apiKeyFile?.trim();
+  const rawEsc = options.escalation;
+  const escalation: EscalationConfig | undefined = rawEsc && rawEsc.enabled !== false && rawEsc.model
+    ? {
+      model: rawEsc.model,
+      ...(rawEsc.endpoint !== undefined ? { endpoint: rawEsc.endpoint } : {}),
+      ...(rawEsc.api !== undefined ? { api: rawEsc.api } : {}),
+      ...(rawEsc.reasoningEffort !== undefined ? { reasoningEffort: rawEsc.reasoningEffort } : {}),
+      ...(rawEsc.apiKey?.trim() ? { apiKey: rawEsc.apiKey.trim() } : {}),
+      ...(rawEsc.apiKeyFile?.trim() ? { apiKeyFile: expandHome(rawEsc.apiKeyFile.trim()) } : {}),
+      ...(rawEsc.timeoutMs !== undefined ? { timeoutMs: rawEsc.timeoutMs } : {}),
+      ...(rawEsc.maxOutputTokens !== undefined ? { maxOutputTokens: rawEsc.maxOutputTokens } : {}),
+      ...(rawEsc.systemPrompt !== undefined ? { systemPrompt: rawEsc.systemPrompt } : {}),
+    }
+    : undefined;
   const decisionConfig = {
     endpoint, extractionsEndpoint,
     model: options.decisionModel ?? options.model ?? DEFAULT_DECISIONS_MODEL,
@@ -177,6 +212,7 @@ function setup(config: unknown) {
     timeoutMs: options.timeoutMs ?? 15_000, // 0 = unlimited (see scopedDecisionClient)
     preDispatchRetryAfterOrigins: options.preDispatchRetryAfterOrigins?.map(origin =>
       new URL(validateDecisionEndpoint(origin, "preDispatchRetryAfterOrigins")).origin),
+    ...(escalation ? { escalation } : {}),
   } satisfies DecisionModelConfig;
   const extractionConfig = { ...decisionConfig, model: options.extractionModel ?? options.model ?? DEFAULT_DECISIONS_MODEL };
   return { options, decisionConfig, extractionConfig, shieldConfig: resolveOutputShieldConfig(options.shield) };
@@ -280,6 +316,7 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
   // `shieldResolvedOutput` already ran `maskSecretText`; only mask our own API key (same length) if echoed.
   const maskKey = (text: string, apiKey?: string) =>
     apiKey && text.includes(apiKey) ? text.replaceAll(apiKey, "*".repeat(apiKey.length)) : text;
+  const escalationTimeoutMs = decisionConfig.escalation?.timeoutMs ?? 30_000;
   return {
     timeoutMs: decisionConfig.timeoutMs,
     async extract(text, { toolName, request }, signal) {
@@ -293,6 +330,24 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
         [mask(text), { toolName, request: mask(request), extracted: mask(extracted) }], { adequate: adequacyQuestion }, { signal });
       return answers.adequate.noul;
     },
+    ...(decisionConfig.escalation ? {
+      async escalate(text, { toolName, request, reason }, signal) {
+        const mask = (value: string) => maskKey(value, decisionConfig.escalation?.apiKey ?? decision.apiKey);
+        return withTimeoutSignal(escalationTimeoutMs, signal, () => new DOMException("Shield escalation timed out", "TimeoutError"),
+          async (escSignal) => {
+            const client = scopedDecisionClient(decisionConfig, escSignal);
+            const result = await client.escalate({
+              content: mask(text),
+              context: `Tool: ${toolName}\nCall/Goal:\n${mask(request)}\nEscalation trigger: d1 ${reason}`,
+              instructions:
+                "Extract and summarize every actionable detail the agent needs for its next step: all errors, failures, " +
+                "tracebacks, non-zero exits, exact matching lines/clauses, identifiers, file paths, and numeric results. " +
+                "Preserve exact values verbatim and omit repetitive noise. Keep the response concise and complete.",
+            }, { signal: escSignal, timeoutMs: 0 });
+            return { text: result.text, model: result.model };
+          });
+      },
+    } : {}),
   };
 }
 
@@ -339,6 +394,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       if (shielded.reason || shielded.strategy !== "passthrough") logger?.debug?.("ooda-decisions shield", {
         toolName, strategy: shielded.strategy, reason: shielded.reason, chars: text.length, shieldedChars: shielded.text.length,
         ...(shielded.adequacy !== undefined && { adequacy: shielded.adequacy }),
+        ...(shielded.escalatedModel && { escalatedModel: shielded.escalatedModel }),
       });
       return shielded;
     };

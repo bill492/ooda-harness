@@ -912,7 +912,10 @@ export class PiRunner implements OodaRunner {
       const facts = createFacts(req.runId);
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
         objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts), signal,
-        childrenRunning: () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running") });
+        childrenRunning: () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running"),
+        onCheck: (entry) => {
+          process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
+        } });
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       let terminalText = "";
       let providerError: string | undefined;

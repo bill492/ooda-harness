@@ -1,6 +1,6 @@
 import {
-  raceAbort, withTimeoutSignal, type RunnerRecordedToolCall, type TurnCompletionGate, type TurnCompletionGateResult,
-  type TurnCompletionGateVerdict, type TurnLane, type WorkerHarnessFacts,
+  raceAbort, withTimeoutSignal, type CompletionGateRemediationMode, type RunnerRecordedToolCall, type TurnCompletionGate,
+  type TurnCompletionGateResult, type TurnCompletionGateVerdict, type TurnLane, type WorkerHarnessFacts,
 } from "@unblocklabs/ooda-sdk";
 import { orchestratorTools } from "../subagents/tool-names.ts";
 import type { CompletionGateConfig } from "../types.ts";
@@ -9,6 +9,17 @@ import type { CompletionGateConfig } from "../types.ts";
 export const COMPLETION_GATE_BOUNCE = "ooda-completion-gate";
 
 const delegationTools: ReadonlySet<string> = new Set([orchestratorTools.spawn, "sessions_spawn"]);
+
+const REMEDIATION_GUIDANCE: Readonly<Record<Exclude<CompletionGateRemediationMode, "complete">, string>> = {
+  unverified_work:
+    "Run concrete verification (tests, builds, or live commands) on what you changed and inspect its output before replying.",
+  opt_in_default_broken:
+    "A reported symptom appears fixed only behind an opt-in parameter, flag, or new API while default behavior remains broken. Make the normal default path fix the symptom for existing callers (unless the objective explicitly asked for opt-in behavior), then verify it.",
+  premature_infeasible:
+    "Before concluding a stated requirement is impossible or infeasible, re-check unused inputs, constraints, and assumptions once. If it genuinely holds, reply with the exact decisive proof.",
+  unfinished_steps:
+    "List each explicit requirement and constraint of the objective that is still unfinished, complete what you can locally with available tools, and verify the result.",
+};
 
 /**
  * The turn handed its work off: a successful spawn_orchestrator, it ended right after a successful spawn, or it spawned
@@ -26,12 +37,33 @@ export function completionBounceText(result: TurnCompletionGateResult, minConfid
     result.flags.some(({ kind }) => kind === "gave_up_early") && "it looks like you stopped early, without enough inspection",
     result.flags.some(({ kind }) => kind === "unverified_claim") &&
       "your reply claims completion or verification that the harness facts do not support",
+    result.remediation && result.remediation.choice !== "complete" && result.remediation.confidence >= minConfidence &&
+      `classified as ${result.remediation.choice}`,
   ].filter(Boolean);
+  const mode = result.remediation?.choice;
+  const targeted = mode && mode !== "complete" ? REMEDIATION_GUIDANCE[mode] : undefined;
+  const body = targeted ??
+    "List each explicit requirement and constraint of the objective that is not yet met or verified. Finish what you can do " +
+    "yourself, then run concrete verification (tests, builds, or commands) and check its output.";
   return `[Completion check] This turn is not done yet: ${reasons.join("; ") || "the objective does not look achieved"}. `
-    + "List each explicit requirement and constraint of the objective that is not yet met or verified. Finish what you can do "
-    + "yourself, then run concrete verification (tests, builds, or commands) and check its output. Stop only on a genuine "
-    + "external blocker you cannot resolve yourself (user input or approval, missing credentials or access, a third-party "
-    + "service), and name it. End with a complete final reply; it replaces your previous one.";
+    + `${body} Stop only on a genuine external blocker you cannot resolve yourself (user input or approval, missing `
+    + "credentials or access, a third-party service), and name it. End with a complete final reply; it replaces your previous one.";
+}
+
+/** Sanitized per-check telemetry record (numbers and codes only — never objective or reply text). */
+export interface CompletionGateLogEntry {
+  lane: TurnLane;
+  verdict: "skip" | "release" | "bounce" | "unavailable";
+  reason?: string;
+  bounces: number;
+  toolCalls: number;
+  durationMs: number;
+  outcome?: TurnCompletionGateResult["outcome"];
+  notAchievedProb?: number;
+  externalBlockerProb?: number;
+  remediation?: CompletionGateRemediationMode;
+  remediationConfidence?: number;
+  flags?: readonly string[];
 }
 
 export interface CompletionGateRunOptions {
@@ -47,6 +79,8 @@ export interface CompletionGateRunOptions {
   signal: AbortSignal;
   /** Whether a child this turn's session spawned is still running. */
   childrenRunning?: () => boolean;
+  /** Optional sanitized telemetry sink invoked on every gate check (including skips, timeouts, and errors). */
+  onCheck?: (entry: CompletionGateLogEntry) => void;
 }
 
 /**
@@ -55,32 +89,64 @@ export interface CompletionGateRunOptions {
  * new tool calls, and an exhausted `maxBounces`. Any gate failure or timeout releases.
  */
 export function completionGateRun(options: CompletionGateRunOptions) {
-  const { toolCalls, signal } = options;
+  const { toolCalls, signal, onCheck } = options;
   let bounces = 0;
   let toolsAtBounce = 0;
   let verdict: TurnCompletionGateVerdict | undefined;
-  const release = (reason: string): undefined => {
-    if (verdict?.verdict === "bounce") verdict = { ...verdict, verdict: "release", reason };
+  const emit = (entry: CompletionGateLogEntry) => {
+    try { onCheck?.(entry); } catch { /* telemetry must never break turn release */ }
+  };
+  const release = (verdictReason: string, startedAt: number, kind: "skip" | "unavailable" = "skip", logReason = verdictReason): undefined => {
+    emit({ lane: options.lane, verdict: kind, reason: logReason, bounces, toolCalls: toolCalls.length, durationMs: Date.now() - startedAt });
+    if (verdict?.verdict === "bounce") verdict = { ...verdict, verdict: "release", reason: verdictReason };
     return undefined;
   };
   return {
     get verdict() { return verdict; },
     async check(finalText: string): Promise<string | undefined> {
+      const startedAt = Date.now();
       const cfg = options.config();
       const gate = options.gate();
-      if (!gate || !cfg.enabled || !cfg.lanes.includes(options.lane)) return release("gate_off");
+      if (!gate || !cfg.enabled || !cfg.lanes.includes(options.lane)) return release("gate_off", startedAt);
       const { objective } = options;
-      if (objective === null) return release("no_objective");
-      if (bounces && toolCalls.length === toolsAtBounce) return release("no_progress_after_bounce");
-      if (cfg.maxBounces > 0 && bounces >= cfg.maxBounces) return release("max_bounces");
-      if (toolCalls.length < cfg.minToolCalls) return release("chat");
-      if (onlyDelegated(toolCalls, options.childrenRunning?.())) return release("delegated");
+      if (objective === null) return release("no_objective", startedAt);
+      if (bounces && toolCalls.length === toolsAtBounce) return release("no_progress_after_bounce", startedAt);
+      if (cfg.maxBounces > 0 && bounces >= cfg.maxBounces) return release("max_bounces", startedAt);
+      if (toolCalls.length < cfg.minToolCalls) return release("chat", startedAt);
+      if (onlyDelegated(toolCalls, options.childrenRunning?.())) return release("delegated", startedAt);
       const input = { objective, finalText, harnessFacts: options.facts(), lane: options.lane,
         minConfidence: cfg.minConfidence };
-      const judged = await withTimeoutSignal(cfg.timeoutMs, signal, () => new DOMException("Completion gate timed out", "TimeoutError"),
-        (gateSignal) => raceAbort(gate(input, { signal: gateSignal }), gateSignal)).catch(() => null);
+      let timedOut = false;
+      let errored = false;
+      const judged = await withTimeoutSignal(cfg.timeoutMs, signal, () => {
+        timedOut = true;
+        return new DOMException("Completion gate timed out", "TimeoutError");
+      }, (gateSignal) => raceAbort(gate(input, { signal: gateSignal }), gateSignal)).catch(() => {
+        errored = true;
+        return null;
+      });
       if (signal.aborted) return;
-      if (!judged) return release("gate_unavailable");
+      if (!judged) {
+        const logReason = timedOut ? "gate_timeout" : errored ? "gate_error" : "gate_unavailable";
+        return release("gate_unavailable", startedAt, "unavailable", logReason);
+      }
+      const nextBounces = judged.verdict === "bounce" ? bounces + 1 : bounces;
+      emit({
+        lane: options.lane,
+        verdict: judged.verdict,
+        ...(judged.reason ? { reason: judged.reason } : {}),
+        bounces: nextBounces,
+        toolCalls: toolCalls.length,
+        durationMs: Date.now() - startedAt,
+        outcome: judged.outcome,
+        notAchievedProb: Number(judged.notAchievedProb.toFixed(4)),
+        externalBlockerProb: Number(judged.externalBlockerProb.toFixed(4)),
+        ...(judged.remediation ? {
+          remediation: judged.remediation.choice,
+          remediationConfidence: Number(judged.remediation.confidence.toFixed(4)),
+        } : {}),
+        ...(judged.flags.length ? { flags: judged.flags.map((f) => `${f.kind}=${f.confidence.toFixed(2)}`) } : {}),
+      });
       verdict = { ...judged, bounces };
       if (judged.verdict !== "bounce") return;
       verdict.bounces = ++bounces;

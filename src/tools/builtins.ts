@@ -206,7 +206,7 @@ export class ProcessManager {
       name: "process",
       label: "Process Manager",
       description:
-        "Run a shell command and wait for its result, or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Use read_file to read files and edit_file to change existing ones instead of cat/sed/heredocs.",
+        "Run a shell command and wait for its result, or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Use read_file to read files, edit_file for targeted edits, and write_file for new files or full rewrites of files you read in full — instead of cat/sed/heredocs.",
       parameters: {
         type: "object", properties: {
           action: { type: "string", enum: [...PROCESS_ACTIONS, ""], description: 'Defaults to "run" with command and no id.' },
@@ -634,13 +634,41 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
           return jsonResult(summary, { structuredContent: summary, isError: !res.ok });
         }
         const body = mediaType === "text/html" ? readableHtml(raw) : raw;
+        const challengeHeader = Boolean(
+          res.headers.get("x-amzn-waf-action") ||
+          res.headers.get("cf-mitigated") ||
+          res.headers.get("x-datadome") ||
+          res.headers.get("x-sucuri-block"),
+        );
+        const rawTrimmed = raw.trim();
+        const htmlChallenge = mediaType === "text/html" && rawTrimmed.length > 0 &&
+          /(?:aws-waf-captcha|cf-browser-verification|challenge-platform|just a moment\.\.\.|enable javascript and cookies to continue|verify you are human)/iu.test(raw);
+        if (challengeHeader || htmlChallenge) {
+          const hint = "Response appears to be a bot/WAF challenge page; try fetching via process (curl) or browser tools.";
+          return {
+            content: [{ type: "text", text: `HTTP ${res.status} (${contentType}) [blocked: ${hint}]\n\n${body.slice(0, 500)}` }],
+            structuredContent: { ...response, ok: false, blocked: true, text: body.slice(0, 500), truncated: body.length > 500, hint },
+            isError: true,
+          };
+        }
+        if (res.status === 202 && rawTrimmed.length === 0) {
+          const hint = "Received HTTP 202 with an empty body (commonly a bot/WAF challenge or unready async endpoint); retry or fetch via process (curl).";
+          return {
+            content: [{ type: "text", text: `HTTP 202 (${contentType}) [empty response: ${hint}]` }],
+            structuredContent: { ...response, ok: false, text: "", truncated: false, hint },
+            isError: false,
+          };
+        }
+        const emptyHtmlHint = mediaType === "text/html" && rawTrimmed.length > 0 && body.trim().length === 0
+          ? "HTML response contained no readable text (likely JS-rendered or challenge shell); try browser tools or process (curl)."
+          : undefined;
         const maxChars = typeof params.maxChars === "number" && params.maxChars >= 0 ? params.maxChars : cfg.tools.webFetchMaxChars;
         const truncated = maxChars > 0 && body.length > maxChars;
         const text = truncated ? body.slice(0, maxChars) : body;
         return {
-          content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated
+          content: [{ type: "text", text: `HTTP ${res.status} (${contentType})${emptyHtmlHint ? ` [${emptyHtmlHint}]` : ""}\n\n${text}${truncated
             ? `\n\n[truncated: kept ${maxChars} of ${body.length} chars; pass a larger maxChars (0 = unlimited) for more]` : ""}` }],
-          structuredContent: { ...response, text, truncated },
+          structuredContent: { ...response, text, truncated, ...(emptyHtmlHint ? { hint: emptyHtmlHint } : {}) },
           isError: !res.ok,
         };
       } finally {
