@@ -249,38 +249,6 @@ or `cron update` overrides the runtime reasoning level for that job; `null` inhe
 An `announce` summary is skipped when the job's own turn already committed a post to the same medium, channel, thread and account (after alias resolution); posts elsewhere still get the summary.
 Use `--policy <name>` to assign a named tool policy as the local operator. Explicitly assign a policy to legacy jobs you intend to adopt; metadata-only edits do not adopt authority.
 
-### Skip an idle scheduled check before model dispatch
-
-Use `ooda cron update <id> --skip-if-scratch-empty true` (API/tool field `skipIfScratchEmpty`)
-only for recurring `agentTurn` jobs backed by a live checklist and notice producer.
-It defaults off, does not replace an existing trigger, and never suppresses a manual run.
-`ooda cron test <id>` reports the current `wouldSkipForScratch` decision without running the payload.
-An idle slot is recorded as `skipped` without a model call or delivery. Set the flag to `false` to roll back.
-
-The producer must atomically publish a private, daemon-owned file (0600, at most `cron.scratchMaxBytes`,
-default 512 KiB, `0` = unlimited)
-at `<agent.stateDir>/cron-scratch/<sha256(UTF-8 job id), lowercase hex>.json`.
-Use the job's `id` and `createdAt` from `ooda cron list`. Times are Unix milliseconds. Example shape:
-
-```json
-{"jobId":"example","createdAt":1760000000000,"observedAt":1760000010000,"content":"# Tasks\n- [ ]","pendingNotices":false}
-```
-
-Read both sources together and invalidate the file on changes or uncertainty. Never timestamp
-an old import as a new observation. OODA does not poll external systems or refresh the file.
-The snapshot is only a gate, not a prompt or a replacement for the job's actual work source.
-A missing, malformed, future or mismatched snapshot runs normally, as does one older than
-`cron.scratchMaxAgeSec` (default 60; `0` = no age limit).
-Only explicit blank text or empty checklist scaffolding with a negative notice check can skip;
-open or blocked objectives, unresolved orchestrators and pending wake signals also prevent a skip.
-
-`ooda migrate openclaw --apply` carries `payload.skipIfScratchEmpty` onto recurring, untriggered agent turns
-and notes it as dropped elsewhere. For other importers of OpenClaw interval heartbeats, pipe a JSON object with the paired original `source` job
-and converted OODA `target` job into `node scripts/map-openclaw-heartbeat.mjs` before import.
-It emits only the mapped target, preserving the flag or stopping for review on conflicts.
-Use a runtime that supports this field and verify the live source separately. The adapter
-neither updates the daemon nor copies historical scratch content.
-
 ### Migrating from OpenClaw
 
 `ooda migrate openclaw [--from <dir>]` is a read-only preflight. `--from` defaults to `~/.openclaw`, and that directory is never modified, even with `--apply`. The command prints a JSON report (`ok`, `checks`, `cronAudit`, `envAudit`) and exits 4 when any check fails. It reports:
