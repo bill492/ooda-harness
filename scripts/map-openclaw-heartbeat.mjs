@@ -13,11 +13,12 @@ export function mapHeartbeat({ source, target }) {
       typeof source.enabled !== 'boolean' || source.enabled !== target.enabled) {
     throw new Error('Review job identity, payload and enabled state before importing the scratch gate');
   }
-  const every = /^(\d+)(ms|s|m|h|d)$/.exec(target.scheduleExpr);
-  const unit = { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 };
+  // Same grammar as OODA's interval parser: bare seconds (what `ooda migrate openclaw` emits) or an s/m/h suffix.
+  const every = /^(\d+(?:\.\d+)?)([smh])?$/i.exec(String(target.scheduleExpr ?? '').trim());
+  const unit = { s: 1000, m: 60000, h: 3600000 }[every?.[2]?.toLowerCase() ?? 's'];
   if (source.schedule?.kind !== 'every' || target.scheduleKind !== 'every' || !every ||
       !Number.isSafeInteger(source.schedule.everyMs) || source.schedule.everyMs <= 0 ||
-      source.schedule.everyMs !== Number(every[1]) * unit[every[2]]) {
+      source.schedule.everyMs !== Math.round(Number(every[1]) * unit)) {
     throw new Error('Review heartbeat schedule before importing the scratch gate');
   }
   if (target.triggerScript != null || target.trigger != null || target.triggerState != null ||

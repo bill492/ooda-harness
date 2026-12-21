@@ -17,7 +17,8 @@ test("OpenClaw heartbeat adapter preserves opt-in without inferring idle or over
   assert.deepEqual(result, { ...target, skipIfScratchEmpty: true });
   assert.equal(run(result).stdout, first.stdout);
   assert.deepEqual(JSON.parse(run(target, { ...source, payload: { ...source.payload, skipIfScratchEmpty: false } }).stdout), target);
-  for (const change of [{ enabled: false }, { scheduleExpr: "1h" }, { payloadText: "different" }, { triggerScript: "existing" },
+  for (const scheduleExpr of ["1800", "30m", "0.5h"]) assert.equal(run({ ...target, scheduleExpr }).status, 0, scheduleExpr);
+  for (const change of [{ enabled: false }, { scheduleExpr: "1h" }, { scheduleExpr: "1800000ms" }, { scheduleExpr: "1d" }, { payloadText: "different" }, { triggerScript: "existing" },
     { skipIfScratchEmpty: false }, { triggerState: {} }]) {
     const blocked = run({ ...target, ...change });
     assert.notEqual(blocked.status, 0);

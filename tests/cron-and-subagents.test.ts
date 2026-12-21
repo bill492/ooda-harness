@@ -1246,7 +1246,7 @@ test("only a proven idle scheduled scratch check skips the model, preserving its
   await publish(idle);
   f.db.emitSignal({ source: "test", kind: "cron.run", gate: "skip" }, 1024);
   assert.equal(await preview(), true, "passive receipts do not defeat future skips");
-  f.db.emitSignal({ source: "test", kind: "notice", gate: "force" }, 1024);
+  const wake = f.db.emitSignal({ source: "test", kind: "notice", gate: "force" }, 1024);
   assert.equal(await preview(), false, "pending native wake");
   f.scheduler.upsertJob({ id: job.id, skipIfScratchEmpty: false });
   assert.equal((await tick()).status, "ok");
@@ -1254,6 +1254,16 @@ test("only a proven idle scheduled scratch check skips the model, preserving its
   assert.throws(() => f.scheduler.upsertJob({ id: job.id, payloadKind: "command", skipIfScratchEmpty: true }), /recurring/);
   assert.throws(() => f.scheduler.upsertJob({ id: job.id, scheduleKind: "at", skipIfScratchEmpty: true }), /recurring/);
   assert.throws(() => f.scheduler.upsertJob({ id: job.id, triggerScript: "return {fire:true}", skipIfScratchEmpty: true }), /triggerScript/);
+  f.scheduler.upsertJob({ id: job.id, skipIfScratchEmpty: true });
+  f.db.updateSignalDisposition(wake.record.seq, "woken");
+  await publish(idle);
+  assert.equal(await preview(), true);
+  t.mock.timers.setTime(Date.now() + 120_000);
+  assert.equal(await preview(), false, "older than cron.scratchMaxAgeSec");
+  f.cfg.cron.scratchMaxAgeSec = 0;
+  assert.equal(await preview(), true, "0 = no age limit");
+  f.cfg.cron.scratchMaxBytes = 16;
+  assert.equal(await preview(), false, "larger than cron.scratchMaxBytes");
 });
 
 test("existing versioned databases add opt-in scratch gating without enabling legacy jobs", async (t) => {

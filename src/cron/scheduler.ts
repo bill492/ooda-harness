@@ -505,7 +505,7 @@ export class CronScheduler {
     return trackPending(this.operations, (async () => ({
       jobId,
       gate: await this.evaluateCronTrigger(job, persistState, randomUUID(), caller),
-      ...(job.skipIfScratchEmpty && { wouldSkipForScratch: await shouldSkipScratch(this.cfg.agent.stateDir, job, this.db) }),
+      ...(job.skipIfScratchEmpty && { wouldSkipForScratch: await shouldSkipScratch(this.cfg.agent.stateDir, job, this.db, this.cfg.cron) }),
       delivery: await this.previewDelivery(job, sampleText),
     }))());
   }
@@ -726,7 +726,7 @@ export class CronScheduler {
         if (!gate.fire) {
           run.status = gate.error === null ? "skipped" : "error";
           run.summary = gate.error === null ? "Trigger did not fire" : "Trigger failed; payload was not run";
-        } else if (slot && job.skipIfScratchEmpty && await shouldSkipScratch(this.cfg.agent.stateDir, job, this.db)) {
+        } else if (slot && job.skipIfScratchEmpty && await shouldSkipScratch(this.cfg.agent.stateDir, job, this.db, this.cfg.cron)) {
           run.status = "skipped";
           run.summary = "Explicitly empty scratch; no pending notices";
         } else if (job.payloadKind === "command") {
