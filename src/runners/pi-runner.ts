@@ -36,7 +36,7 @@ const COMPACTION_PIN = "ooda-compaction-pin";
 
 /** Mentions only tools the run declares and a shield that is actually active, so the prompt never promises either falsely. */
 export const codemodePrompt = ({ extract, shield }: { extract: boolean; shield: boolean }) => [
-  "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls.",
+  "For independent direct tool calls (read_file, edit_file, write_file, process), emit multiple tool calls in a single turn to execute in parallel. Use codemode (with Promise.allSettled) when you need JS filtering, loops, chaining, or hidden tools (such as web_search or web_fetch).",
   `Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields${extract ? ", top matches, or tools.extract/tools.decide outputs" : " or top matches"} rather than whole pages.`,
   shield && "Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk.",
   "Shell commands inside JS template literals interpret backslashes (\\n, \\(, \\d): use String.raw`...` to keep them literal (do not double-escape), or write multi-line scripts with write_file.",
